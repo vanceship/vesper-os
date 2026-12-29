@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -183,10 +184,12 @@ def _detect_kill_all(state_dir: Path) -> Tuple[bool, List[str]]:
 def _query_db_counts_readonly(db_path: Path) -> Tuple[bool, Dict[str, int], Dict[str, int]]:
     zero_core = {tbl: 0 for tbl in CORE_6_TABLES}
     zero_aux = {"atom_edges": 0, "atoms_fts": 0}
-    if not db_path.is_file():
+    if not db_path.exists():
         return False, zero_core, zero_aux
+    if not db_path.is_file():
+        raise OSError(f"Expected a database file: {db_path}")
 
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5.0)
     try:
         existing_tables = {
             str(r[0])
@@ -257,18 +260,17 @@ def cmd_status(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     now_ts = time.time()
     total_snapshots = 0
     active_snapshots = 0
-    if journal_manifest.is_file():
-        try:
-            entries = json.loads(journal_manifest.read_text(encoding="utf-8"))
-            if isinstance(entries, list):
-                total_snapshots = len(entries)
-                active_snapshots = sum(
-                    1
-                    for item in entries
-                    if isinstance(item, Mapping) and float(item.get("expires_at", 0.0)) >= now_ts
-                )
-        except (OSError, ValueError, json.JSONDecodeError):
-            pass
+    if journal_manifest.exists():
+        entries = json.loads(journal_manifest.read_text(encoding="utf-8"))
+        if not isinstance(entries, list):
+            raise ValueError("Undo journal manifest must contain a JSON list")
+        total_snapshots = len(entries)
+        for entry in entries:
+            expires_at = entry.get("expires_at") if isinstance(entry, Mapping) else None
+            if (isinstance(expires_at, bool) or not isinstance(expires_at, (int, float))
+                    or not math.isfinite(expires_at)):
+                raise ValueError("Undo journal manifest contains an invalid expires_at value")
+            active_snapshots += int(expires_at >= now_ts)
 
     kill_all_active, kill_flag_paths = _detect_kill_all(state_dir)
     priv_report = privacy_lint.scan_repository(REPO_ROOT).to_dict()
@@ -1732,8 +1734,21 @@ def _attach_global_flags(parser: argparse.ArgumentParser, prefix: str) -> None:
     )
 
 
+class _ArgumentError(ValueError):
+    """保留出错解析器，供 CLI 输出普通用法或 JSON 错误。"""
+
+    def __init__(self, parser: argparse.ArgumentParser, message: str):
+        super().__init__(message)
+        self.parser = parser
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise _ArgumentError(self, message)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         prog="vesper.py",
         description="VesperOS（夜航）五层自治内核统一总入口 CLI（100% Python 纯标准库）。",
     )
@@ -1822,7 +1837,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        args = parser.parse_args(raw_args)
+    except _ArgumentError as exc:
+        option_args = raw_args[:raw_args.index("--")] if "--" in raw_args else raw_args
+        if "--json" in option_args:
+            _emit_output({"ok": False, "error": str(exc), "error_type": "ArgumentError"}, as_json=True)
+            return 2
+        exc.parser.print_usage(sys.stderr)
+        exc.parser.exit(2, f"{exc.parser.prog}: error: {exc}\n")
 
     as_json = bool(
         getattr(args, "root_as_json", False)
@@ -1834,8 +1858,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         or getattr(args, "sub_state_dir", None)
         or getattr(args, "root_state_dir", None)
     )
-    state_dir = _resolve_state_dir(explicit_state_dir)
-
     dispatch = {
         "status": cmd_status,
         "init-db": cmd_init_db,
@@ -1848,7 +1870,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "privacy-lint": cmd_privacy_lint,
     }
     handler = dispatch[args.subcmd]
-    return handler(args, state_dir=state_dir, as_json=as_json)
+    try:
+        state_dir = _resolve_state_dir(explicit_state_dir)
+        if args.subcmd in {"status", "init-db", "intent", "undo"}:
+            if state_dir.exists() and not state_dir.is_dir():
+                raise NotADirectoryError(f"State path is not a directory: {state_dir}")
+        return handler(args, state_dir=state_dir, as_json=as_json)
+    except (OSError, sqlite3.Error, ValueError, OverflowError) as exc:
+        error = {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
+        _emit_output(error, as_json=as_json, plain_text=f"error: {exc}")
+        return 1
 
 
 if __name__ == "__main__":

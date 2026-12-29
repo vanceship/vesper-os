@@ -33,6 +33,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import sys
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -99,7 +100,10 @@ _G1_CRED_CMD_RE = re.compile(
 # ---------------------------------------------------------------------------
 # G2: Outbound network / remote repository mutation patterns
 # ---------------------------------------------------------------------------
-_G2_GIT_PUSH_RE = re.compile(r"(?:^|[;&|]\s*|\s)git\s+(?:-[^\s]+\s+)*push\b")
+_G2_GIT_PUSH_RE = re.compile(
+    r"(?:^|[;&|\s])(?P<exe_quote>['\"]?)(?:/(?:[^\s'\";&|]+/)*)?git(?P=exe_quote)"
+    r"\s+(?:-[^\s]+\s+)*(?P<verb_quote>['\"]?)push(?P=verb_quote)(?=\s|[;&|]|$)"
+)
 _G2_GH_MUTATE_RE = re.compile(
     r"\bgh\s+(?:pr\s+(?:create|merge|comment|close)|issue\s+(?:create|comment|close)|release\s+create|api\s+[^\n]*(?:-X|--method)\s*(?:POST|PUT|PATCH|DELETE))\b",
     re.IGNORECASE,
@@ -466,6 +470,17 @@ def _evaluate_pre_tool_use(
             cmd_key = candidate_k
             cmd_text = str(args[candidate_k])
             break
+
+    if tool_lower in SHELL_TOOL_NAMES:
+        try:
+            words = shlex.split(cmd_text, comments=True)
+        except ValueError:
+            words = []
+        if not words:
+            return {
+                "decision": "deny",
+                "reason": "[FAIL_CLOSED] Shell tool requires a non-empty, lexically valid command",
+            }
 
     path_values: List[str] = []
     for pk in ("Path", "TargetFile", "AbsolutePath", "SearchPath", "SearchDirectory", "path"):

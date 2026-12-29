@@ -110,7 +110,7 @@ def _validate_raw_fields(fields: Sequence[str]) -> List[str]:
         return errors
 
     for idx, val in enumerate(fields, start=1):
-        if "\n" in val or "\r" in val:
+        if val and val.splitlines() != [val]:
             errors.append(f"第 {idx} 行字段内部严禁包含换行符")
         stripped = val.strip()
         if not stripped:

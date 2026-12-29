@@ -24,6 +24,7 @@ import fnmatch
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -187,14 +188,19 @@ class UndoJournal:
         repo_dir: Optional[Union[str, Path]] = None,
     ) -> None:
         self.journal_dir = Path(journal_dir).resolve()
-        self.clones_dir = (self.journal_dir / "clones").resolve()
+        self.clones_dir = self.journal_dir / "clones"
         self.manifest_path = (self.journal_dir / "manifest.json").resolve()
         self.vcs_adapter = vcs_adapter
         self.repo_dir = Path(repo_dir).resolve() if repo_dir is not None else None
 
+        self._verify_clones_root()
         self.clones_dir.mkdir(parents=True, exist_ok=True)
         if not self.manifest_path.exists():
             self._write_manifest_atomic([])
+
+    def _verify_clones_root(self) -> None:
+        if self.clones_dir.resolve() != self.clones_dir:
+            raise UndoSecurityViolationError("UndoJournal clones directory resolves outside its registered path")
 
     def _read_manifest(self) -> List[dict]:
         if not self.manifest_path.is_file():
@@ -253,6 +259,7 @@ class UndoJournal:
         now: Optional[float] = None,
     ) -> dict:
         """Capture an instant snapshot of `target_path` before mutation."""
+        self._verify_clones_root()
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be > 0")
 
@@ -316,6 +323,7 @@ class UndoJournal:
         now: Optional[float] = None,
     ) -> dict:
         """Atomically restore `target_path` from snapshot `action_id` with SHA-256 verification."""
+        self._verify_clones_root()
         entries = self._read_manifest()
         matched: Optional[dict] = None
         for item in entries:
@@ -348,7 +356,9 @@ class UndoJournal:
                 f"Backup clone corrupted: expected {expected_sha256}, got {actual_backup_sha256}"
             )
 
-        target_abs = Path(str(matched["target_path"])).resolve()
+        target_abs = Path(str(matched["target_path"]))
+        if not target_abs.is_absolute() or target_abs.resolve() != target_abs:
+            raise UndoSecurityViolationError("Snapshot target path now resolves to a different location")
         if target_abs == self.journal_dir or _is_strictly_inside(target_abs, self.journal_dir):
             raise UndoSecurityViolationError("Refusing to restore into UndoJournal directory")
 
@@ -404,6 +414,7 @@ class UndoJournal:
 
     def expire(self, now: Optional[float] = None) -> dict:
         """Purge expired snapshots strictly inside `journal_dir/clones` without touching target files."""
+        self._verify_clones_root()
         current_ts = float(time.time() if now is None else now)
         entries = self._read_manifest()
         protected_business_targets: Set[Path] = {
@@ -554,8 +565,15 @@ class MandateEnvelope:
             self._schema_error = "'issued_at' and 'expires_at' must be numbers"
             return
 
-        self.issued_at = float(raw_issued)
-        self.expires_at = float(raw_expires)
+        try:
+            self.issued_at = float(raw_issued)
+            self.expires_at = float(raw_expires)
+        except OverflowError:
+            self._schema_error = "'issued_at' and 'expires_at' must be finite"
+            return
+        if not (math.isfinite(self.issued_at) and math.isfinite(self.expires_at)):
+            self._schema_error = "'issued_at' and 'expires_at' must be finite"
+            return
 
         raw_kill = data.get("kill_all", False)
         if not isinstance(raw_kill, bool):

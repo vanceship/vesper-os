@@ -243,23 +243,28 @@ class GitVcsUndoAdapter(VcsUndoAdapter):
         temp_parent = Path(tempfile.mkdtemp(prefix=f"{safe_prefix}-{token}-")).resolve()
         workspace_dir = temp_parent / "worktree"
 
-        res = self._git(
-            repo_resolved,
-            ["worktree", "add", "-b", branch_name, str(workspace_dir), base_ref],
-        )
-        if res.returncode != 0:
-            shutil.rmtree(temp_parent, ignore_errors=True)
-            raise RuntimeError(
-                f"Failed to create isolated git worktree at {base_ref}: {res.stderr.strip()}"
-            )
-
-        return IsolatedWorkspace(
+        workspace = IsolatedWorkspace(
             repo_dir=repo_resolved,
             workspace_dir=workspace_dir,
             branch_name=branch_name,
             base_ref=base_ref,
             temp_parent=temp_parent,
         )
+        try:
+            res = self._git(
+                repo_resolved,
+                ["worktree", "add", "-b", branch_name, str(workspace_dir), base_ref],
+            )
+        except OSError:
+            shutil.rmtree(temp_parent, ignore_errors=True)
+            raise
+        if res.returncode != 0:
+            self.cleanup_isolated_workspace(repo_resolved, workspace)
+            raise RuntimeError(
+                f"Failed to create isolated git worktree at {base_ref}: {res.stderr.strip()}"
+            )
+
+        return workspace
 
     def cleanup_isolated_workspace(
         self,

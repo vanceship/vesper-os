@@ -51,20 +51,20 @@ ABSTRACT_PATH_PLACEHOLDERS: frozenset[str] = frozenset(
 _PATH_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
         "PRIV_MAC_USER_PATH",
-        re.compile(r"(?<![A-Za-z0-9_])/Users/([A-Za-z0-9][A-Za-z0-9._-]*)(?=/|['\"\s`:;,)\]]|$)"),
+        re.compile(r"(?<![A-Za-z0-9_./-])/+Users/([A-Za-z0-9][A-Za-z0-9._-]*)(?=/|['\"\s`:;,)\]]|$)", re.IGNORECASE),
     ),
     (
         "PRIV_VOLUME_PATH",
-        re.compile(r"(?<![A-Za-z0-9_])/Volumes/([A-Za-z0-9][A-Za-z0-9._-]*)(?=/|['\"\s`:;,)\]]|$)"),
+        re.compile(r"(?<![A-Za-z0-9_./-])/+Volumes/([A-Za-z0-9][A-Za-z0-9._-]*)(?=/|['\"\s`:;,)\]]|$)", re.IGNORECASE),
     ),
     (
         "PRIV_LINUX_HOME_PATH",
-        re.compile(r"(?<![A-Za-z0-9_])/home/([A-Za-z0-9][A-Za-z0-9._-]*)(?=/|['\"\s`:;,)\]]|$)"),
+        re.compile(r"(?<![A-Za-z0-9_./-])/+home/([A-Za-z0-9][A-Za-z0-9._-]*)(?=/|['\"\s`:;,)\]]|$)", re.IGNORECASE),
     ),
     (
         "PRIV_WIN_USER_PATH",
         re.compile(
-            r"(?<![A-Za-z0-9_])[A-Za-z]:\\+Users\\+([A-Za-z0-9][A-Za-z0-9._-]*)(?=\\|['\"\s`:;,)\]]|$)"
+            r"(?<![A-Za-z0-9_])[A-Za-z]:\\+Users\\+([A-Za-z0-9][A-Za-z0-9._-]*)(?=\\|['\"\s`:;,)\]]|$)", re.IGNORECASE
         ),
     ),
 )

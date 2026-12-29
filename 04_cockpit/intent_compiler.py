@@ -191,6 +191,7 @@ _INTERNAL_RAW_MARKERS: Tuple[str, ...] = (
 # 外部公开渠道目标词
 _PUBLIC_SINK_MARKERS: Tuple[str, ...] = (
     "公开频道",
+    "公开平台",
     "外部频道",
     "公众号",
     "社媒",
