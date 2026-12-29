@@ -10,11 +10,11 @@ VesperOS（夜航）是一套面向高可靠自治智能体编排的本地优先
 
 | 层级 | 目录映射 | 核心职责 | 当前状态 |
 | :--- | :--- | :--- | :--- |
-| **1. 指挥层（Cockpit）** | `04_cockpit/` | 人类极简交互界面：目标下达、审美成果终审、红灯高危动作一锤定音 | 架构占位（Phase 5 落地） |
-| **2. 隔离车道层（Isolated Lanes）** | `05_engines/`、`06_playbooks/` | 多智能体并发隔离工作区调度、声明式剧本（Playbook）驱动与无冲突合流 | 架构占位（Phase 2–5 落地） |
-| **3. 加速自愈层（Self-Healing Guards）** | `03_guards/` | 首日零隐私门禁（`privacy_lint`）、建设性自愈四关仲裁器（`heal_arbiter`）、瞬时撤回与确定性授权信封（`undo_journal`） | **Phase 1 已落地** |
-| **4. 单库事件总线层（Event Bus & Contracts）** | `01_contracts/`、`02_kernel/` | 跨层 JSON Schema 数据契约、VCS 与沙盒可插拔内核适配器、未来持久化事务事件流 | **Phase 1 契约与适配器已落地**（事件库 Phase 2 落地） |
-| **5. 物理安全层（Physical Constitution）** | `00_constitution/` | 不可通过配置移除的红灯 5 线宪法核、OS 级断网/路径沙盒包裹、APFS `clonefile` 写时复制瞬时回滚 | **Phase 1 已落地** |
+| **1. 指挥层（Cockpit）** | `04_cockpit/` | 人类极简交互界面：口语意图编译（`intent_compiler`）、7 行唯一决策卡与语音合成（`decision_card`）、无障碍零外链单页指挥舱（`cockpit_ui`） | **已落地** |
+| **2. 隔离车道层（Isolated Lanes）** | `05_engines/`、`06_playbooks/` | 本地活体认知图谱（`knowledge_graph`）、5 路影子盲赛马与唯一推荐（`nightwatch_racer`）、声明式剧本驱动 | **核心引擎已落地** |
+| **3. 加速自愈层（Self-Healing Guards）** | `03_guards/` | 首日零隐私门禁（`privacy_lint`）、建设性自愈四关仲裁器（`heal_arbiter`）、瞬时撤回与授权信封（`undo_journal`）、物理红线钩子（`redline_guard`） | **已落地** |
+| **4. 单库事件总线层（Event Bus & Contracts）** | `01_contracts/`、`02_kernel/` | 跨层 JSON Schema 数据契约、VCS 与沙盒内核适配器（`adapters`）、SQLite WAL 单库总线（`brain_db`）、6 算子确定性编译器（`compiler_6op`） | **已落地** |
+| **5. 物理安全层（Physical Constitution）** | `00_constitution/` | 不可通过配置移除的红灯 5 线宪法核、OS 级断网/路径沙盒包裹、APFS `clonefile` 写时复制瞬时回滚 | **已落地** |
 
 ---
 
@@ -37,7 +37,7 @@ VesperOS 拒绝重复造重型轮子。**Phase 1 内核与门禁坚持 100% Pyth
 
 ## 三、Phase 0–5 演进路线图
 
-> **当前进度声明**：目前仓库**仅 Phase 1 核心安全护栏与内核抽象落地运行**；Phase 0 已完成顶层定标，Phase 2–5 均为规划路线图。
+> **当前进度声明**：目前仓库已完成五层纯标准库核心内核与统一总入口 `vesper.py` 贯通落地（含 `brain_db`、`compiler_6op`、`redline_guard`、`cockpit`、`knowledge_graph`、`nightwatch_racer`），第三方重型开源扩展适配器保持按需插拔。
 
 - **Phase 0｜宪法定标与边界确立（已完成）**
   确立北极星总目标、红灯 5 线不可变边界、首日零隐私硬铁律与五层解耦目录结构。
@@ -59,12 +59,43 @@ VesperOS 拒绝重复造重型轮子。**Phase 1 内核与门禁坚持 100% Pyth
 
 ---
 
-## 四、快速核验（纯标准库，零 `.pyc` 污染）
+## 四、快速上手（`vesper.py` CLI）
+
+`vesper.py` 为 100% Python 纯标准库统一总入口，默认将运行时状态隔离至 `$VESPER_STATE_DIR` 或系统临时目录，确保代码仓零状态污染与零 `.pyc` 残留。
 
 在仓库根目录（例如 `/path/to/workspace/vesper-os`）执行：
 
 ```sh
-# 1. 运行全套单元测试、四关盲考自测与撤回/信封压测
+# 1. 一键环境健康自检（隐私门禁 + SQLite FTS5 + 红线攻防自检 + 适配器探测）
+PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py doctor --json
+
+# 2. 初始化 WAL 单库 brain.db 并只读索引 Markdown 知识原子目录
+PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py --state-dir /path/to/vesper-state init-db --json
+PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py --state-dir /path/to/vesper-state index-atoms --dir /path/to/markdown-atoms --json
+
+# 3. 编译一句话口语意图 → 自动递送 Top 3 知识原子(<=600B) → 输出 7 行唯一决策卡（可选 --speak 合成 .aiff 语音）
+PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py --state-dir /path/to/vesper-state intent "汇总本周运营周报指标并生成本地复盘草稿，不要外发"
+
+# 4. 10 分钟瞬时撤回快照与四关建设性自愈仲裁
+PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py --state-dir /path/to/vesper-state undo snapshot --target /path/to/draft.md --json
+PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py --state-dir /path/to/vesper-state undo list --json
+PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py arbitrate --repo /path/to/target-repo --finding /path/to/finding.json --json
+
+# 5. 一键串联全 5 层合成端到端夜航闭环（产出唯一胜出简报、cockpit.html 与 brief.aiff）
+PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py --state-dir /path/to/vesper-state nightwatch-demo --out /path/to/demo-output --json
+
+# 6. 查看全局 5 层模块齐备度、6 表水位、撤回窗口与急停状态
+PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py --state-dir /path/to/vesper-state status --json
+```
+
+---
+
+## 五、快速核验（纯标准库，零 `.pyc` 污染）
+
+在仓库根目录（例如 `/path/to/workspace/vesper-os`）执行：
+
+```sh
+# 1. 运行全套单元测试、四关盲考自测、撤回压测与 vesper.py 端到端活体总验收
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 
 # 2. 运行首日零隐私扫描门禁

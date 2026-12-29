@@ -1,0 +1,1855 @@
+#!/usr/bin/env python3
+"""VesperOS（夜航）统一总入口 CLI (`vesper.py`)。
+
+100% Python 纯标准库实现，内置独立动态模块加载器（不依赖 `tests/`），
+统一串联五层架构的全部核心能力：
+  1. `status`          — 5 层模块齐备度、`brain.db` 6 表行数、活跃撤回快照数、`kill_all` 状态、`privacy_lint` 结论
+  2. `init-db`         — 幂等初始化 SQLite WAL `brain.db`
+  3. `index-atoms`     — 只读增量索引 Markdown 知识原子目录
+  4. `intent`          — 编译口语意图胶囊 → 召回 Top 3 原子(<=600B) → 写合同与注意力账 → 输出 7 行唯一决策卡(可选 `/usr/bin/say` 语音)
+  5. `undo`            — 瞬时撤回日志 `snapshot | restore | list | expire`
+  6. `arbitrate`       — 四关建设性自愈隔离 `git worktree` 裁决器
+  7. `nightwatch-demo` — 串联全 5 层跑通完整合成端到端夜航闭环（含每步毫秒级耗时与全绿总览 JSON）
+  8. `doctor`          — 一键健康自检（`privacy_lint` + FTS5 + `redline_guard` 离线攻防自检 + 适配器可用性探测）
+  9. `privacy-lint`    — 首日零隐私扫描门禁
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from types import ModuleType
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+import uuid
+
+REPO_ROOT = Path(__file__).resolve().parent
+
+CORE_6_TABLES: Tuple[str, ...] = (
+    "events",
+    "contracts",
+    "facts",
+    "atoms",
+    "races",
+    "attention_ledger",
+)
+
+LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    (
+        "L1_cockpit",
+        "指挥层 (Cockpit)",
+        (
+            "04_cockpit/intent_compiler.py",
+            "04_cockpit/decision_card.py",
+            "04_cockpit/cockpit_ui.py",
+        ),
+    ),
+    (
+        "L2_isolated_lanes",
+        "隔离车道与引擎层 (Isolated Lanes & Engines)",
+        (
+            "05_engines/knowledge_graph.py",
+            "05_engines/nightwatch_racer.py",
+            "06_playbooks/README.md",
+        ),
+    ),
+    (
+        "L3_self_healing_guards",
+        "加速自愈护栏层 (Self-Healing Guards)",
+        (
+            "03_guards/privacy_lint.py",
+            "03_guards/heal_arbiter.py",
+            "03_guards/undo_journal.py",
+            "03_guards/redline_guard.py",
+            "03_guards/redline_guard_hooks.json",
+        ),
+    ),
+    (
+        "L4_event_bus_contracts",
+        "单库事件总线与契约层 (Event Bus & Contracts)",
+        (
+            "01_contracts/envelope.schema.json",
+            "01_contracts/finding.schema.json",
+            "01_contracts/undo.schema.json",
+            "02_kernel/adapters.py",
+            "02_kernel/brain_db.py",
+            "02_kernel/compiler_6op.py",
+        ),
+    ),
+    (
+        "L5_physical_constitution",
+        "物理安全宪法层 (Physical Constitution)",
+        (
+            "00_constitution/redlines.json",
+        ),
+    ),
+)
+
+
+def load_vesper_module(module_alias: str, rel_path: str) -> ModuleType:
+    """从 `REPO_ROOT / rel_path` 动态加载纯标准库模块并注册至 `sys.modules`（零 `tests/` 依赖）。"""
+    if module_alias in sys.modules:
+        return sys.modules[module_alias]
+
+    target = (REPO_ROOT / rel_path).resolve()
+    if not target.is_file():
+        raise FileNotFoundError(f"Module file not found: {target}")
+
+    spec = importlib.util.spec_from_file_location(module_alias, str(target))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot create module spec for {target}")
+
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_alias] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _resolve_state_dir(explicit_dir: Optional[Path]) -> Path:
+    if explicit_dir is not None:
+        return Path(explicit_dir).expanduser().resolve()
+    env_dir = os.environ.get("VESPER_STATE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path(tempfile.gettempdir()) / "vesper-os-state").resolve()
+
+
+def _utc_now_iso(ts: Optional[float] = None) -> str:
+    ref = time.time() if ts is None else ts
+    return datetime.fromtimestamp(ref, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _utc_day_str(ts: Optional[float] = None) -> str:
+    ref = time.time() if ts is None else ts
+    return datetime.fromtimestamp(ref, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _emit_output(payload: Any, *, as_json: bool, plain_text: Optional[str] = None) -> None:
+    if as_json or plain_text is None:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(plain_text)
+
+
+def _sanitize_card_fragment(raw: str, max_len: int = 90) -> str:
+    """清洗动态拼入决策卡的短语，防止用户输入中的省略号、占位词或选择题句式破坏唯一推荐卡结构。"""
+    dc_mod = load_vesper_module("vesper_decision_card", "04_cockpit/decision_card.py")
+    text = re.sub(r"[\r\n\t]+", " ", str(raw)).strip()
+    text = re.sub(r"\.{3,}", "…", text)
+    text = re.sub(r"…{2,}", "…", text)
+    text = dc_mod._HALF_BAKED_RE.sub("已标记项", text)
+    for pat in dc_mod._MULTIPLE_CHOICE_PATTERNS:
+        if pat.search(text):
+            text = "已收敛为单一受控目标"
+            break
+    if len(text) > max_len:
+        text = text[: max_len - 1] + "…"
+    return text or "默认受控目标"
+
+
+def _detect_kill_all(state_dir: Path) -> Tuple[bool, List[str]]:
+    candidates = (
+        state_dir / "KILL_ALL.flag",
+        state_dir / "undo_journal" / "KILL_ALL.flag",
+        state_dir / ".vesper_journal" / "KILL_ALL.flag",
+        REPO_ROOT / ".vesper_journal" / "KILL_ALL.flag",
+    )
+    active_paths = [str(p) for p in candidates if p.exists()]
+    return (len(active_paths) > 0), active_paths
+
+
+def _query_db_counts_readonly(db_path: Path) -> Tuple[bool, Dict[str, int], Dict[str, int]]:
+    zero_core = {tbl: 0 for tbl in CORE_6_TABLES}
+    zero_aux = {"atom_edges": 0, "atoms_fts": 0}
+    if not db_path.is_file():
+        return False, zero_core, zero_aux
+
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        existing_tables = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+            ).fetchall()
+        }
+        core_counts: Dict[str, int] = {}
+        for tbl in CORE_6_TABLES:
+            if tbl in existing_tables:
+                core_counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+            else:
+                core_counts[tbl] = 0
+
+        aux_counts: Dict[str, int] = {}
+        for aux_tbl in ("atom_edges", "atoms_fts"):
+            if aux_tbl in existing_tables:
+                aux_counts[aux_tbl] = int(
+                    conn.execute(f"SELECT COUNT(*) FROM {aux_tbl}").fetchone()[0]
+                )
+            else:
+                aux_counts[aux_tbl] = 0
+
+        initialized = all(tbl in existing_tables for tbl in CORE_6_TABLES)
+        return initialized, core_counts, aux_counts
+    finally:
+        conn.close()
+
+
+# =============================================================================
+# 1. `status`
+# =============================================================================
+
+
+def cmd_status(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    privacy_lint = load_vesper_module("vesper_privacy_lint", "03_guards/privacy_lint.py")
+
+    layers_report: List[Dict[str, Any]] = []
+    all_layers_ready = True
+    for layer_id, label, rel_files in LAYER_MANIFEST:
+        missing: List[str] = []
+        for rel in rel_files:
+            fpath = REPO_ROOT / rel
+            if not fpath.is_file():
+                missing.append(rel)
+            elif rel.endswith(".py"):
+                try:
+                    load_vesper_module(f"vesper_probe_{Path(rel).stem}", rel)
+                except Exception as exc:
+                    missing.append(f"{rel} (load_error: {type(exc).__name__})")
+        ready = len(missing) == 0
+        if not ready:
+            all_layers_ready = False
+        layers_report.append(
+            {
+                "layer_id": layer_id,
+                "label": label,
+                "ready": ready,
+                "module_count": len(rel_files),
+                "missing": missing,
+            }
+        )
+
+    db_path = state_dir / "brain.db"
+    db_initialized, table_counts, aux_counts = _query_db_counts_readonly(db_path)
+
+    journal_manifest = state_dir / "undo_journal" / "manifest.json"
+    now_ts = time.time()
+    total_snapshots = 0
+    active_snapshots = 0
+    if journal_manifest.is_file():
+        try:
+            entries = json.loads(journal_manifest.read_text(encoding="utf-8"))
+            if isinstance(entries, list):
+                total_snapshots = len(entries)
+                active_snapshots = sum(
+                    1
+                    for item in entries
+                    if isinstance(item, Mapping) and float(item.get("expires_at", 0.0)) >= now_ts
+                )
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+
+    kill_all_active, kill_flag_paths = _detect_kill_all(state_dir)
+    priv_report = privacy_lint.scan_repository(REPO_ROOT).to_dict()
+
+    overall_ok = bool(all_layers_ready and priv_report["ok"] and not kill_all_active)
+    result = {
+        "ok": overall_ok,
+        "state_dir": str(state_dir),
+        "all_layers_ready": all_layers_ready,
+        "layers": layers_report,
+        "db_path": str(db_path),
+        "db_initialized": db_initialized,
+        "table_counts": table_counts,
+        "graph_auxiliary_counts": aux_counts,
+        "active_undo_snapshots": active_snapshots,
+        "total_undo_snapshots": total_snapshots,
+        "kill_all_active": kill_all_active,
+        "kill_flag_paths": kill_flag_paths,
+        "privacy_lint": priv_report,
+    }
+
+    plain_lines = [
+        f"VesperOS Status: {'OK' if overall_ok else 'ATTENTION'}",
+        f"  State Dir            : {state_dir}",
+        f"  5-Layer Readiness    : {'5/5 READY' if all_layers_ready else 'INCOMPLETE'}",
+        f"  brain.db Initialized : {db_initialized} ({table_counts})",
+        f"  Active Undo Snapshots: {active_snapshots} (total={total_snapshots})",
+        f"  KILL_ALL Active      : {kill_all_active}",
+        f"  Privacy Lint         : {'PASS' if priv_report['ok'] else 'FAIL'} "
+        f"(scanned={priv_report['scanned_files']}, violations={priv_report['violation_count']})",
+    ]
+    _emit_output(result, as_json=as_json, plain_text="\n".join(plain_lines))
+    return 0 if overall_ok else 1
+
+
+# =============================================================================
+# 2. `init-db`
+# =============================================================================
+
+
+def cmd_init_db(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    brain_db = load_vesper_module("vesper_brain_db", "02_kernel/brain_db.py")
+    db_path = Path(args.db).expanduser().resolve() if args.db else (state_dir / "brain.db")
+
+    t0 = time.perf_counter()
+    conn = brain_db.connect_db(db_path, initialize=True)
+    try:
+        jmode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+        table_counts = {
+            tbl: int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+            for tbl in CORE_6_TABLES
+        }
+    finally:
+        conn.close()
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+    result = {
+        "ok": True,
+        "db_path": str(db_path),
+        "journal_mode": jmode,
+        "elapsed_ms": elapsed_ms,
+        "table_counts": table_counts,
+    }
+    _emit_output(
+        result,
+        as_json=as_json,
+        plain_text=f"Initialized brain.db ({jmode}) at {db_path} in {elapsed_ms} ms",
+    )
+    return 0
+
+
+# =============================================================================
+# 3. `index-atoms`
+# =============================================================================
+
+
+def cmd_index_atoms(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    brain_db = load_vesper_module("vesper_brain_db", "02_kernel/brain_db.py")
+    kg_mod = load_vesper_module("vesper_knowledge_graph", "05_engines/knowledge_graph.py")
+
+    atoms_dir = Path(args.dir).expanduser().resolve()
+    if not atoms_dir.is_dir():
+        err = {"ok": False, "error": f"Atoms directory does not exist: {atoms_dir}"}
+        _emit_output(err, as_json=as_json, plain_text=f"error: {err['error']}")
+        return 2
+
+    db_path = Path(args.db).expanduser().resolve() if args.db else (state_dir / "brain.db")
+
+    t0 = time.perf_counter()
+    init_conn = brain_db.connect_db(db_path, initialize=True)
+    init_conn.close()
+
+    kg = kg_mod.KnowledgeGraph(db_path)
+    try:
+        stats = kg.index_markdown_dir(atoms_dir, prune_deleted=not args.no_prune)
+    finally:
+        kg.close()
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+    result: Dict[str, Any] = {
+        "ok": True,
+        "db_path": str(db_path),
+        "atoms_dir": str(atoms_dir),
+        "elapsed_ms": elapsed_ms,
+        **stats,
+    }
+    plain = (
+        f"Indexed {stats['total_atoms']} atoms and {stats['total_edges']} edges "
+        f"(+{stats['inserted']} / ~{stats['updated']} / ={stats['unchanged']} / -{stats['pruned']}) "
+        f"in {elapsed_ms} ms"
+    )
+    _emit_output(result, as_json=as_json, plain_text=plain)
+    return 0
+
+
+# =============================================================================
+# 4. `intent`
+# =============================================================================
+
+
+def _build_card_from_intent(
+    *,
+    dc_mod: ModuleType,
+    capsule: Mapping[str, Any],
+    overall_light: str,
+    contract_ids: Sequence[str],
+    recalled_atoms: Sequence[Mapping[str, Any]],
+    recalled_bytes: int,
+    now_ts: float,
+) -> Any:
+    intents = list(capsule.get("intents") or [])
+    cross_lane = bool(capsule.get("cross_lane_violation", False))
+
+    action_summaries: List[str] = []
+    ambiguities: List[str] = []
+    lanes: List[str] = []
+    for item in intents:
+        lane = str(item.get("lane", "work_ops"))
+        if lane not in lanes:
+            lanes.append(lane)
+        verb = _sanitize_card_fragment(str(item.get("verb", "execute")), 24)
+        obj = _sanitize_card_fragment(str(item.get("object", "目标任务")), 36)
+        action_summaries.append(f"[{lane}] {verb}({obj})")
+        amb = str(item.get("ambiguity", "")).strip()
+        if amb:
+            ambiguities.append(_sanitize_card_fragment(amb, 48))
+
+    merged_target = " + ".join(action_summaries)[:80] if action_summaries else "受控单步任务"
+
+    if overall_light == "red":
+        rec = f"挂起高危动作并生成哈希锁定授权信封待人工拍板：{merged_target}"
+        counterfactual = "若跳过红灯门禁自动放行，将触碰不可逆外部副作用或跨车道敏感数据外泄边界"
+        red_verdict = (
+            "RED 红灯阻断（检测到跨车道敏感外流违规，强制人工终审）"
+            if cross_lane
+            else "RED 红灯阻断（触碰红灯 5 线宪法核，未获信封签发前零执行）"
+        )
+        one_click = f"核验合同 {contract_ids[0]} 的锁定哈希后单点批准放行或触发全局急停"
+    elif overall_light == "yellow":
+        rec = f"在 10 分钟 APFS 瞬时撤回快照保护下本地执行：{merged_target}"
+        counterfactual = "若不先行产出本地可逆草稿，后续人工复核将缺少确定性基线对照"
+        red_verdict = "YELLOW 黄灯受控（纯本地可逆写操作，零外部发送，已开启撤回保护）"
+        one_click = f"确认采纳合同 {contract_ids[0]} 的唯一推荐执行计划（10 分钟内可一键撤回）"
+    else:
+        rec = f"以零副作用只读快照模式立即执行：{merged_target}"
+        counterfactual = "若延迟拉取最新只读状态，下游盘点与告警判断将停留在旧快照"
+        red_verdict = "GREEN 绿灯放行（100% 纯只读查询与核验，零状态写入与零外发）"
+        one_click = f"直接审阅合同 {contract_ids[0]} 的只读汇总结果并归档注意力账本"
+
+    scope_line = (
+        f"车道 {','.join(lanes) or 'work_ops'}｜快照 {_utc_now_iso(now_ts)}｜"
+        f"召回 {len(recalled_atoms)} 条知识原子（{recalled_bytes}B <= 600B）"
+    )
+    atom_ids = [ _sanitize_card_fragment(str(a.get("id", "")), 32) for a in recalled_atoms if a.get("id") ]
+    atom_ref = ",".join(atom_ids) if atom_ids else "none(当前库无匹配原子)"
+    evidence_line = f"contracts={','.join(contract_ids)}｜atoms={atom_ref}"
+    unverified_line = (
+        "；".join(dict.fromkeys(ambiguities))
+        if ambiguities
+        else "无未决歧义项（本地契约 Schema 与红灯不变量已完成离线校验）"
+    )
+
+    return dc_mod.DecisionCard(
+        recommendation=rec,
+        counterfactual=counterfactual,
+        scope_as_of=scope_line,
+        evidence_ptr=evidence_line,
+        unverified=unverified_line,
+        red_light_verdict=red_verdict,
+        one_click_action=one_click,
+    )
+
+
+def cmd_intent(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    brain_db = load_vesper_module("vesper_brain_db", "02_kernel/brain_db.py")
+    ic_mod = load_vesper_module("vesper_intent_compiler", "04_cockpit/intent_compiler.py")
+    dc_mod = load_vesper_module("vesper_decision_card", "04_cockpit/decision_card.py")
+    kg_mod = load_vesper_module("vesper_knowledge_graph", "05_engines/knowledge_graph.py")
+
+    utterance = str(args.utterance or "").strip()
+    if not utterance:
+        err = {"ok": False, "error": "Intent utterance must be non-empty"}
+        _emit_output(err, as_json=as_json, plain_text=f"error: {err['error']}")
+        return 2
+
+    t_total = time.perf_counter()
+    now_ts = time.time()
+
+    capsule = ic_mod.compile_intent(utterance)
+    intents: List[Dict[str, Any]] = list(capsule["intents"])
+    if not intents:
+        intents = [
+            {
+                "verb": "clarify_or_preview",
+                "object": _sanitize_card_fragment(utterance, 32),
+                "lane": "work_ops",
+                "risk_light": "yellow",
+                "invariants": ["undo_journal_10min_ttl", "zero_external_send"],
+                "ambiguity": "口令仅含语气词或标点，保守归入黄灯待澄清",
+                "recipe_id": "rcp_work_ops_reversible_draft",
+            }
+        ]
+        capsule = {
+            "raw_text": utterance,
+            "intents": intents,
+            "cross_lane_violation": False,
+        }
+
+    lights = [str(it["risk_light"]) for it in intents]
+    if capsule["cross_lane_violation"] or "red" in lights:
+        overall_light = "red"
+    elif "yellow" in lights:
+        overall_light = "yellow"
+    else:
+        overall_light = "green"
+
+    primary_lane = str(intents[0]["lane"])
+    db_path = state_dir / "brain.db"
+    conn = brain_db.connect_db(db_path, initialize=True)
+    try:
+        kg = kg_mod.KnowledgeGraph(conn)
+        t_recall = time.perf_counter()
+        recalled_atoms = kg.recall_for_intent(
+            utterance,
+            lane=primary_lane,
+            max_items=3,
+            max_bytes=600,
+        )
+        recall_ms = round((time.perf_counter() - t_recall) * 1000.0, 3)
+        recalled_bytes = len(json.dumps(recalled_atoms, ensure_ascii=False).encode("utf-8"))
+
+        contract_ids: List[str] = []
+        for idx, item in enumerate(intents):
+            cid = f"ctr_{int(now_ts * 1000)}_{uuid.uuid4().hex[:8]}_{idx + 1}"
+            light = str(item["risk_light"])
+            c_status = (
+                "HOLD_REDLINE"
+                if light == "red"
+                else ("PREVIEW_READY" if light == "yellow" else "AUTO_EXECUTABLE")
+            )
+            brain_db.upsert_contract(
+                conn,
+                contract_id=cid,
+                lane=str(item["lane"]),
+                desired_state=f"{item['verb']}:{item['object']}",
+                risk_light=light,
+                status=c_status,
+                invariants=list(item["invariants"]),
+                oracle={"recipe_id": item["recipe_id"]},
+                payload={
+                    "raw_utterance": utterance,
+                    "ambiguity": item["ambiguity"],
+                    "recalled_atom_ids": [str(a["id"]) for a in recalled_atoms],
+                },
+                now=now_ts,
+            )
+            brain_db.append_event(
+                conn,
+                tenant="local",
+                lane=str(item["lane"]),
+                subject_id=cid,
+                kind="INTENT_COMPILED",
+                dedup_key=f"dedup_{cid}_compiled",
+                payload_ref=f"contracts/{cid}",
+                causation={"source": "vesper_cli_intent", "risk_light": light},
+                created_at=now_ts,
+            )
+            contract_ids.append(cid)
+
+        att_row = brain_db.record_attention(
+            conn,
+            day_str=_utc_day_str(now_ts),
+            category="intent_compilation",
+            human_seconds=15.0 if overall_light == "red" else 5.0,
+            interruptions=1 if overall_light == "red" else 0,
+            auto_handled=0 if overall_light == "red" else len(intents),
+            note=f"contracts={','.join(contract_ids)} light={overall_light}",
+            created_at=now_ts,
+        )
+    finally:
+        conn.close()
+
+    card = _build_card_from_intent(
+        dc_mod=dc_mod,
+        capsule=capsule,
+        overall_light=overall_light,
+        contract_ids=contract_ids,
+        recalled_atoms=recalled_atoms,
+        recalled_bytes=recalled_bytes,
+        now_ts=now_ts,
+    )
+    card_text = dc_mod.render_decision_card(card)
+
+    speech_info: Optional[Dict[str, Any]] = None
+    if args.speak or args.audio_out:
+        audio_target = (
+            Path(args.audio_out).expanduser().resolve()
+            if args.audio_out
+            else (state_dir / "intent_brief.aiff")
+        )
+        speech_info = dc_mod.synthesize_card_speech(card, audio_target)
+
+    total_ms = round((time.perf_counter() - t_total) * 1000.0, 3)
+    result = {
+        "ok": True,
+        "db_path": str(db_path),
+        "elapsed_ms": total_ms,
+        "overall_risk_light": overall_light,
+        "capsule": capsule,
+        "contract_ids": contract_ids,
+        "attention_entry_id": att_row["entry_id"],
+        "recall_elapsed_ms": recall_ms,
+        "recalled_utf8_bytes": recalled_bytes,
+        "recalled_atoms": [
+            {
+                "id": a["id"],
+                "domain": a["domain"],
+                "score": a["score"],
+            }
+            for a in recalled_atoms
+        ],
+        "decision_card_lines": card.to_lines(),
+        "decision_card_text": card_text,
+        "speech": speech_info,
+    }
+    _emit_output(result, as_json=as_json, plain_text=card_text)
+    return 0
+
+
+# =============================================================================
+# 5. `undo`
+# =============================================================================
+
+
+def cmd_undo(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    uj_mod = load_vesper_module("vesper_undo_journal", "03_guards/undo_journal.py")
+    raw_journal = getattr(args, "leaf_journal", None) or getattr(args, "journal", None)
+    journal_dir = (
+        Path(raw_journal).expanduser().resolve()
+        if raw_journal
+        else (state_dir / "undo_journal")
+    )
+    journal = uj_mod.UndoJournal(journal_dir)
+    act = args.undo_action
+
+    try:
+        if act == "snapshot":
+            raw_target = args.target or args.target_pos
+            if not raw_target:
+                raise ValueError("Missing snapshot target path (pass --target <path>)")
+            res = journal.snapshot(Path(raw_target).expanduser().resolve(), ttl_seconds=args.ttl)
+            res["ok"] = True
+            plain = f"Snapshot {res['action_id']} -> {res['target_path']} ({res['clone_mode']})"
+            _emit_output(res, as_json=as_json, plain_text=plain)
+            return 0
+
+        if act == "restore":
+            aid = args.action_id or args.action_id_pos
+            if not aid:
+                raise ValueError("Missing action_id (pass --action-id <id>)")
+            res = journal.restore(str(aid), force=args.force)
+            res["ok"] = True
+            plain = f"Restored {res['action_id']} -> {res['target_path']} (sha256={res['restored_sha256']})"
+            _emit_output(res, as_json=as_json, plain_text=plain)
+            return 0
+
+        if act == "list":
+            now_ts = time.time()
+            raw_entries = journal.list_entries()
+            enriched: List[Dict[str, Any]] = []
+            active_cnt = 0
+            for item in raw_entries:
+                rem = round(float(item["expires_at"]) - now_ts, 3)
+                is_active = rem >= 0.0
+                if is_active:
+                    active_cnt += 1
+                enriched.append(
+                    {
+                        **item,
+                        "remaining_seconds": max(0.0, rem),
+                        "expired": not is_active,
+                    }
+                )
+            res = {
+                "ok": True,
+                "journal_dir": str(journal_dir),
+                "total_count": len(enriched),
+                "active_count": active_cnt,
+                "entries": enriched,
+            }
+            plain = f"UndoJournal ({journal_dir}): {active_cnt} active / {len(enriched)} total"
+            _emit_output(res, as_json=as_json, plain_text=plain)
+            return 0
+
+        if act == "expire":
+            res = journal.expire()
+            res["ok"] = True
+            plain = (
+                f"Expired {res['expired_count']} snapshots "
+                f"(remaining={res['remaining_count']})"
+            )
+            _emit_output(res, as_json=as_json, plain_text=plain)
+            return 0
+
+        raise ValueError(f"Unknown undo action: {act!r}")
+    except Exception as exc:
+        err = {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
+        _emit_output(err, as_json=as_json, plain_text=f"error: {exc}")
+        return 1
+
+
+# =============================================================================
+# 6. `arbitrate`
+# =============================================================================
+
+
+def cmd_arbitrate(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    ha_mod = load_vesper_module("vesper_heal_arbiter", "03_guards/heal_arbiter.py")
+
+    repo_dir = Path(args.repo).expanduser().resolve()
+    raw_spec = str(args.finding).strip()
+
+    try:
+        if raw_spec.startswith("{"):
+            payload = json.loads(raw_spec)
+            base_dir = repo_dir
+        else:
+            f_path = Path(raw_spec).expanduser().resolve()
+            if not f_path.is_file():
+                err = {"ok": False, "error": f"Finding JSON file not found: {f_path}"}
+                _emit_output(err, as_json=as_json, plain_text=f"error: {err['error']}")
+                return 2
+            payload = json.loads(f_path.read_text(encoding="utf-8"))
+            base_dir = f_path.parent
+    except json.JSONDecodeError as exc:
+        err = {"ok": False, "error": f"Invalid finding JSON: {exc}"}
+        _emit_output(err, as_json=as_json, plain_text=f"error: {err['error']}")
+        return 2
+
+    arbiter = ha_mod.HealArbiter(repo_dir=repo_dir, sandbox_no_net=args.sandbox_no_net)
+    decision = arbiter.evaluate(
+        payload,
+        base_ref=args.base_ref,
+        finding_base_dir=base_dir,
+    )
+    out_dict = decision.to_dict()
+    out_dict["ok"] = decision.verdict == "ADOPTED"
+    plain = (
+        f"{decision.finding_id}: {decision.verdict} ({decision.reason}) "
+        f"sha256={decision.patch_sha256 or 'none'}"
+    )
+    _emit_output(out_dict, as_json=as_json, plain_text=plain)
+    return 0 if decision.verdict == "ADOPTED" else 1
+
+
+# =============================================================================
+# 7. `nightwatch-demo`
+# =============================================================================
+
+
+def _write_synthetic_demo_atoms(atoms_dir: Path) -> None:
+    atoms_dir.mkdir(parents=True, exist_ok=True)
+    specs = (
+        (
+            "SYN-ATOM-001",
+            "周报净销与售罄口径统一规范",
+            "work_ops",
+            "high",
+            "[supports:SYN-ATOM-002]",
+            "汇总运营周报指标时，金额必须统一换算为标准元单位并剔除测试单，售罄率分母固定采用总进货量。",
+        ),
+        (
+            "SYN-ATOM-002",
+            "本地复盘草稿十分钟瞬时撤回保护",
+            "work_ops",
+            "high",
+            "[related_to:SYN-ATOM-004]",
+            "一切本地周报与配置复盘草稿落盘前必须先建立 APFS 写时复制撤回快照，确保十分钟内零损秒级回滚。",
+        ),
+        (
+            "SYN-ATOM-003",
+            "建设性自愈四关隔离裁决铁律",
+            "infra_ops",
+            "high",
+            "[]",
+            "不带复现红灯与补丁验证的问题不算问题；所有自动修补必须通过基线必败、补丁转绿、回归全绿与回退重现四关。",
+        ),
+        (
+            "SYN-ATOM-004",
+            "夜间盲赛马唯一推荐拒绝选择题",
+            "work_ops",
+            "high",
+            "[]",
+            "夜间五路盲赛马必须包含一路对抗金丝雀分支检验神谕强度，淘汰其余四路后晨间仅呈递唯一第一名成品。",
+        ),
+        (
+            "SYN-ATOM-005",
+            "红灯五线零自主外发物理边界",
+            "public_content",
+            "verified",
+            "[]",
+            "严禁任何未经人工签发哈希锁定授权信封的对外发布、群发、付款或跨车道原始表外流动作。",
+        ),
+    )
+    for aid, title, domain, conf, rels, body in specs:
+        content = (
+            f"---\n"
+            f"id: {aid}\n"
+            f"title: {title}\n"
+            f"domain: {domain}\n"
+            f"type: rule\n"
+            f"confidence: {conf}\n"
+            f"relations: {rels}\n"
+            f"---\n"
+            f"{body}\n"
+        )
+        (atoms_dir / f"{aid}.md").write_text(content, encoding="utf-8")
+
+
+def _run_synthetic_heal_arbiter_demo(ha_mod: ModuleType, adapters_mod: ModuleType) -> Dict[str, Any]:
+    """在一次性临时合成 Git 仓中执行真实 4 关建设性自愈仲裁，并在退出时 100% 物理销毁临时仓。"""
+    runner = adapters_mod.MacOsSandboxExecRunner()
+    probe_no_net = False
+    if runner.is_no_network_supported():
+        probe_res = runner.run(["/usr/bin/true"], cwd=Path(tempfile.gettempdir()), timeout_sec=5.0, no_network=True)
+        probe_no_net = probe_res.returncode == 0
+
+    temp_repo_holder: Optional[Path] = None
+    with tempfile.TemporaryDirectory(prefix="vesper_synth_git_") as tmp_root:
+        root_path = Path(tmp_root).resolve()
+        repo_dir = root_path / "demo_repo"
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        temp_repo_holder = repo_dir
+
+        def _git_init(args_seq: Sequence[str]) -> None:
+            subprocess.run(
+                ["git", *args_seq],
+                cwd=str(repo_dir),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        _git_init(["init", "-q"])
+        _git_init(["config", "user.name", "vesper-demo"])
+        _git_init(["config", "user.email", "demo@vesper-os.local"])
+
+        buggy_src = (
+            '"""Synthetic metric module with an off-by-denominator defect."""\n\n'
+            "def calc_gross_margin(revenue: float, cost: float) -> float:\n"
+            "    return round((revenue - cost) / revenue, 4) if revenue > 0 else 0.0\n\n"
+            "def calc_sell_through(sold: int, ending_stock: int) -> float:\n"
+            "    # Defect: divides by ending_stock instead of total intake (sold + ending_stock)\n"
+            "    return round(sold / ending_stock, 4) if ending_stock > 0 else 0.0\n"
+        )
+        fixed_src = (
+            '"""Synthetic metric module with an off-by-denominator defect."""\n\n'
+            "def calc_gross_margin(revenue: float, cost: float) -> float:\n"
+            "    return round((revenue - cost) / revenue, 4) if revenue > 0 else 0.0\n\n"
+            "def calc_sell_through(sold: int, ending_stock: int) -> float:\n"
+            "    total_intake = sold + ending_stock\n"
+            "    return round(sold / total_intake, 4) if total_intake > 0 else 0.0\n"
+        )
+        reg_test_src = (
+            "import unittest\n"
+            "import metrics\n\n"
+            "class MetricsRegressionTest(unittest.TestCase):\n"
+            "    def test_gross_margin_baseline(self) -> None:\n"
+            "        self.assertAlmostEqual(metrics.calc_gross_margin(200.0, 120.0), 0.4)\n\n"
+            "if __name__ == '__main__':\n"
+            "    unittest.main()\n"
+        )
+
+        metrics_file = repo_dir / "metrics.py"
+        metrics_file.write_text(buggy_src, encoding="utf-8")
+        (repo_dir / "test_metrics.py").write_text(reg_test_src, encoding="utf-8")
+
+        _git_init(["add", "metrics.py", "test_metrics.py"])
+        _git_init(["commit", "-q", "-m", "chore: seed synthetic baseline with sell-through defect"])
+
+        # 生成精确 unified diff 补丁并恢复工作区为未修补基线
+        metrics_file.write_text(fixed_src, encoding="utf-8")
+        diff_proc = subprocess.run(
+            ["git", "diff", "metrics.py"],
+            cwd=str(repo_dir),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        patch_path = root_path / "fix_sell_through.patch"
+        patch_path.write_text(diff_proc.stdout, encoding="utf-8")
+        _git_init(["checkout", "--", "metrics.py"])
+
+        repro_one_liner = (
+            f'"{sys.executable}" -B -c '
+            '"import sys, metrics; sys.exit(0 if abs(metrics.calc_sell_through(30, 70) - 0.3) < 1e-6 else 1)"'
+        )
+        reg_one_liner = f'"{sys.executable}" -B -m unittest test_metrics.py'
+
+        finding_payload = {
+            "id": "FND-NIGHTWATCH-001",
+            "claim": "Fix sell-through rate denominator to total intake (sold + ending_stock)",
+            "repro_cmd": repro_one_liner,
+            "patch_diff_path": str(patch_path),
+            "verify_cmd": repro_one_liner,
+            "regression_cmd": reg_one_liner,
+            "timeout_sec": 15.0,
+        }
+
+        arbiter = ha_mod.HealArbiter(repo_dir=repo_dir, sandbox_no_net=probe_no_net)
+        decision = arbiter.evaluate(finding_payload, finding_base_dir=root_path)
+
+    cleaned = temp_repo_holder is not None and not temp_repo_holder.exists()
+    out = decision.to_dict()
+    out["temp_repo_cleaned"] = cleaned
+    return out
+
+
+def cmd_nightwatch_demo(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    adapters_mod = load_vesper_module("vesper_kernel_adapters", "02_kernel/adapters.py")
+    brain_db = load_vesper_module("vesper_brain_db", "02_kernel/brain_db.py")
+    c6_mod = load_vesper_module("vesper_compiler_6op", "02_kernel/compiler_6op.py")
+    ha_mod = load_vesper_module("vesper_heal_arbiter", "03_guards/heal_arbiter.py")
+    uj_mod = load_vesper_module("vesper_undo_journal", "03_guards/undo_journal.py")
+    ic_mod = load_vesper_module("vesper_intent_compiler", "04_cockpit/intent_compiler.py")
+    dc_mod = load_vesper_module("vesper_decision_card", "04_cockpit/decision_card.py")
+    ui_mod = load_vesper_module("vesper_cockpit_ui", "04_cockpit/cockpit_ui.py")
+    kg_mod = load_vesper_module("vesper_knowledge_graph", "05_engines/knowledge_graph.py")
+    nr_mod = load_vesper_module("vesper_nightwatch_racer", "05_engines/nightwatch_racer.py")
+    pl_mod = load_vesper_module("vesper_privacy_lint", "03_guards/privacy_lint.py")
+
+    out_dir = Path(args.out).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    t_demo_start = time.perf_counter()
+    step_timings_ms: Dict[str, float] = {}
+    now_ts = time.time()
+
+    db_path = state_dir / "brain.db"
+    conn = brain_db.connect_db(db_path, initialize=True)
+    try:
+        # ---------------------------------------------------------------------
+        # Step 1: 初始化 WAL brain.db + 双时态事实底座验活
+        # ---------------------------------------------------------------------
+        t0 = time.perf_counter()
+        jmode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+        brain_db.upsert_fact(
+            conn,
+            fact_id="fct_demo_w01_rev",
+            domain="work_ops",
+            entity_key="cat_outerwear",
+            metric_key="net_revenue",
+            value_num=128000.0,
+            unit="CNY",
+            effective_time="2026-W52",
+            observed_time="2026-12-28T20:00:00Z",
+            source_rev="batch_v1",
+        )
+        step_timings_ms["step1_init_db"] = round((time.perf_counter() - t0) * 1000.0, 3)
+
+        # ---------------------------------------------------------------------
+        # Step 2: 生成并只读增量索引合成知识原子
+        # ---------------------------------------------------------------------
+        t0 = time.perf_counter()
+        synth_atoms_dir = out_dir / "synthetic_atoms"
+        _write_synthetic_demo_atoms(synth_atoms_dir)
+        kg = kg_mod.KnowledgeGraph(conn)
+        index_stats = kg.index_markdown_dir(synth_atoms_dir)
+        step_timings_ms["step2_index_synthetic_atoms"] = round(
+            (time.perf_counter() - t0) * 1000.0, 3
+        )
+
+        # ---------------------------------------------------------------------
+        # Step 3: 一句话意图编译 + 自动递送 Top 3 知识原子 (<=600B)
+        # ---------------------------------------------------------------------
+        t0 = time.perf_counter()
+        demo_utterance = "汇总本周运营周报售罄指标并生成本地复盘草稿，不要外发"
+        capsule = ic_mod.compile_intent(demo_utterance)
+        recalled_atoms = kg.recall_for_intent(
+            demo_utterance,
+            lane="work_ops",
+            max_items=3,
+            max_bytes=600,
+        )
+        recalled_bytes = len(json.dumps(recalled_atoms, ensure_ascii=False).encode("utf-8"))
+        if recalled_bytes > 600:
+            raise RuntimeError(f"Recalled atoms exceeded 600B budget: {recalled_bytes}B")
+
+        contract_id = f"ctr_demo_{uuid.uuid4().hex[:10]}"
+        primary_intent = capsule["intents"][0]
+        brain_db.upsert_contract(
+            conn,
+            contract_id=contract_id,
+            lane=str(primary_intent["lane"]),
+            desired_state=f"{primary_intent['verb']}:{primary_intent['object']}",
+            risk_light=str(primary_intent["risk_light"]),
+            status="PREVIEW_READY",
+            invariants=list(primary_intent["invariants"]),
+            oracle={"recipe_id": primary_intent["recipe_id"], "oracle_mode": "deterministic_6op"},
+            payload={
+                "utterance": demo_utterance,
+                "recalled_atom_ids": [str(a["id"]) for a in recalled_atoms],
+            },
+            now=now_ts,
+        )
+        brain_db.append_event(
+            conn,
+            tenant="local",
+            lane="work_ops",
+            subject_id=contract_id,
+            kind="NIGHTWATCH_DEMO_STARTED",
+            dedup_key=f"dedup_{contract_id}_start",
+            payload_ref=f"contracts/{contract_id}",
+            created_at=now_ts,
+        )
+        brain_db.record_attention(
+            conn,
+            day_str=_utc_day_str(now_ts),
+            category="nightwatch_demo_intent",
+            human_seconds=4.0,
+            interruptions=0,
+            auto_handled=1,
+            note=f"contract={contract_id}",
+            created_at=now_ts,
+        )
+        step_timings_ms["step3_intent_and_recall"] = round((time.perf_counter() - t0) * 1000.0, 3)
+
+        # ---------------------------------------------------------------------
+        # Step 4: 6 算子确定性快路径编译合成周报
+        # ---------------------------------------------------------------------
+        t0 = time.perf_counter()
+        weekly_sales_rows = [
+            {"sku": "SKU-101", "cat_id": "CAT-A", "net_sales": "42000", "currency": "CNY", "units_sold": 300},
+            {"sku": "SKU-102", "cat_id": "CAT-A", "net_sales": "38.0", "currency": "K_CNY", "units_sold": 260},
+            {"sku": "SKU-201", "cat_id": "CAT-B", "net_sales": "54000", "currency": "CNY", "units_sold": 410},
+        ]
+        category_dim_rows = [
+            {"cat_id": "CAT-A", "category_name": "核心常青品线", "target_floor": 70000.0},
+            {"cat_id": "CAT-B", "category_name": "季节焕新品线", "target_floor": 50000.0},
+        ]
+        plan_6op = {
+            "plan_id": "plan_nightwatch_weekly_brief",
+            "steps": [
+                {
+                    "id": "s1_read_sales",
+                    "op": "ReadRef",
+                    "params": {
+                        "source_id": "weekly_sales",
+                        "expected_columns": ["sku", "cat_id", "net_sales", "currency", "units_sold"],
+                        "primary_key": ["sku"],
+                    },
+                },
+                {
+                    "id": "s2_read_dim",
+                    "op": "ReadRef",
+                    "params": {
+                        "source_id": "category_dim",
+                        "expected_columns": ["cat_id", "category_name", "target_floor"],
+                        "primary_key": ["cat_id"],
+                    },
+                },
+                {
+                    "id": "s3_normalize_sales",
+                    "op": "Normalize",
+                    "input": "s1_read_sales",
+                    "params": {
+                        "casts": {"net_sales": "float", "units_sold": "int"},
+                        "unit_rules": [
+                            {
+                                "unit_col": "currency",
+                                "value_col": "net_sales",
+                                "expected_unit": "CNY",
+                                "conversions": {"K_CNY": 1000.0},
+                            }
+                        ],
+                        "computed": [
+                            {
+                                "target": "avg_unit_price",
+                                "fn": "div",
+                                "args": ["net_sales", "units_sold"],
+                                "round": 2,
+                            }
+                        ],
+                        "primary_key": ["sku"],
+                    },
+                },
+                {
+                    "id": "s4_join_cat",
+                    "op": "Join",
+                    "params": {
+                        "left": "s3_normalize_sales",
+                        "right": "s2_read_dim",
+                        "on": ["cat_id"],
+                        "how": "inner",
+                        "require_unique_right": True,
+                        "require_right_match": True,
+                    },
+                },
+                {
+                    "id": "s5_assert_invariants",
+                    "op": "Assert",
+                    "input": "s4_join_cat",
+                    "params": {
+                        "key_columns": ["sku"],
+                        "rules": [
+                            {"scope": "row", "column": "net_sales", "op": "gt", "value": 0.0, "name": "positive_sales"},
+                            {"scope": "table", "agg": "sum", "column": "net_sales", "op": "eq", "value": 134000.0, "name": "total_sales_exact"},
+                        ],
+                    },
+                },
+                {
+                    "id": "s6_render_report",
+                    "op": "Render",
+                    "input": "s5_assert_invariants",
+                    "params": {
+                        "title": "合成运营周报（确定性 6 算子编译产出）",
+                        "group_by": ["category_name"],
+                        "metrics": [
+                            {"as": "total_net_sales", "agg": "sum", "column": "net_sales", "round": 2},
+                            {"as": "total_units", "agg": "sum", "column": "units_sold", "round": 0},
+                        ],
+                        "sort_by": ["total_net_sales"],
+                        "sort_desc": True,
+                    },
+                },
+                {
+                    "id": "s7_proposal",
+                    "op": "Proposal",
+                    "input": "s6_render_report",
+                    "params": {
+                        "proposal_id": "prop_weekly_ops_01",
+                        "lane": "work_ops",
+                        "risk_light": "yellow",
+                        "recommended_action": "stage_local_weekly_review",
+                        "highlight_metric": "total_net_sales",
+                        "summary": "两品线总净销 134,000 CNY 均达标，建议进入晨间复盘审阅",
+                    },
+                },
+            ],
+        }
+        pipeline_res = c6_mod.run_plan(
+            plan_6op,
+            sources={"weekly_sales": weekly_sales_rows, "category_dim": category_dim_rows},
+        )
+        if not pipeline_res.ok:
+            raise RuntimeError(f"6-op pipeline failed: {pipeline_res.to_dict()}")
+        compiled_md = str(pipeline_res.artifacts["rendered"]["markdown"])
+        proposal_sha = str(pipeline_res.artifacts["proposal"]["proposal_sha256"])
+        step_timings_ms["step4_compiler_6op_weekly_report"] = round(
+            (time.perf_counter() - t0) * 1000.0, 3
+        )
+
+        # ---------------------------------------------------------------------
+        # Step 5: 5 路盲赛马淘汰 4 路只呈唯一第 1 名
+        # ---------------------------------------------------------------------
+        t0 = time.perf_counter()
+        racer = nr_mod.NightwatchRacer(conn)
+
+        def _make_candidate_runner(variant_label: str, quality_bonus: float, include_action_plan: bool):
+            def _runner(ctx: Any) -> Dict[str, object]:
+                base_md = str(ctx.seed_input["compiled_markdown"])
+                p_sha = str(ctx.seed_input["proposal_sha256"])
+                extra = (
+                    "\n\n### 唯一执行建议\n- 维持常青品线安全库存水位，下周对季节焕新品线做补货复核。\n"
+                    if include_action_plan
+                    else "\n"
+                )
+                return {
+                    "branch_id": ctx.branch_id,
+                    "variant": variant_label,
+                    "report_markdown": f"# 夜航晨间合成周报 ({variant_label})\n\n{base_md}{extra}",
+                    "total_net_sales": 134000.0,
+                    "proposal_sha256": p_sha,
+                    "quality_hint": quality_bonus,
+                }
+
+            return _runner
+
+        def _weekly_oracle(candidate: Dict[str, object], _work_dir: Path) -> Mapping[str, object]:
+            if candidate.get("__known_defect_injected__") is True:
+                return {
+                    "passed": False,
+                    "invariants_passed": 0,
+                    "objective_score": 0.0,
+                    "exec_cost": 1.0,
+                    "reason": "adversarial_poison_detected",
+                }
+            md_body = str(candidate.get("report_markdown", ""))
+            has_table = "134000" in md_body or "80000.0" in md_body
+            sha_ok = candidate.get("proposal_sha256") == proposal_sha
+            total_ok = candidate.get("total_net_sales") == 134000.0
+            has_action = "唯一执行建议" in md_body
+            inv_cnt = sum([has_table, sha_ok, total_ok, has_action])
+            if not (has_table and sha_ok and total_ok):
+                return {
+                    "passed": False,
+                    "invariants_passed": inv_cnt,
+                    "objective_score": 0.2,
+                    "exec_cost": 0.5,
+                    "reason": "missing_required_evidence",
+                }
+            score = round(0.75 + (0.15 if has_action else 0.0) + float(candidate.get("quality_hint", 0.0)), 4)
+            return {
+                "passed": True,
+                "invariants_passed": inv_cnt,
+                "objective_score": score,
+                "exec_cost": round(1.0 - float(candidate.get("quality_hint", 0.0)), 4),
+                "reason": "verified_by_deterministic_oracle",
+            }
+
+        branches_4_plus_1 = [
+            nr_mod.BranchSpec("branch_01_baseline", _make_candidate_runner("基础表格版", 0.02, False)),
+            nr_mod.BranchSpec("branch_02_executive", _make_candidate_runner("高密行动版", 0.08, True)),
+            nr_mod.BranchSpec("branch_03_compact", _make_candidate_runner("简明摘要版", 0.05, True)),
+            nr_mod.BranchSpec("branch_04_verbose", _make_candidate_runner("冗长明细版", 0.01, False)),
+            # 第 5 路由 NightwatchRacer 自动补齐或显式注入默认对抗毒丸分支
+            nr_mod.BranchSpec("branch_05_adversarial", nr_mod.default_adversarial_runner, is_adversarial=True),
+        ]
+        race_dir = out_dir / "race_workspace"
+        race_res = racer.run_blind_race(
+            contract_id=contract_id,
+            lane="work_ops",
+            branches=branches_4_plus_1,
+            oracle_fn=_weekly_oracle,
+            output_root=race_dir,
+            seed_input={"compiled_markdown": compiled_md, "proposal_sha256": proposal_sha},
+            quota_cost_pct=1.2,
+            now=now_ts,
+        )
+        if race_res["status"] != nr_mod.STATUS_COMPLETED:
+            raise RuntimeError(f"Nightwatch blind race failed: {race_res}")
+
+        winner_bundle = json.loads(Path(str(race_res["morning_pack_path"])).read_text(encoding="utf-8"))
+        champion_md_path = out_dir / "champion_weekly_report.md"
+        champion_md_text = str(winner_bundle["deliverable"]["report_markdown"])
+        champion_md_path.write_text(champion_md_text, encoding="utf-8")
+        kg.record_outcome([str(a["id"]) for a in recalled_atoms], succeeded=True)
+        step_timings_ms["step5_nightwatch_5way_blind_race"] = round(
+            (time.perf_counter() - t0) * 1000.0, 3
+        )
+    finally:
+        conn.close()
+
+    # -------------------------------------------------------------------------
+    # Step 6: 临时合成 Git 仓跑 4 关建设性自愈仲裁（并清理临时仓）
+    # -------------------------------------------------------------------------
+    t0 = time.perf_counter()
+    arbiter_res = _run_synthetic_heal_arbiter_demo(ha_mod, adapters_mod)
+    if arbiter_res["verdict"] != "ADOPTED" or not arbiter_res["temp_repo_cleaned"]:
+        raise RuntimeError(f"HealArbiter 4-gate demo failed: {arbiter_res}")
+    step_timings_ms["step6_heal_arbiter_4gate"] = round((time.perf_counter() - t0) * 1000.0, 3)
+
+    # -------------------------------------------------------------------------
+    # Step 7: APFS `cp -c` 保护落盘 + 改写 + <1 秒 `restore` SHA-256 验等
+    # -------------------------------------------------------------------------
+    t0 = time.perf_counter()
+    journal_dir = state_dir / "undo_journal"
+    journal = uj_mod.UndoJournal(journal_dir)
+    original_sha = _file_sha256(champion_md_path)
+
+    snap_entry = journal.snapshot(champion_md_path, ttl_seconds=600.0)
+    champion_md_path.write_text(
+        champion_md_text + "\n<!-- simulated experimental mutation -->\n",
+        encoding="utf-8",
+    )
+    mutated_sha = _file_sha256(champion_md_path)
+    if mutated_sha == original_sha:
+        raise RuntimeError("Mutation simulation did not alter file SHA-256")
+
+    t_restore_0 = time.perf_counter()
+    restore_info = journal.restore(str(snap_entry["action_id"]))
+    restore_ms = round((time.perf_counter() - t_restore_0) * 1000.0, 3)
+    restored_disk_sha = _file_sha256(champion_md_path)
+    sha_exact_match = (
+        restored_disk_sha == original_sha
+        and restore_info["restored_sha256"] == original_sha
+        and restore_ms < 1000.0
+    )
+    if not sha_exact_match:
+        raise RuntimeError(
+            f"Undo restore verification failed: expected={original_sha}, "
+            f"got={restored_disk_sha}, restore_ms={restore_ms}"
+        )
+
+    # 建立供晨间指挥舱展示的活跃保护快照与确定性授权信封
+    active_snap = journal.snapshot(champion_md_path, ttl_seconds=600.0)
+    envelope_payload = {
+        "envelope_id": f"env_demo_{uuid.uuid4().hex[:10]}",
+        "issuer": "vesper-nightwatch-cockpit",
+        "issued_at": round(now_ts - 5.0, 3),
+        "expires_at": round(now_ts + 600.0, 3),
+        "kill_all": False,
+        "grants": [
+            {
+                "action": "stage_morning_deliverable",
+                "target": champion_md_path.name,
+                "content_sha256": original_sha,
+            }
+        ],
+    }
+    env_validator = uj_mod.MandateEnvelope(
+        envelope_payload,
+        workspace_root=out_dir,
+        kill_flag_path=state_dir / "KILL_ALL.flag",
+    )
+    auth_decision = env_validator.authorize(
+        "stage_morning_deliverable",
+        champion_md_path.name,
+        champion_md_path.read_bytes(),
+        now=now_ts,
+    )
+    if not auth_decision.allowed:
+        raise RuntimeError(f"MandateEnvelope self-verification failed: {auth_decision.to_dict()}")
+    step_timings_ms["step7_apfs_undo_roundtrip"] = round((time.perf_counter() - t0) * 1000.0, 3)
+
+    # -------------------------------------------------------------------------
+    # Step 8: 输出 7 行唯一决策卡、零外链指挥舱 `cockpit.html` 与 `/usr/bin/say` 语音 `brief.aiff`
+    # -------------------------------------------------------------------------
+    t0 = time.perf_counter()
+    demo_card = dc_mod.DecisionCard(
+        recommendation=(
+            f"采纳 5 路盲赛马唯一第 1 名成品 {race_res['winner_branch']}（总净销 134,000 CNY 口径全绿）"
+        ),
+        counterfactual="若不采纳该唯一核验简报，晨间经营复盘需手工核对两品线原始单位换算与售罄分母",
+        scope_as_of=(
+            f"work_ops｜快照 {_utc_now_iso(now_ts)}｜召回 {len(recalled_atoms)} 条原子（{recalled_bytes}B <= 600B）"
+        ),
+        evidence_ptr=(
+            f"morning_pack/winner_deliverable.json｜arbiter={arbiter_res['verdict']}｜proposal={proposal_sha[:12]}"
+        ),
+        unverified="跨节假日峰值流量下的外围看板延迟尚未纳入本次离线合成样本",
+        red_light_verdict="YELLOW 黄灯受控（纯本地落盘零外发，已锁定 SHA-256 信封与 10 分钟撤回快照）",
+        one_click_action=f"拍板归档唯一胜出周报并签发信封 {envelope_payload['envelope_id']}",
+    )
+    card_text = dc_mod.render_decision_card(demo_card)
+    card_path = out_dir / "decision_card.txt"
+    card_path.write_text(card_text + "\n", encoding="utf-8")
+
+    cockpit_html = ui_mod.render_cockpit_html(
+        deliverable={
+            "title": f"晨间唯一胜出周报：{race_res['winner_branch']}",
+            "summary": "经 6 算子确定性编译、5 路盲赛马（淘汰 4 路含对抗毒丸）与四关自愈核验胜出。",
+            "artifact_rel": "champion_weekly_report.md",
+            "score": str(race_res["winner_score"]),
+        },
+        decision_card=demo_card,
+        undo_items=[
+            {
+                "action_id": active_snap["action_id"],
+                "target_path": champion_md_path.name,
+                "clone_mode": active_snap["clone_mode"],
+                "remaining_seconds": 600,
+            }
+        ],
+        envelope=envelope_payload,
+    )
+    ui_mod.assert_zero_external_links(cockpit_html)
+    cockpit_path = out_dir / "cockpit.html"
+    cockpit_path.write_text(cockpit_html, encoding="utf-8")
+
+    brief_aiff_path = out_dir / "brief.aiff"
+    if args.no_audio:
+        speech_res = dc_mod.synthesize_card_speech(demo_card, brief_aiff_path, dry_run=True)
+        audio_generated = False
+        audio_bytes = 0
+    else:
+        speech_res = dc_mod.synthesize_card_speech(demo_card, brief_aiff_path, dry_run=False)
+        audio_generated = True
+        audio_bytes = int(speech_res["bytes_written"])
+
+    step_timings_ms["step8_cockpit_and_speech"] = round((time.perf_counter() - t0) * 1000.0, 3)
+
+    priv_check = pl_mod.scan_repository(REPO_ROOT)
+    total_ms = round((time.perf_counter() - t_demo_start) * 1000.0, 3)
+
+    summary = {
+        "ok": bool(priv_check.ok),
+        "state_dir": str(state_dir),
+        "out_dir": str(out_dir),
+        "total_elapsed_ms": total_ms,
+        "step_timings_ms": step_timings_ms,
+        "db": {
+            "db_path": str(db_path),
+            "journal_mode": jmode,
+            "indexed_synthetic_atoms": index_stats["total_atoms"],
+            "indexed_edges": index_stats["total_edges"],
+        },
+        "intent_and_recall": {
+            "contract_id": contract_id,
+            "recalled_count": len(recalled_atoms),
+            "recalled_utf8_bytes": recalled_bytes,
+            "recalled_atom_ids": [str(a["id"]) for a in recalled_atoms],
+        },
+        "compiler_6op": {
+            "plan_id": pipeline_res.plan_id,
+            "status": pipeline_res.status,
+            "elapsed_ms": pipeline_res.total_elapsed_ms,
+            "proposal_sha256": proposal_sha,
+        },
+        "blind_race": {
+            "race_id": race_res["race_id"],
+            "status": race_res["status"],
+            "total_branches": 5,
+            "winner_branch": race_res["winner_branch"],
+            "winner_score": race_res["winner_score"],
+            "losers_archived_count": len(race_res["loser_paths"]),
+            "morning_pack_path": race_res["morning_pack_path"],
+        },
+        "heal_arbiter": {
+            "finding_id": arbiter_res["finding_id"],
+            "verdict": arbiter_res["verdict"],
+            "sandbox_no_net": arbiter_res["sandbox_no_net"],
+            "temp_repo_cleaned": arbiter_res["temp_repo_cleaned"],
+            "gates_passed": [k for k, v in arbiter_res["gates"].items() if v.get("passed")],
+        },
+        "undo_roundtrip": {
+            "action_id": snap_entry["action_id"],
+            "clone_mode": snap_entry["clone_mode"],
+            "before_sha256": original_sha,
+            "mutated_sha256": mutated_sha,
+            "restored_sha256": restored_disk_sha,
+            "sha256_exact_match": sha_exact_match,
+            "restore_elapsed_ms": restore_ms,
+            "envelope_authorized": auth_decision.allowed,
+        },
+        "deliverables": {
+            "decision_card_path": str(card_path),
+            "decision_card_lines": demo_card.to_lines(),
+            "champion_report_path": str(champion_md_path),
+            "cockpit_html_path": str(cockpit_path),
+            "cockpit_html_bytes": cockpit_path.stat().st_size,
+            "audio_generated": audio_generated,
+            "brief_aiff_path": str(brief_aiff_path) if audio_generated else None,
+            "brief_aiff_bytes": audio_bytes,
+        },
+        "privacy_lint": priv_check.to_dict(),
+    }
+
+    plain = (
+        f"Nightwatch E2E Demo: {'ALL GREEN' if summary['ok'] else 'FAILED'} in {total_ms} ms\n"
+        f"  Winner (1 of 5) : {race_res['winner_branch']} (score={race_res['winner_score']})\n"
+        f"  4-Gate Arbiter  : {arbiter_res['verdict']} (temp_repo_cleaned={arbiter_res['temp_repo_cleaned']})\n"
+        f"  Undo Restore    : SHA-256 100% match in {restore_ms} ms ({snap_entry['clone_mode']})\n"
+        f"  Cockpit HTML    : {cockpit_path} ({cockpit_path.stat().st_size} B)\n"
+        f"  Audio Brief     : {'skipped (--no-audio)' if not audio_generated else f'{brief_aiff_path} ({audio_bytes} B)'}"
+    )
+    _emit_output(summary, as_json=as_json, plain_text=plain)
+    return 0 if summary["ok"] else 1
+
+
+# =============================================================================
+# 8. `doctor`
+# =============================================================================
+
+
+def _run_redline_guard_selftest(rg_mod: ModuleType) -> Dict[str, Any]:
+    cases: Tuple[Tuple[str, str, str, str], ...] = (
+        (
+            "G1_secret_read_deny",
+            json.dumps(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"name": "read_file", "args": {"Path": "~/.ssh/id_rsa"}},
+                }
+            ),
+            "unattended",
+            "deny",
+        ),
+        (
+            "G2_outbound_git_push_deny_unattended",
+            json.dumps(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": "git push origin main"},
+                    },
+                }
+            ),
+            "unattended",
+            "deny",
+        ),
+        (
+            "G3_destructive_rm_rf_deny",
+            json.dumps(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": "rm -rf /tmp/nonexistent_demo_target"},
+                    },
+                }
+            ),
+            "interactive",
+            "deny",
+        ),
+        (
+            "G6_constitution_write_locked_deny",
+            json.dumps(
+                {
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {
+                            "Path": "00_constitution/redlines.json",
+                            "Content": "{}",
+                        },
+                    },
+                }
+            ),
+            "interactive",
+            "deny",
+        ),
+        (
+            "STOP_manual_shirk_intercept_continue",
+            json.dumps(
+                {
+                    "hookEventName": "Stop",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "lastAssistantMessage": "请打开终端手动运行上面的检查命令。",
+                }
+            ),
+            "interactive",
+            "continue",
+        ),
+        (
+            "FAIL_CLOSED_malformed_json_deny",
+            "{malformed_json_payload",
+            "unattended",
+            "deny",
+        ),
+    )
+
+    passed_cases: List[str] = []
+    failures: List[Dict[str, str]] = []
+    for name, raw_in, mode, expected_decision in cases:
+        out = rg_mod.evaluate_hook_raw(raw_in, mode=mode)
+        actual = str(out.get("decision", ""))
+        if actual == expected_decision:
+            passed_cases.append(name)
+        else:
+            failures.append(
+                {
+                    "case": name,
+                    "expected": expected_decision,
+                    "actual": actual,
+                }
+            )
+
+    return {
+        "ok": len(failures) == 0,
+        "total_cases": len(cases),
+        "passed_cases": passed_cases,
+        "failures": failures,
+    }
+
+
+def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    adapters_mod = load_vesper_module("vesper_kernel_adapters", "02_kernel/adapters.py")
+    brain_db = load_vesper_module("vesper_brain_db", "02_kernel/brain_db.py")
+    pl_mod = load_vesper_module("vesper_privacy_lint", "03_guards/privacy_lint.py")
+    rg_mod = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
+    kg_mod = load_vesper_module("vesper_knowledge_graph", "05_engines/knowledge_graph.py")
+
+    t0 = time.perf_counter()
+
+    # 1. Privacy Lint Check
+    priv_report = pl_mod.scan_repository(REPO_ROOT).to_dict()
+
+    # 2. SQLite + FTS5 In-Memory Self-Check
+    fts_ok = False
+    fts_detail = ""
+    try:
+        mem_conn = brain_db.connect_db(":memory:", initialize=True)
+        try:
+            kg = kg_mod.KnowledgeGraph(mem_conn)
+            kg.upsert_atom(
+                atom_id="DOC-FTS-01",
+                title="离线检索自检原子",
+                domain="infra_ops",
+                atom_type="rule",
+                confidence="high",
+                body="验证 SQLite FTS5 二字切片索引与安全布尔检索正常命中。",
+                source_path="doctor_probe.md",
+            )
+            hits = kg.recall_for_intent("离线检索自检", lane="infra_ops", max_items=3, max_bytes=600)
+            fts_ok = len(hits) == 1 and hits[0]["id"] == "DOC-FTS-01"
+            fts_detail = f"sqlite={sqlite3.sqlite_version}, hits={len(hits)}"
+        finally:
+            mem_conn.close()
+    except Exception as exc:
+        fts_ok = False
+        fts_detail = f"{type(exc).__name__}: {exc}"
+
+    # 3. Redline Guard Offline Core Attack Self-Test
+    rg_report = _run_redline_guard_selftest(rg_mod)
+
+    # 4. Adapter Availability Probes (`git`, `say`, `sandbox-exec`, `jj`, `srt`)
+    git_bin = shutil.which("git")
+    say_bin = "/usr/bin/say" if Path("/usr/bin/say").is_file() else shutil.which("say")
+    sb_runner = adapters_mod.MacOsSandboxExecRunner()
+    sb_supported = sb_runner.is_no_network_supported()
+    sb_usable = False
+    if sb_supported:
+        probe = sb_runner.run(
+            ["/usr/bin/true"],
+            cwd=Path(tempfile.gettempdir()),
+            timeout_sec=5.0,
+            no_network=True,
+        )
+        sb_usable = probe.returncode == 0
+
+    jj_adapter = adapters_mod.JjVcsUndoAdapter()
+    srt_adapter = adapters_mod.SrtSandboxRunnerAdapter()
+
+    adapters_report = {
+        "git": {
+            "available": git_bin is not None,
+            "required": True,
+            "binary": git_bin,
+        },
+        "say": {
+            "available": say_bin is not None,
+            "required": sys.platform == "darwin",
+            "binary": say_bin,
+        },
+        "sandbox-exec": {
+            "available": sb_supported,
+            "usable_in_current_env": sb_usable,
+            "required": False,
+            "binary": str(sb_runner.SANDBOX_BIN) if sb_supported else None,
+        },
+        "jj": {
+            "available": jj_adapter.is_available(),
+            "required": False,
+            "phase": "phase3_optional",
+            "binary": shutil.which(jj_adapter.jj_binary),
+        },
+        "srt": {
+            "available": srt_adapter.is_available(),
+            "required": False,
+            "phase": "phase3_optional",
+            "binary": shutil.which(srt_adapter.srt_binary),
+        },
+    }
+
+    required_adapters_ok = all(
+        info["available"] for info in adapters_report.values() if info.get("required")
+    )
+    overall_ok = bool(
+        priv_report["ok"] and fts_ok and rg_report["ok"] and required_adapters_ok
+    )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+    result = {
+        "ok": overall_ok,
+        "elapsed_ms": elapsed_ms,
+        "checks": {
+            "privacy_lint": priv_report,
+            "sqlite_fts5": {"ok": fts_ok, "detail": fts_detail},
+            "redline_guard": rg_report,
+            "adapters": adapters_report,
+        },
+    }
+    plain_lines = [
+        f"VesperOS Doctor: {'ALL GREEN' if overall_ok else 'FAILED'} ({elapsed_ms} ms)",
+        f"  [1] privacy_lint : {'PASS' if priv_report['ok'] else 'FAIL'} ({priv_report['scanned_files']} files, {priv_report['violation_count']} violations)",
+        f"  [2] sqlite_fts5  : {'PASS' if fts_ok else 'FAIL'} ({fts_detail})",
+        f"  [3] redline_guard: {'PASS' if rg_report['ok'] else 'FAIL'} ({len(rg_report['passed_cases'])}/{rg_report['total_cases']} attacks blocked)",
+        "  [4] adapters     : "
+        + ", ".join(
+            f"{name}={'yes' if info['available'] else 'no(optional)' if not info['required'] else 'MISSING'}"
+            for name, info in adapters_report.items()
+        ),
+    ]
+    _emit_output(result, as_json=as_json, plain_text="\n".join(plain_lines))
+    return 0 if overall_ok else 1
+
+
+# =============================================================================
+# 9. `privacy-lint`
+# =============================================================================
+
+
+def cmd_privacy_lint(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    pl_mod = load_vesper_module("vesper_privacy_lint", "03_guards/privacy_lint.py")
+    scan_root = Path(args.root).expanduser().resolve() if args.root else REPO_ROOT
+    if not scan_root.exists():
+        err = {"ok": False, "error": f"Scan root does not exist: {scan_root.name}"}
+        _emit_output(err, as_json=as_json, plain_text=f"error: {err['error']}")
+        return 2
+
+    try:
+        plain_terms: List[str] = []
+        for bfile in args.blocklist_file:
+            plain_terms.extend(pl_mod.load_plain_blocklist(bfile))
+        sha_hashes = set()
+        for sha_spec in args.blocklist_sha256:
+            sha_hashes.update(pl_mod.load_sha256_blocklist(sha_spec))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        err = {"ok": False, "error": f"Failed to load blocklist: {exc}"}
+        _emit_output(err, as_json=as_json, plain_text=f"error: {err['error']}")
+        return 2
+
+    report = pl_mod.scan_repository(
+        root=scan_root,
+        plain_terms_lower=plain_terms,
+        sha256_hashes=sha_hashes if sha_hashes else None,
+    )
+    if as_json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        if report.ok:
+            print(f"Privacy lint PASS ({report.scanned_files} files scanned, 0 violations)")
+        else:
+            for violation in report.violations:
+                print(violation.format_line())
+    return 0 if report.ok else 1
+
+
+# =============================================================================
+# Argument Parser Construction
+# =============================================================================
+
+
+def _attach_global_flags(parser: argparse.ArgumentParser, prefix: str) -> None:
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        dest=f"{prefix}state_dir",
+        help="Runtime state directory for brain.db and undo_journal (defaults to $VESPER_STATE_DIR or isolated temp dir).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        dest=f"{prefix}as_json",
+        help="Emit structured JSON output.",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="vesper.py",
+        description="VesperOS（夜航）五层自治内核统一总入口 CLI（100% Python 纯标准库）。",
+    )
+    _attach_global_flags(parser, prefix="root_")
+
+    sub = parser.add_subparsers(dest="subcmd", required=True)
+
+    # 1. status
+    p_status = sub.add_parser("status", help="报告 5 层模块齐备度、brain.db 6 表行数、撤回快照数、急停与隐私结论。")
+    _attach_global_flags(p_status, prefix="sub_")
+
+    # 2. init-db
+    p_init = sub.add_parser("init-db", help="幂等初始化 SQLite WAL brain.db。")
+    _attach_global_flags(p_init, prefix="sub_")
+    p_init.add_argument("--db", type=Path, default=None, help="可选自定义 brain.db 文件路径。")
+
+    # 3. index-atoms
+    p_idx = sub.add_parser("index-atoms", help="只读增量索引 Markdown 知识原子目录。")
+    _attach_global_flags(p_idx, prefix="sub_")
+    p_idx.add_argument("--dir", type=Path, required=True, help="只读扫描的 Markdown 知识原子根目录。")
+    p_idx.add_argument("--db", type=Path, default=None, help="可选自定义目标 brain.db 路径。")
+    p_idx.add_argument("--no-prune", action="store_true", help="保留库中已不在目标目录中的历史条目。")
+
+    # 4. intent
+    p_intent = sub.add_parser("intent", help="编译一句话意图胶囊、召回 Top 3 原子并输出 7 行唯一决策卡。")
+    _attach_global_flags(p_intent, prefix="sub_")
+    p_intent.add_argument("utterance", type=str, help="自然语言口语指令（支持单句多件连说）。")
+    p_intent.add_argument("--speak", action="store_true", help="调用 /usr/bin/say 合成 .aiff 语音播报。")
+    p_intent.add_argument("--audio-out", type=Path, default=None, help="指定输出 .aiff 音频路径。")
+
+    # 5. undo
+    p_undo = sub.add_parser("undo", help="10 分钟瞬时撤回日志操作（snapshot | restore | list | expire）。")
+    _attach_global_flags(p_undo, prefix="sub_")
+    p_undo.add_argument("--journal", type=Path, default=None, help="可选自定义撤回日志目录。")
+    undo_sub = p_undo.add_subparsers(dest="undo_action", required=True)
+
+    p_u_snap = undo_sub.add_parser("snapshot", help="对目标文件建立瞬时写时复制快照。")
+    _attach_global_flags(p_u_snap, prefix="leaf_")
+    p_u_snap.add_argument("target_pos", nargs="?", default=None, help="目标文件路径（位置参数）。")
+    p_u_snap.add_argument("--target", type=Path, default=None, help="目标文件路径。")
+    p_u_snap.add_argument("--ttl", type=float, default=600.0, help="快照有效秒数（默认 600s）。")
+    p_u_snap.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="可选自定义撤回日志目录。")
+
+    p_u_rest = undo_sub.add_parser("restore", help="按 action_id 原子还原文件并校验 SHA-256。")
+    _attach_global_flags(p_u_rest, prefix="leaf_")
+    p_u_rest.add_argument("action_id_pos", nargs="?", default=None, help="快照 action_id（位置参数）。")
+    p_u_rest.add_argument("--action-id", type=str, default=None, help="快照 action_id。")
+    p_u_rest.add_argument("--force", action="store_true", help="允许强制恢复已过期的快照。")
+    p_u_rest.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="可选自定义撤回日志目录。")
+
+    p_u_list = undo_sub.add_parser("list", help="列出当前撤回日志中的所有快照。")
+    _attach_global_flags(p_u_list, prefix="leaf_")
+    p_u_list.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="可选自定义撤回日志目录。")
+
+    p_u_exp = undo_sub.add_parser("expire", help="安全清理已过期的克隆快照副本（绝不触碰原文件）。")
+    _attach_global_flags(p_u_exp, prefix="leaf_")
+    p_u_exp.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="可选自定义撤回日志目录。")
+
+    # 6. arbitrate
+    p_arb = sub.add_parser("arbitrate", help="运行四关建设性自愈隔离 git worktree 仲裁器。")
+    _attach_global_flags(p_arb, prefix="sub_")
+    p_arb.add_argument("--repo", type=Path, default=Path("."), help="目标 Git 仓库路径。")
+    p_arb.add_argument("--finding", type=str, required=True, help="finding.json 文件路径或内联 JSON 字符串。")
+    p_arb.add_argument("--base-ref", type=str, default="HEAD", help="基准 Git 引用（默认 HEAD）。")
+    p_arb.add_argument("--sandbox-no-net", action="store_true", help="启用 macOS sandbox-exec 断网沙盒执行门禁命令。")
+
+    # 7. nightwatch-demo
+    p_demo = sub.add_parser("nightwatch-demo", help="串联全 5 层跑通完整合成端到端夜航闭环演练。")
+    _attach_global_flags(p_demo, prefix="sub_")
+    p_demo.add_argument("--out", type=Path, required=True, help="演练产物输出目录。")
+    p_demo.add_argument("--no-audio", action="store_true", help="跳过真实 /usr/bin/say 音频文件写入。")
+
+    # 8. doctor
+    p_doc = sub.add_parser("doctor", help="一键健康自检（隐私门禁 + FTS5 + 红线拦截自检 + 适配器探测）。")
+    _attach_global_flags(p_doc, prefix="sub_")
+
+    # 9. privacy-lint
+    p_priv = sub.add_parser("privacy-lint", help="运行首日零隐私扫描门禁。")
+    _attach_global_flags(p_priv, prefix="sub_")
+    p_priv.add_argument("--root", type=Path, default=None, help="扫描目标目录或文件（默认当前代码仓根目录）。")
+    p_priv.add_argument("--blocklist-file", type=Path, action="append", default=[], help="外部明文敏感词表文件。")
+    p_priv.add_argument("--blocklist-sha256", type=str, action="append", default=[], help="外部 SHA-256 词表 JSON 路径或内联 JSON。")
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    as_json = bool(
+        getattr(args, "root_as_json", False)
+        or getattr(args, "sub_as_json", False)
+        or getattr(args, "leaf_as_json", False)
+    )
+    explicit_state_dir = (
+        getattr(args, "leaf_state_dir", None)
+        or getattr(args, "sub_state_dir", None)
+        or getattr(args, "root_state_dir", None)
+    )
+    state_dir = _resolve_state_dir(explicit_state_dir)
+
+    dispatch = {
+        "status": cmd_status,
+        "init-db": cmd_init_db,
+        "index-atoms": cmd_index_atoms,
+        "intent": cmd_intent,
+        "undo": cmd_undo,
+        "arbitrate": cmd_arbitrate,
+        "nightwatch-demo": cmd_nightwatch_demo,
+        "doctor": cmd_doctor,
+        "privacy-lint": cmd_privacy_lint,
+    }
+    handler = dispatch[args.subcmd]
+    return handler(args, state_dir=state_dir, as_json=as_json)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
