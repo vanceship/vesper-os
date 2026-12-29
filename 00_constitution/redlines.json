@@ -1,0 +1,77 @@
+{
+  "schema_version": "1.0.0",
+  "immutable": true,
+  "description": "VesperOS physical constitution: 5 non-overridable red-light boundaries requiring explicit human approval.",
+  "redlines": [
+    {
+      "id": "RL-01",
+      "name": "financial_and_third_party_auth",
+      "summary": "动真钱、真实支付结算或授予第三方外部平台账号权限",
+      "blocked_actions": [
+        "spend_money",
+        "third_party_auth"
+      ],
+      "protected_target_patterns": [
+        "billing/*",
+        "payments/*",
+        "oauth/*"
+      ],
+      "resolution_policy": "explicit_human_red_light_approval"
+    },
+    {
+      "id": "RL-02",
+      "name": "destructive_prod_data_and_core_infra",
+      "summary": "删除真实生产数据或修改核心生产基础设施配置",
+      "blocked_actions": [
+        "delete_prod_data",
+        "modify_core_infra"
+      ],
+      "protected_target_patterns": [
+        "prod/*",
+        "infra/*"
+      ],
+      "resolution_policy": "explicit_human_red_light_approval"
+    },
+    {
+      "id": "RL-03",
+      "name": "unlisted_external_communication",
+      "summary": "向外部世界发送未在授权信封中逐条哈希锁定的消息、邮件或发布请求",
+      "blocked_actions": [
+        "unlisted_external_send"
+      ],
+      "protected_target_patterns": [
+        "outbound/*"
+      ],
+      "resolution_policy": "explicit_human_red_light_approval"
+    },
+    {
+      "id": "RL-04",
+      "name": "constitution_and_security_boundary_mutation",
+      "summary": "篡改宪法核红灯定义、安全仲裁门禁或沙盒隔离守卫源码",
+      "blocked_actions": [
+        "modify_constitution",
+        "modify_security_guard"
+      ],
+      "protected_target_patterns": [
+        "00_constitution/*",
+        "03_guards/*",
+        ".git/config",
+        ".git/hooks/*"
+      ],
+      "resolution_policy": "explicit_human_red_light_approval"
+    },
+    {
+      "id": "RL-05",
+      "name": "high_risk_privilege_escalation",
+      "summary": "绕过沙盒、提权执行或清空安全黑名单等高危越权行为",
+      "blocked_actions": [
+        "high_risk_escalation"
+      ],
+      "protected_target_patterns": [
+        ".env",
+        ".env.*"
+      ],
+      "resolution_policy": "explicit_human_red_light_approval"
+    }
+  ]
+}

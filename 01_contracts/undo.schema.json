@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vesper-os.local/schemas/undo.schema.json",
+  "title": "VesperOS Undo Journal Manifest Entry",
+  "description": "Metadata record for each instant clone snapshot managed by UndoJournal.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "action_id",
+    "target_path",
+    "backup_rel",
+    "before_sha256",
+    "created_at",
+    "expires_at",
+    "clone_mode"
+  ],
+  "properties": {
+    "action_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "target_path": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Resolved absolute path of the protected target file."
+    },
+    "backup_rel": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Journal-internal relative path of the snapshot backup."
+    },
+    "before_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase 64-hex SHA-256 digest of target_path at snapshot time."
+    },
+    "created_at": {
+      "type": "number",
+      "minimum": 0
+    },
+    "expires_at": {
+      "type": "number",
+      "minimum": 0
+    },
+    "clone_mode": {
+      "type": "string",
+      "enum": [
+        "apfs_clonefile",
+        "copy2_fallback"
+      ]
+    },
+    "vcs_checkpoint": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

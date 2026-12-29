@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vesper-os.local/schemas/envelope.schema.json",
+  "title": "VesperOS Deterministic Mandate Envelope",
+  "description": "Time-bounded, content-hash-locked authorization envelope validated by MandateEnvelope.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "envelope_id",
+    "issued_at",
+    "expires_at",
+    "grants"
+  ],
+  "properties": {
+    "envelope_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "issuer": {
+      "type": "string",
+      "default": "human-cockpit"
+    },
+    "issued_at": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Unix epoch timestamp (seconds) when the envelope was signed."
+    },
+    "expires_at": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Unix epoch timestamp (seconds) after which all grants expire."
+    },
+    "kill_all": {
+      "type": "boolean",
+      "default": false,
+      "description": "Emergency stop flag; when true, every authorization request is immediately rejected."
+    },
+    "grants": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "target",
+          "content_sha256"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Workspace-relative normalized target path."
+          },
+          "content_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Exact lowercase 64-hex SHA-256 of the approved payload bytes."
+          }
+        }
+      }
+    }
+  }
+}

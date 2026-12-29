@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vesper-os.local/schemas/finding.schema.json",
+  "title": "VesperOS Constructive Self-Healing Finding",
+  "description": "Structured finding submitted to heal_arbiter.py. An issue without a reproducible failure and a verifiable patch is not accepted.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "claim",
+    "repro_cmd",
+    "patch_diff_path",
+    "verify_cmd",
+    "regression_cmd",
+    "timeout_sec"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._-]+$",
+      "description": "Unique finding identifier."
+    },
+    "claim": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Concise statement of the defect and expected behavior."
+    },
+    "repro_cmd": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Deterministic command that MUST exit non-zero on unpatched base_ref and re-trigger non-zero after patch revert."
+    },
+    "patch_diff_path": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Path to unified git diff file fixing the defect."
+    },
+    "verify_cmd": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Command that MUST exit 0 immediately after applying patch_diff_path."
+    },
+    "regression_cmd": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Full regression suite command that MUST exit 0 after applying patch_diff_path."
+    },
+    "timeout_sec": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 3600,
+      "description": "Per-command execution timeout in seconds."
+    }
+  }
+}

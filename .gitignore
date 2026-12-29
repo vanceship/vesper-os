@@ -1,0 +1,22 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# macOS metadata
+.DS_Store
+._*
+
+# SQLite WAL / shared memory & temporary databases
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+
+# Environment & secrets
+.env
+.env.*
+
+# Runtime undo journals & ephemeral worktrees
+.vesper_journal/
+.vesper_worktrees/
