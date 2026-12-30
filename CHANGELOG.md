@@ -2,6 +2,27 @@
 
 All notable changes to **VesperOS** are documented in this file.
 
+## [1.8.0] - 2026-12-30
+
+### Added
+- **Shared Policy Pre-Validation & `vesper policy validate`**:
+  - Extended `01_contracts/protected_paths.schema.json` and `03_guards/_redline_policy.py` with optional `scratch_roots` (array of non-empty strings without null bytes), reusable `validate_policy_file()`, and `MINIMAL_VALID_POLICY_EXAMPLE`.
+  - Wired `vesper policy validate <file> [--json]` (exit `0` on valid policy, exit `2` with exact error and minimal valid JSON example on invalid policy) and enforced shared policy pre-validation in `03_guards/shim_generator.py` (`generate_shims()`) before writing any files.
+- **Transactional Activation Lifecycle, Persistence Hints & Truthful Dual-Mode `vesper doctor`**:
+  - Added pure-stdlib `03_guards/activation_manager.py` and wired `vesper activate` / `vesper deactivate` with transactional 5-step execution and LIFO rollback on failure (policy validation + SHA-256, atomic shim install, idempotent paired shell profile sentinel `# >>> vesper-activate v1 >>>` / `# <<< vesper-activate v1 <<<`, read-only native hook probe + non-destructive subprocess live probe verifying deny/allow/shim exit 126, and atomic `0600` `activation.json`).
+  - Added non-mutating `--persist-hint` (container entrypoint restore script + Dockerfile `ENV PATH` snippet) and `--print-env`, plus clean hash-verified `vesper deactivate` preserving unmanaged profile bytes byte-for-byte.
+  - Upgraded `vesper doctor` with `--require-active` (also honored via `VESPER_REQUIRE_ACTIVE=1`), `--state-file`, `activation_status` (`ACTIVE|PARTIAL|INACTIVE|DRIFT`), `protection_level` (`L0_INACTIVE|L1_SHIMS_ONLY|L2_HOOKS|L2_HOOKS_AND_SHIMS`), detailed `coverage` (including `path_shadowed_commands`, `policy_drift`, `shim_drift`, and honest L1 `boundary_note`), and explicit warnings while keeping default `ok: true` in clean unactivated CI environments.
+- **G3 Recursive Deletion Tiering & Deterministic Escape Prevention**:
+  - Added lazy-loaded sibling `03_guards/_redline_g3.py` (top-level imports strictly `os`, `posixpath`, `stat`; 0.0 ms overhead on non-recursive commands) and integrated into `03_guards/_redline_ast.py` and `03_guards/redline_guard.py`.
+  - Strictly limits `force_ask` / `ask` (`[G3:SCRATCH_RECURSIVE_CONFIRM]`) to `interactive` mode recursive `rm` (without `-f`/`--force`/`--no-preserve-root`) or constant-literal inline Python `shutil.rmtree(...)` targeting pure-literal paths strictly inside default scratch roots (`/tmp`, `/var/tmp`, `/private/tmp`) or policy `scratch_roots` passing dual `realpath` + `os.path.commonpath`, per-segment `os.lstat()` symlink rejection (including trailing-slash symlinks), `st_dev` consistency, and Linux `/proc/self/mountinfo` checks.
+  - Enforces hard `deny` (`[G3:DESTRUCTIVE_MUTATION_BLOCKED]`) on unattended/unknown modes, `-f`/`--force`, `--no-preserve-root`, root/glob/traversal/symlink/cross-device/mountpoint targets, multi-target mixes, and wrapped invocations (`sudo`, `env`, `command`, `builtin`, `\rm`, `/bin/rm`, `busybox rm`, `xargs rm`, `find -delete`, `find -exec rm`).
+- **Multilingual Rule Scanning, First-Class `--spec`, Transactional `vesper rules apply` & Diagnostics**:
+  - Added pure-ASCII `05_engines/_rule_lexicon.py` (all CJK lexical cues encoded via `\uXXXX` escapes) and upgraded `05_engines/rule_crystallizer.py` with a two-stage deterministic multilingual gate (requiring mandatory/prohibition modal cue + hard anchor; protecting subjective English/Chinese judgment clauses with `protected_judgment: true`).
+  - Added `vesper rules init-spec` and transactional `vesper rules apply --spec <spec.json> --repo <dir> --ledger <file>` (compile -> AST mutate >= 80% -> register ledger -> verify -> gate with atomic rollback on any failure and `HOLD / NO-AUTO-MERGE`).
+  - Added actionable missing validator/test stage & ordering diagnostics in `rule_crystallizer.py` and dual-base `finding_base_dir` vs `repo_dir` diagnostics for missing `patch_diff_path` in `03_guards/heal_arbiter.py`.
+- **Docs, CI & Regression Suites**:
+  - Added **Integration Gotchas** to `docs/HOOK_PROTOCOL.md`, updated `README.md`, `README.zh-CN.md`, `pyproject.toml`, `_vesper_build.py`, `.github/workflows/ci.yml`, and added permanent test suites `tests/test_v18_activation.py`, `tests/test_v18_g3_tiering.py`, and `tests/test_v18_multilang_rules.py`.
+
 ## [1.7.0] - 2026-12-30
 
 ### Added

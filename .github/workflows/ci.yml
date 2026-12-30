@@ -64,6 +64,38 @@ jobs:
           import json, os
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "doctor.json"), encoding="utf-8"))
           assert d["ok"] is True, d
+          assert d["activation_status"] == "INACTIVE", d
+          PYEOF
+          set +e
+          python -B vesper.py doctor --require-active --json > "$RUNNER_TEMP/doctor_req.json"
+          REQ_RC=$?
+          set -e
+          test "$REQ_RC" -eq 2
+          python -B - << 'PYEOF'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "doctor_req.json"), encoding="utf-8"))
+          assert d["ok"] is False and d["activation_status"] == "INACTIVE", d
+          PYEOF
+
+      - name: Smoke-test vesper policy validate
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          printf '%s\n' '{"protected_paths":["deploy/prod/k8s.yaml"]}' > "$RUNNER_TEMP/bad_policy.json"
+          printf '%s\n' '{"schema_version":"1.0","protected_paths":["deploy/prod/k8s.yaml"]}' > "$RUNNER_TEMP/good_policy.json"
+          set +e
+          python -B vesper.py policy validate "$RUNNER_TEMP/bad_policy.json" --json > "$RUNNER_TEMP/bad_policy_out.json"
+          BAD_RC=$?
+          set -e
+          test "$BAD_RC" -eq 2
+          python -B vesper.py policy validate "$RUNNER_TEMP/good_policy.json" --json > "$RUNNER_TEMP/good_policy_out.json"
+          python -B - << 'PYEOF'
+          import json, os
+          bad = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "bad_policy_out.json"), encoding="utf-8"))
+          good = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "good_policy_out.json"), encoding="utf-8"))
+          assert bad["ok"] is False and "schema_version" in bad["error"], bad
+          assert bad["minimal_valid_example"]["schema_version"] == "1.0", bad
+          assert good["ok"] is True and good["schema_version"] == "1.0", good
           PYEOF
 
       - name: Verify offline zero-dependency wheel install and CLI
@@ -80,8 +112,9 @@ jobs:
           import json, os
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_doctor.json"), encoding="utf-8"))
           assert d["ok"] is True, d
+          assert d["activation_status"] == "INACTIVE", d
           scanned = d["checks"]["privacy_lint"]["scanned_files"]
-          assert 10 <= scanned < 60, f"Unexpected scanned_files={scanned}"
+          assert 10 <= scanned < 80, f"Unexpected scanned_files={scanned}"
           print(f"Installed wheel doctor OK (scanned_files={scanned})")
           PYEOF
           "$VENV_DIR/bin/vesper" --help > "$RUNNER_TEMP/pkg_help.txt"
@@ -159,9 +192,11 @@ jobs:
               ["triage"], ["compile-rules"], ["scan-cache-bench"], ["event-tick"],
               ["sign-envelope"], ["install-hooks"], ["emit-timer"],
               ["jit"], ["tournament"], ["evolve"],
-              ["install-shims"], ["rules"], ["rules", "scan"], ["rules", "compile"],
+              ["install-shims"], ["policy"], ["policy", "validate"],
+              ["activate"], ["deactivate"],
+              ["rules"], ["rules", "scan"], ["rules", "compile"],
               ["rules", "mutate"], ["rules", "verify"], ["rules", "gate"], ["rules", "report"],
-              ["rules", "hash-slice"],
+              ["rules", "hash-slice"], ["rules", "init-spec"], ["rules", "apply"],
           ]
           for sub in subcmds:
               proc = subprocess.run(

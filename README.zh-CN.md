@@ -2,18 +2,20 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v1.7.0` · `100% Python 标准库` · `运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
+`v1.8.0` · `100% Python 标准库` · `运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
 
-> 10 秒为 Claude Code、Antigravity 或任意智能体客户端（`--protocol generic` + `vesper install-shims`）装上零依赖确定性物理护栏与**省 Token 提示词转代码棘轮**——通过单文件与闭包总字节上限、单调只减不增防死锁棘轮及规则守恒锁防偷删，离线确定性执行 `scan -> compile -> mutate（>=80% AST 变异杀死率）-> gate -> shrink -> report` 将臃肿提示词编译为 0-Token Python 标准库校验器，拦截 `python -c` / heredoc 偷读 `.env`，用离线 `ssh-ed25519` 锁死受保护路径与脚本，并打回“请手动打开终端运行”推锅回复。
+> 10 秒为 Claude Code、Antigravity 或任意智能体客户端（`--protocol generic` + `vesper activate` / `vesper install-shims`）装上零依赖确定性物理护栏与**省 Token 提示词转代码棘轮**——支持 `vesper policy validate` 前置强校验、事务化 `vesper activate`/`deactivate` 闭环与诚实双态 `vesper doctor --require-active` 覆盖率体检、G3 递归删除分层物理防逃逸，离线确定性执行中英文 `scan -> init-spec -> apply（compile + >=80% AST 变异 + 登记 + verify + gate）` 将臃肿提示词编译为 0-Token Python 标准库校验器，拦截 `python -c` / heredoc 偷读 `.env`，用离线 `ssh-ed25519` 锁死受保护路径与脚本，并打回“请手动打开终端运行”推锅回复。
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.7.0
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.8.0
 vesper install-hooks --client claude-code --dry-run
-# 扫描臃肿提示词，拆分为可代码化的机械规则（0-Token）与保留的主观判断规则：
+# 校验策略并事务化激活 L1 PATH 垫片与活体探针：
+vesper policy validate .vesper/protected_paths.json --json
+vesper activate --policy .vesper/protected_paths.json --mode interactive --json
+# 扫描中英混排提示词并一条龙事务化编译、变异测试与入库：
 vesper rules scan AGENTS.md --json
-# 或输出客户端无关的通用钩子描述 JSON / PATH 垫片（供任意自定义客户端接入）：
-vesper install-hooks --client generic --dry-run
-vesper install-shims rm git --dry-run
+vesper rules init-spec --kind forbid_path --output specs/no_env.json --json
+vesper rules apply --spec specs/no_env.json --repo . --ledger .vesper/rule_ledger.json --json
 ```
 
 ![VesperOS 架构图](docs/architecture-16x9.png)
@@ -137,7 +139,7 @@ vesper rules report --ledger .vesper/rule_ledger.json --baseline-bytes 8192 --re
 
 ```sh
 # 方式 A：使用 uv 从 GitHub 安装锁定版本（零第三方依赖）
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.7.0
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.8.0
 
 # 方式 B：克隆后离线使用 uv 或 pipx 安装
 git clone https://github.com/vanceship/vesper-os.git
@@ -219,8 +221,14 @@ vesper emit-timer --target systemd --interval 300 --state-dir /path/to/vesper-st
 ## 常用 CLI 速查
 
 ```sh
-# 1. 一键体检（隐私门禁 + SQLite FTS5 + 红线护栏自测 + 内核自检 + 适配器探测）
+# 1. 一键体检与激活闭环校验（默认 ok: true 兼容干净 CI，--require-active 强制要求 ACTIVE）
 vesper doctor --json
+vesper doctor --require-active --json
+vesper policy validate .vesper/protected_paths.json --json
+vesper activate --policy .vesper/protected_paths.json --mode interactive --json
+eval "$(vesper activate --print-env)"
+vesper activate --dry-run --persist-hint
+vesper deactivate --json
 
 # 2. 五层端到端合成演练（生成零外链离线 cockpit.html）
 vesper --state-dir /path/to/vesper-state nightwatch-demo --out /path/to/demo-output --json
@@ -240,8 +248,10 @@ vesper compile-rules --sample --dry-run --json
 vesper scan-cache-bench --json
 vesper --state-dir /path/to/vesper-state event-tick --json
 
-# 7. 零 LLM 提示词转代码棘轮管线与 fail-closed PATH 垫片
+# 7. 零 LLM 中英文提示词转代码棘轮管线与 fail-closed PATH 垫片
 vesper rules scan AGENTS.md --repo . --json
+vesper rules init-spec --kind forbid_path --output specs/rule.json --json
+vesper rules apply --spec specs/rule.json --repo . --ledger rule_ledger.json --json
 vesper rules compile --spec specs/rule.json --rule-id RULE-001 --validator-out validators/check.py --test-out tests/test_check.py --repo . --json
 vesper rules mutate --validator validators/check.py --test tests/test_check.py --min-score 0.80 --repo . --json
 vesper rules verify --ledger rule_ledger.json --repo . --json
@@ -263,11 +273,11 @@ vesper --state-dir /path/to/vesper-state undo tombstone-list --json
 
 | 层级 | 目录 | 当前状态 |
 | :--- | :--- | :--- |
-| **护栏与仲裁（核心）** | `03_guards/` | `redline_guard`（`_redline_ast`、`_redline_crypto`、`_redline_policy`、`_redline_prompt_budget`；三协议 `claude-code`/`antigravity`/`generic` + 提示词闭包预算棘轮、规则守恒锁与 2-Bounce 熔断 + 自定义 G6 `protected_paths.json` 与 `guarded_script_patterns` + Heredoc/Pipe + `shlex`/`ast` + G6 加密验签）、`shim_generator`（`vesper install-shims`）、`heal_arbiter`（`immutable_paths` 防篡改测试门禁 + Seatbelt/bwrap/srt + 无人值守 fail-closed）、`undo_journal`（瞬时快照 + 30 天同卷墓碑）、`escalation_triage`、`evolution_guard`、`privacy_lint` |
+| **护栏与仲裁（核心）** | `03_guards/` | `redline_guard`（`_redline_ast`、`_redline_crypto`、`_redline_g3`、`_redline_policy`、`_redline_prompt_budget`；三协议 `claude-code`/`antigravity`/`generic` + G3 递归删除分层与防逃逸 + 提示词闭包预算棘轮、规则守恒锁与 2-Bounce 熔断 + 自定义 G6 `protected_paths.json`、`guarded_script_patterns` 与 `scratch_roots` + Heredoc/Pipe + `shlex`/`ast` + G6 加密验签）、`activation_manager`（事务化 `vesper activate`/`deactivate` + 双态 `doctor --require-active` 覆盖率探测）、`shim_generator`（`vesper install-shims` 前置共享策略校验）、`heal_arbiter`（`immutable_paths` 防篡改测试门禁 + `patch_diff_path` 双基准诊断 + Seatbelt/bwrap/srt + 无人值守 fail-closed）、`undo_journal`（瞬时快照 + 30 天同卷墓碑）、`escalation_triage`、`evolution_guard`、`privacy_lint` |
 | **契约与内核（核心）** | `01_contracts/`、`02_kernel/` | 10 份 JSON Schema（含 `hook_protocol`、`protected_paths`、`rule_ledger`、`jit_receipt`、`council`）、`adapters`（`GitVcsUndoAdapter`、`MacOsSandboxExecRunner`、`BubblewrapSandboxRunner`、`SrtSandboxRunnerAdapter`、容器 cgroup 内存预算器；`JjVcsUndoAdapter` 为实验预留）、`brain_db`、`compiler_6op`、`constitution_compiler`、`fast_scan_cache`、`event_kernel` |
 | **规则事实源（核心）** | `00_constitution/` | 软件 + OS 双层红线事实源 `redlines.json`，受本地钩子与加密信封验签保护 |
 | **驾驶舱（实验）** | `04_cockpit/` | 规则路由原型（`intent_compiler`）、7 行唯一决策卡与 `/usr/bin/say` 语音播报（`decision_card`）、零外链离线驾驶舱（`cockpit_ui`） |
-| **引擎与剧本（实验）** | `05_engines/`、`06_playbooks/` | `rule_crystallizer` 与 `mutation_tester`（`vesper rules {scan,compile,mutate,verify,gate,report,hash-slice}`）、`jit_crystallizer`、`tournament_arena`、SQLite FTS5 本地索引与 1 跳召回（`knowledge_graph`）、多进程 5 路盲赛马（`nightwatch_racer`）；`06_playbooks/prompt_to_code_extraction.md` |
+| **引擎与剧本（实验）** | `05_engines/`、`06_playbooks/` | `rule_crystallizer`、`_rule_lexicon` 与 `mutation_tester`（`vesper rules {scan,init-spec,apply,compile,mutate,verify,gate,report,hash-slice}`）、`jit_crystallizer`、`tournament_arena`、SQLite FTS5 本地索引与 1 跳召回（`knowledge_graph`）、多进程 5 路盲赛马（`nightwatch_racer`）；`06_playbooks/prompt_to_code_extraction.md` |
 
 ---
 

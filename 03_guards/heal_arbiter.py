@@ -446,9 +446,10 @@ class ArbiterDecision:
     sandbox_no_net: bool
     total_duration_sec: float
     gates: Dict[str, dict]
+    diagnostics: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> dict:
-        return {
+        out: Dict[str, Any] = {
             "finding_id": self.finding_id,
             "verdict": self.verdict,
             "reason": self.reason,
@@ -458,6 +459,9 @@ class ArbiterDecision:
             "total_duration_sec": self.total_duration_sec,
             "gates": self.gates,
         }
+        if self.diagnostics is not None:
+            out["diagnostics"] = self.diagnostics
+        return out
 
 
 def _tail(text: str, max_chars: int = 500) -> str:
@@ -554,8 +558,11 @@ class HealArbiter:
         started = time.monotonic()
         gates: Dict[str, dict] = {}
 
+        eff_finding_base = Path(finding_base_dir).expanduser().resolve() if finding_base_dir is not None else self.repo_dir
+        raw_patch_diff_path: Optional[str] = None
         if isinstance(finding_input, Finding):
             finding = finding_input
+            raw_patch_diff_path = finding.patch_diff_path
         else:
             try:
                 raw_id = (
@@ -563,9 +570,11 @@ class HealArbiter:
                     if isinstance(finding_input, Mapping)
                     else "unknown"
                 )
+                if isinstance(finding_input, Mapping) and isinstance(finding_input.get("patch_diff_path"), str):
+                    raw_patch_diff_path = finding_input["patch_diff_path"].strip()
                 finding = Finding.from_dict(
                     finding_input,
-                    base_dir=finding_base_dir or self.repo_dir,
+                    base_dir=eff_finding_base,
                 )
             except ValueError as exc:
                 return ArbiterDecision(
@@ -584,6 +593,31 @@ class HealArbiter:
             patch_path = (self.repo_dir / patch_path).resolve()
 
         if not patch_path.is_file():
+            raw_rel = raw_patch_diff_path or finding.patch_diff_path
+            raw_p = Path(raw_rel)
+            if raw_p.is_absolute():
+                from_finding_dir = raw_p.resolve()
+                from_repo_dir = raw_p.resolve()
+            else:
+                from_finding_dir = (eff_finding_base / raw_p).resolve()
+                from_repo_dir = (self.repo_dir / raw_p).resolve()
+            exists_finding = from_finding_dir.is_file()
+            exists_repo = from_repo_dir.is_file()
+            hint = (
+                f"Patch diff not found via finding_base_dir: {str(from_finding_dir)!r} (exists={exists_finding}); "
+                f"via repo_dir: {str(from_repo_dir)!r} (exists={exists_repo}). "
+                "Remember: finding.patch_diff_path resolves relative to the finding file's directory (finding_base_dir), not repo_dir."
+            )
+            diagnostics = {
+                "raw_patch_diff_path": raw_rel,
+                "finding_base_dir": str(eff_finding_base),
+                "repo_dir": str(self.repo_dir),
+                "resolved_from_finding_dir": str(from_finding_dir),
+                "exists_from_finding_dir": exists_finding,
+                "resolved_from_repo_dir": str(from_repo_dir),
+                "exists_from_repo_dir": exists_repo,
+                "hint": hint,
+            }
             return ArbiterDecision(
                 finding_id=finding.id,
                 verdict="DROPPED",
@@ -593,6 +627,7 @@ class HealArbiter:
                 sandbox_no_net=self.sandbox_no_net,
                 total_duration_sec=round(time.monotonic() - started, 6),
                 gates=gates,
+                diagnostics=diagnostics,
             )
 
         patch_bytes = patch_path.read_bytes()

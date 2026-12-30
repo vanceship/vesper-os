@@ -260,25 +260,85 @@ def extract_redirection_targets(tokens: Sequence[str]) -> Tuple[List[str], List[
     return clean_argv, out_targets, in_targets
 
 
-def _is_rm_recursive_force(argv: Sequence[str]) -> bool:
+def _parse_rm_invocation(argv: Sequence[str]) -> Tuple[bool, bool, bool, List[str]]:
+    """Parse `rm` argv into `(has_recursive, has_force, no_preserve_root, targets)`."""
     has_r = False
     has_f = False
-    has_long_recursive = False
+    no_preserve_root = False
+    targets: List[str] = []
+    after_double_dash = False
     for tok in argv[1:]:
+        if after_double_dash:
+            targets.append(tok)
+            continue
         if tok == "--":
-            break
+            after_double_dash = True
+            continue
         if tok == "--recursive":
             has_r = True
-            has_long_recursive = True
         elif tok == "--force":
             has_f = True
-        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+        elif tok == "--no-preserve-root":
+            no_preserve_root = True
+        elif tok.startswith("--"):
+            continue
+        elif tok.startswith("-") and len(tok) > 1:
             flags = tok[1:]
             if "r" in flags or "R" in flags:
                 has_r = True
             if "f" in flags:
                 has_f = True
-    return (has_r and has_f) or has_long_recursive
+        else:
+            targets.append(tok)
+    return has_r, has_f, no_preserve_root, targets
+
+
+def _is_rm_recursive_force(argv: Sequence[str]) -> bool:
+    has_r, has_f, _npr, _targets = _parse_rm_invocation(argv)
+    return has_r and has_f
+
+
+def _is_raw_rm_wrapped(raw_stage: str, clean_argv: Sequence[str], stripped_argv: Sequence[str]) -> bool:
+    """Return True if `rm` was invoked via a wrapper, explicit path, backslash/quoted bypass, or dynamic expansion."""
+    if len(stripped_argv) != len(clean_argv):
+        return True
+    if stripped_argv and ("/" in stripped_argv[0] or "\\" in stripped_argv[0]):
+        return True
+    if raw_stage:
+        if _has_dynamic_shell_expansion(raw_stage):
+            return True
+        stripped_raw = raw_stage.lstrip(" \t")
+        if stripped_raw.startswith(("\\", "'", '"')):
+            return True
+    return False
+
+
+def _xargs_invokes_rm(argv: Sequence[str]) -> bool:
+    """Return True if `xargs` dispatches `rm` or `unlink` (skipping standard xargs flags)."""
+    val_opts = frozenset({"-E", "-e", "-I", "-L", "-l", "-n", "-P", "-s", "-d", "-a", "-J", "-R", "-S"})
+    i = 1
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok.startswith("--"):
+            if tok in ("--eof", "--replace", "--max-lines", "--max-args", "--max-procs", "--max-chars", "--delimiter", "--arg-file"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok in val_opts:
+            i += 2
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            i += 1
+            continue
+        break
+    if i < n:
+        return _basename_lower(argv[i]) in ("rm", "unlink")
+    return False
 
 
 def _extract_git_subcommand(argv: Sequence[str]) -> Tuple[Optional[str], List[str]]:
@@ -490,12 +550,16 @@ def analyze_shell_segment_semantics(
     tokens: Sequence[str],
     callbacks: Mapping[str, Callable[..., Any]],
     _depth: int = 0,
+    *,
+    _raw_stage: str = "",
+    _wrapped: bool = False,
 ) -> Dict[str, Any]:
     """Semantically inspect one dequoted shell segment (recursive `sh -c`, `find -exec`, Python `-c`)."""
     result: Dict[str, Any] = {
         "g1_reason": None,
         "g2_outbound": False,
         "g3_reason": None,
+        "g3_confirm_reason": None,
         "g6_targets": [],
         "g6_delete_targets": [],
         "g6_write_targets": [],
@@ -557,20 +621,58 @@ def analyze_shell_segment_semantics(
             )
             return result
 
+    if exe == "busybox" and len(argv) >= 2 and _basename_lower(argv[1]) in ("rm", "unlink"):
+        sub_res = analyze_shell_segment_semantics(
+            argv[1:],
+            callbacks,
+            _depth + 1,
+            _raw_stage=_raw_stage,
+            _wrapped=True,
+        )
+        _merge_findings(result, sub_res)
+        return result
+
+    if exe == "xargs" and _xargs_invokes_rm(argv):
+        result["g3_reason"] = (
+            "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Bulk or wrapped deletion via `xargs rm` is strictly denied."
+        )
+        return result
+
     if exe in ("rm", "unlink"):
-        if exe == "rm" and _is_rm_recursive_force(argv):
-            result["g3_reason"] = "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Recursive/force deletion via rm is blocked."
-            return result
-        for tok in argv[1:]:
-            if not tok.startswith("-"):
-                if is_critical_root(tok):
+        if exe == "rm":
+            has_rec, has_force, no_preserve_root, rm_targets = _parse_rm_invocation(argv)
+            if has_rec:
+                is_wrapped = _wrapped or _is_raw_rm_wrapped(_raw_stage, clean_argv, argv)
+                classify_g3 = callbacks.get("classify_g3_recursive_delete")
+                if classify_g3 is not None:
+                    verdict, reason = classify_g3(
+                        rm_targets,
+                        has_force=has_force,
+                        no_preserve_root=no_preserve_root,
+                        wrapped=is_wrapped,
+                    )
+                    if verdict == "force_ask":
+                        result["g3_confirm_reason"] = reason
+                    else:
+                        result["g3_reason"] = reason
+                        return result
+                else:
                     result["g3_reason"] = (
-                        f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Removing critical root path {tok!r} is blocked."
+                        "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Recursive/force deletion via rm is blocked."
                     )
                     return result
-                if is_protected_path(tok):
-                    result["g6_targets"].append(tok)
-                    result["g6_delete_targets"].append(tok)
+            target_iter = rm_targets
+        else:
+            target_iter = [tok for tok in argv[1:] if not tok.startswith("-")]
+        for tok in target_iter:
+            if is_critical_root(tok):
+                result["g3_reason"] = (
+                    f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Removing critical root path {tok!r} is blocked."
+                )
+                return result
+            if is_protected_path(tok):
+                result["g6_targets"].append(tok)
+                result["g6_delete_targets"].append(tok)
 
     elif exe == "find":
         i = 1
@@ -587,7 +689,19 @@ def analyze_shell_segment_semantics(
                     sub_tokens.append(argv[j])
                     j += 1
                 if sub_tokens:
-                    sub_res = analyze_shell_segment_semantics(sub_tokens, callbacks, _depth + 1)
+                    sub_clean, _, _ = extract_redirection_targets(sub_tokens)
+                    sub_stripped = strip_shell_wrappers(sub_clean)
+                    if sub_stripped and _basename_lower(sub_stripped[0]) in ("rm", "unlink"):
+                        result["g3_reason"] = (
+                            "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Destructive `find -exec rm` is strictly denied."
+                        )
+                        return result
+                    sub_res = analyze_shell_segment_semantics(
+                        sub_tokens,
+                        callbacks,
+                        _depth + 1,
+                        _wrapped=True,
+                    )
                     _merge_findings(result, sub_res)
                     if result["g1_reason"] or result["g3_reason"]:
                         return result
@@ -858,6 +972,7 @@ def analyze_inline_python_ast(
         "g1_reason": None,
         "g2_outbound": False,
         "g3_reason": None,
+        "g3_confirm_reason": None,
         "g6_targets": [],
         "g6_delete_targets": [],
         "g6_write_targets": [],
@@ -1141,7 +1256,34 @@ def analyze_inline_python_ast(
         if cname in ("shutil.rmtree", "rmtree", "os.remove", "remove", "os.unlink", "unlink"):
             path_node = node.args[0] if node.args else kw_map.get("path")
             path_str = _eval_ast_str(path_node, env_vars, import_aliases) if path_node is not None else None
-            if path_str:
+            if cname in ("shutil.rmtree", "rmtree"):
+                if not path_str:
+                    findings["g3_reason"] = (
+                        "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python executes dynamic shutil.rmtree."
+                    )
+                    return findings
+                classify_g3 = callbacks.get("classify_g3_recursive_delete")
+                if classify_g3 is not None:
+                    verdict, reason = classify_g3(
+                        [path_str],
+                        has_force=False,
+                        no_preserve_root=False,
+                        wrapped=False,
+                    )
+                    if verdict == "force_ask":
+                        findings["g3_confirm_reason"] = reason
+                    else:
+                        findings["g3_reason"] = reason
+                        return findings
+                elif is_critical_root(path_str):
+                    findings["g3_reason"] = (
+                        f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python deletes critical root path {path_str!r}."
+                    )
+                    return findings
+                elif is_protected_path(path_str):
+                    findings["g6_targets"].append(path_str)
+                    findings["g6_write_targets"].append(path_str)
+            elif path_str:
                 if is_critical_root(path_str):
                     findings["g3_reason"] = (
                         f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python deletes critical root path {path_str!r}."
@@ -1150,11 +1292,6 @@ def analyze_inline_python_ast(
                 if is_protected_path(path_str):
                     findings["g6_targets"].append(path_str)
                     findings["g6_write_targets"].append(path_str)
-            elif cname in ("shutil.rmtree", "rmtree"):
-                findings["g3_reason"] = (
-                    "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python executes dynamic shutil.rmtree."
-                )
-                return findings
 
         # G6: os.replace / os.rename / shutil.move / shutil.copy*
         if cname in (
@@ -2091,6 +2228,8 @@ def _merge_findings(dst: Dict[str, Any], src: Mapping[str, Any]) -> None:
         dst["g1_reason"] = src["g1_reason"]
     if src.get("g3_reason") and dst["g3_reason"] is None:
         dst["g3_reason"] = src["g3_reason"]
+    if src.get("g3_confirm_reason") and dst.get("g3_confirm_reason") is None:
+        dst["g3_confirm_reason"] = src["g3_confirm_reason"]
     if src.get("g2_outbound"):
         dst["g2_outbound"] = True
     if src.get("unverified_pipe_reason") and dst["unverified_pipe_reason"] is None:
@@ -2112,6 +2251,7 @@ def analyze_shell_command(
         "g1_reason": None,
         "g2_outbound": False,
         "g3_reason": None,
+        "g3_confirm_reason": None,
         "g6_targets": [],
         "g6_delete_targets": [],
         "g6_write_targets": [],
@@ -2218,7 +2358,13 @@ def analyze_shell_command(
                 continue
 
             # Run normal segment semantics (G1/G2/G3/G6, nested -c, find -exec, python -c, > and < redirs)
-            seg_res = analyze_shell_segment_semantics(tokens, callbacks, _depth)
+            seg_res = analyze_shell_segment_semantics(
+                tokens,
+                callbacks,
+                _depth,
+                _raw_stage=cleaned_stage,
+                _wrapped=(_depth > 0),
+            )
             _merge_findings(res, seg_res)
 
             clean_argv, _out_redirs, in_redirs = extract_redirection_targets(tokens)

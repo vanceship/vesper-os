@@ -2,18 +2,20 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v1.7.0` · `100% Python Stdlib` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
+`v1.8.0` · `100% Python Stdlib` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
 
-> Add zero-dependency deterministic guardrails **and a Token-Saving Prompt-to-Code Ratchet** to Claude Code, Antigravity, or any agent client (`--protocol generic` + `vesper install-shims`) in 10 seconds—enforce per-file and transitive prompt-closure byte ceilings with a monotonic anti-deadlock ratchet and Rule Conservation Lock, deterministically `scan -> compile -> mutate (>= 80% AST kill) -> gate -> shrink -> report` bloated prompts into 0-token Python stdlib validators, block `python -c`/heredoc reading `.env`, lock protected paths and scripts with offline `ssh-ed25519` keys, and catch lazy "please run this manually" hand-offs.
+> Add zero-dependency deterministic guardrails **and a Token-Saving Prompt-to-Code Ratchet** to Claude Code, Antigravity, or any agent client (`--protocol generic` + `vesper activate` / `vesper install-shims`) in 10 seconds—validate policies upfront (`vesper policy validate`), transactionally activate PATH shims with live probes and truthful `vesper doctor --require-active` coverage, enforce tiered G3 recursive-delete escape prevention, deterministically `scan (EN/ZH) -> init-spec -> apply (compile + AST mutate >= 80% + register + verify + gate)` bloated prompts into 0-token Python stdlib validators, block `python -c`/heredoc reading `.env`, lock protected paths and scripts with offline `ssh-ed25519` keys, and catch lazy "please run this manually" hand-offs.
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.7.0
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.8.0
 vesper install-hooks --client claude-code --dry-run
-# Scan a bloated prompt file into mechanical (0-token code) vs judgment (kept prose) clauses:
+# Validate policy and activate advisory L1 PATH shims with live probe verification:
+vesper policy validate .vesper/protected_paths.json --json
+vesper activate --policy .vesper/protected_paths.json --mode interactive --json
+# Scan mixed English/Chinese prompt rules and apply a declarative rule spec transactionally:
 vesper rules scan AGENTS.md --json
-# Or emit the client-neutral JSON hook descriptor or PATH shims for any client:
-vesper install-hooks --client generic --dry-run
-vesper install-shims rm git --dry-run
+vesper rules init-spec --kind forbid_path --output specs/no_env.json --json
+vesper rules apply --spec specs/no_env.json --repo . --ledger .vesper/rule_ledger.json --json
 ```
 
 ![VesperOS Architecture](docs/architecture-16x9.png)
@@ -137,7 +139,7 @@ Both build (`requires = []`) and runtime (`dependencies = []`) are 100% stdlib-o
 
 ```sh
 # Option A: Install pinned release directly from GitHub with uv (zero third-party deps)
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.7.0
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.8.0
 
 # Option B: Clone locally and install offline with uv or pipx
 git clone https://github.com/vanceship/vesper-os.git
@@ -219,8 +221,14 @@ vesper emit-timer --target systemd --interval 300 --state-dir /path/to/vesper-st
 ## CLI Quick Reference
 
 ```sh
-# 1. One-shot health check (privacy lint + SQLite FTS5 + redline self-test + kernel checks + adapter probes)
+# 1. One-shot health check & strict active-protection enforcement
 vesper doctor --json
+vesper doctor --require-active --json
+vesper policy validate .vesper/protected_paths.json --json
+vesper activate --policy .vesper/protected_paths.json --mode interactive --json
+eval "$(vesper activate --print-env)"
+vesper activate --dry-run --persist-hint
+vesper deactivate --json
 
 # 2. End-to-end synthetic 5-layer walkthrough (generates offline cockpit.html)
 vesper --state-dir /path/to/vesper-state nightwatch-demo --out /path/to/demo-output --json
@@ -240,8 +248,10 @@ vesper compile-rules --sample --dry-run --json
 vesper scan-cache-bench --json
 vesper --state-dir /path/to/vesper-state event-tick --json
 
-# 7. Zero-LLM prompt-to-code ratchet pipeline & fail-closed PATH shims
+# 7. Zero-LLM multilingual prompt-to-code ratchet pipeline & fail-closed PATH shims
 vesper rules scan AGENTS.md --repo . --json
+vesper rules init-spec --kind forbid_path --output specs/rule.json --json
+vesper rules apply --spec specs/rule.json --repo . --ledger rule_ledger.json --json
 vesper rules compile --spec specs/rule.json --rule-id RULE-001 --validator-out validators/check.py --test-out tests/test_check.py --repo . --json
 vesper rules mutate --validator validators/check.py --test tests/test_check.py --min-score 0.80 --repo . --json
 vesper rules verify --ledger rule_ledger.json --repo . --json
@@ -263,11 +273,11 @@ vesper --state-dir /path/to/vesper-state undo tombstone-list --json
 
 | Layer | Directory | Current Status |
 | :--- | :--- | :--- |
-| **Guards & Arbitration (Core)** | `03_guards/` | `redline_guard` (`_redline_ast`, `_redline_crypto`, `_redline_policy`, `_redline_prompt_budget`; tri-protocol `claude-code`/`antigravity`/`generic` + Prompt-Budget Closure Ratchet, Rule Conservation & 2-Bounce Breaker + custom G6 `protected_paths.json` & `guarded_script_patterns` + heredoc/pipe + `shlex`/`ast` + cryptographic G6), `shim_generator` (`vesper install-shims`), `heal_arbiter` (`immutable_paths` anti-test-tampering + Seatbelt/bwrap/srt + unattended fail-closed), `undo_journal` (instant snapshots + 30-day same-volume tombstones), `escalation_triage`, `evolution_guard`, `privacy_lint` |
+| **Guards & Arbitration (Core)** | `03_guards/` | `redline_guard` (`_redline_ast`, `_redline_crypto`, `_redline_g3`, `_redline_policy`, `_redline_prompt_budget`; tri-protocol `claude-code`/`antigravity`/`generic` + tiered G3 recursive-delete escape prevention + Prompt-Budget Closure Ratchet, Rule Conservation & 2-Bounce Breaker + custom G6 `protected_paths.json` & `guarded_script_patterns` & `scratch_roots` + heredoc/pipe + `shlex`/`ast` + cryptographic G6), `activation_manager` (`vesper activate`/`deactivate` + truthful `doctor --require-active` coverage), `shim_generator` (`vesper install-shims` with shared policy pre-validation), `heal_arbiter` (`immutable_paths` anti-test-tampering + dual-base `patch_diff_path` diagnostics + Seatbelt/bwrap/srt + unattended fail-closed), `undo_journal` (instant snapshots + 30-day same-volume tombstones), `escalation_triage`, `evolution_guard`, `privacy_lint` |
 | **Contracts & Kernel (Core)** | `01_contracts/`, `02_kernel/` | 10 JSON Schemas (`envelope`, `finding`, `undo`, `triage`, `constitution`, `jit_receipt`, `council`, `hook_protocol`, `protected_paths`, `rule_ledger`), `adapters` (`GitVcsUndoAdapter`, `MacOsSandboxExecRunner`, `BubblewrapSandboxRunner`, `SrtSandboxRunnerAdapter`, container cgroup memory helpers; `JjVcsUndoAdapter` experimental reserved), `brain_db`, `compiler_6op`, `constitution_compiler`, `fast_scan_cache`, `event_kernel` |
 | **Rule Source (Core)** | `00_constitution/` | Dual-layer (software + OS) red-line rule source `redlines.json` protected by local hooks and cryptographic verification |
 | **Cockpit (Experimental)** | `04_cockpit/` | Rule-based routing prototype (`intent_compiler`), 7-line decision card & `/usr/bin/say` briefing (`decision_card`), offline zero-external-link cockpit (`cockpit_ui`) |
-| **Engines & Playbooks (Experimental)** | `05_engines/`, `06_playbooks/` | `rule_crystallizer` & `mutation_tester` (`vesper rules {scan,compile,mutate,verify,gate,report,hash-slice}`), `jit_crystallizer`, `tournament_arena`, SQLite FTS5 local index & 1-hop recall (`knowledge_graph`), multiprocess 5-lane blind racer (`nightwatch_racer`); `06_playbooks/prompt_to_code_extraction.md` |
+| **Engines & Playbooks (Experimental)** | `05_engines/`, `06_playbooks/` | `rule_crystallizer`, `_rule_lexicon` & `mutation_tester` (`vesper rules {scan,init-spec,apply,compile,mutate,verify,gate,report,hash-slice}`), `jit_crystallizer`, `tournament_arena`, SQLite FTS5 local index & 1-hop recall (`knowledge_graph`), multiprocess 5-lane blind racer (`nightwatch_racer`); `06_playbooks/prompt_to_code_extraction.md` |
 
 ---
 

@@ -35,7 +35,23 @@ CUSTOM_POLICY_ALLOWED_KEYS: frozenset[str] = frozenset(
         "rule_ledger_path",
         "prompt_bounce_limit",
         "prompt_bounce_state_path",
+        "scratch_roots",
     }
+)
+
+MINIMAL_VALID_POLICY_EXAMPLE: Dict[str, Any] = {
+    "schema_version": "1.0",
+    "protected_paths": ["deploy/prod/k8s.yaml"],
+}
+
+_STRING_ARRAY_FIELDS: Tuple[str, ...] = (
+    "protected_paths",
+    "protected_basenames",
+    "protected_dir_segments",
+    "protected_globs",
+    "guarded_script_patterns",
+    "prompt_closure_files",
+    "scratch_roots",
 )
 
 
@@ -78,6 +94,155 @@ def _norm_policy_forms(
     return an.lower(), ar.lower(), (rel.lower() if rel is not None else None)
 
 
+def _read_and_validate_policy_file(
+    cand_path: str,
+    raw_label: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[bytes], Optional[str]]:
+    """Read and strictly validate one protected_paths policy file (fail-closed)."""
+    try:
+        lst = os.lstat(cand_path)
+    except OSError:
+        return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file is missing or unreadable: {raw_label!r}."
+    if stat.S_ISLNK(lst.st_mode):
+        return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file must not be a symlink: {raw_label!r}."
+    if not stat.S_ISREG(lst.st_mode):
+        return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file must be a regular file: {raw_label!r}."
+    if lst.st_size > CUSTOM_POLICY_MAX_BYTES:
+        return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file exceeds {CUSTOM_POLICY_MAX_BYTES} bytes: {raw_label!r}."
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(cand_path, open_flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file must be a regular file: {raw_label!r}."
+            if fst.st_size > CUSTOM_POLICY_MAX_BYTES:
+                return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file exceeds {CUSTOM_POLICY_MAX_BYTES} bytes: {raw_label!r}."
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 8192)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > CUSTOM_POLICY_MAX_BYTES:
+                    return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file exceeds {CUSTOM_POLICY_MAX_BYTES} bytes: {raw_label!r}."
+                chunks.append(chunk)
+            raw_bytes = b"".join(chunks)
+        finally:
+            os.close(fd)
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file is unreadable or invalid JSON: {raw_label!r}."
+
+    if not isinstance(data, dict):
+        return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy root must be a JSON object: {raw_label!r}."
+    unknown = set(data.keys()) - CUSTOM_POLICY_ALLOWED_KEYS
+    if unknown:
+        return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy contains unknown keys {sorted(unknown)}: {raw_label!r}."
+    if data.get("schema_version") != "1.0":
+        return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy schema_version must be '1.0': {raw_label!r}."
+
+    for field_name in _STRING_ARRAY_FIELDS:
+        if field_name not in data:
+            continue
+        val = data[field_name]
+        if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() and "\x00" not in x for x in val):
+            return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field {field_name!r} must be an array of non-empty strings."
+
+    if "prompt_budgets" in data:
+        pb = data["prompt_budgets"]
+        if not isinstance(pb, dict):
+            return None, None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'prompt_budgets' must be a JSON object."
+        for pb_k, pb_v in pb.items():
+            if not isinstance(pb_k, str) or not pb_k.strip() or "\x00" in pb_k:
+                return None, None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy 'prompt_budgets' keys must be non-empty strings without null bytes."
+            if isinstance(pb_v, bool) or not isinstance(pb_v, int) or not (PROMPT_BUDGET_MIN_BYTES <= pb_v <= PROMPT_BUDGET_MAX_BYTES):
+                return None, None, (
+                    f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy 'prompt_budgets[{pb_k!r}]' must be an integer "
+                    f"between {PROMPT_BUDGET_MIN_BYTES} and {PROMPT_BUDGET_MAX_BYTES}."
+                )
+            norm_k = pb_k.strip().replace("\\", "/")
+            while norm_k.startswith("./"):
+                norm_k = norm_k[2:]
+            if not norm_k:
+                return None, None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy 'prompt_budgets' contains empty normalized key."
+
+    if "prompt_closure_budget" in data:
+        pcb = data["prompt_closure_budget"]
+        if isinstance(pcb, bool) or not isinstance(pcb, int) or not (PROMPT_CLOSURE_BUDGET_MIN_BYTES <= pcb <= PROMPT_CLOSURE_BUDGET_MAX_BYTES):
+            return None, None, (
+                f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'prompt_closure_budget' must be an integer "
+                f"between {PROMPT_CLOSURE_BUDGET_MIN_BYTES} and {PROMPT_CLOSURE_BUDGET_MAX_BYTES}."
+            )
+
+    if "rule_ledger_path" in data:
+        rlp = data["rule_ledger_path"]
+        if not isinstance(rlp, str) or not rlp.strip() or "\x00" in rlp:
+            return None, None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'rule_ledger_path' must be a non-empty string."
+
+    if "prompt_bounce_limit" in data:
+        pbl = data["prompt_bounce_limit"]
+        if isinstance(pbl, bool) or not isinstance(pbl, int) or pbl < 1:
+            return None, None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'prompt_bounce_limit' must be an integer >= 1."
+
+    if "prompt_bounce_state_path" in data:
+        pbsp = data["prompt_bounce_state_path"]
+        if not isinstance(pbsp, str) or not pbsp.strip() or "\x00" in pbsp:
+            return None, None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'prompt_bounce_state_path' must be a non-empty string."
+
+    return data, raw_bytes, None
+
+
+def validate_policy_file(
+    path: Union[str, os.PathLike[str]],
+    cwd: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate a protected_paths policy file using the shared fail-closed runtime rules.
+
+    Returns a structured dict with `ok: True`, `path`, `sha256`, `schema_version`, `keys`,
+    and `policy` on success, or `ok: False`, `path`, `error`, and `minimal_valid_example` on error.
+    """
+    raw_str = os.fspath(path)
+    if not isinstance(raw_str, str) or not raw_str.strip() or "\x00" in raw_str:
+        return {
+            "ok": False,
+            "path": str(raw_str),
+            "error": "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy path must be a non-empty string without null bytes.",
+            "minimal_valid_example": MINIMAL_VALID_POLICY_EXAMPLE,
+        }
+
+    cleaned = raw_str.strip()
+    cand_exp = os.path.expanduser(cleaned)
+    if not os.path.isabs(cand_exp):
+        base_dir = os.path.abspath(cwd) if cwd else os.getcwd()
+        cand_path = os.path.normpath(os.path.join(base_dir, cand_exp))
+    else:
+        cand_path = os.path.normpath(cand_exp)
+
+    data, raw_bytes, err = _read_and_validate_policy_file(cand_path, cleaned)
+    if err is not None or data is None or raw_bytes is None:
+        return {
+            "ok": False,
+            "path": cand_path,
+            "error": err or "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy validation failed.",
+            "minimal_valid_example": MINIMAL_VALID_POLICY_EXAMPLE,
+        }
+
+    import hashlib
+
+    sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+    return {
+        "ok": True,
+        "path": cand_path,
+        "sha256": sha256_hex,
+        "schema_version": data["schema_version"],
+        "keys": sorted(data.keys()),
+        "policy": data,
+    }
+
+
 def load_custom_protected_policy(
     payload: Mapping[str, Any],
     cwd: Optional[str],
@@ -114,6 +279,7 @@ def load_custom_protected_policy(
     dir_segments: set[str] = set()
     globs: list[str] = []
     guarded_scripts: list[str] = []
+    scratch_roots: list[str] = []
     prompt_budgets: dict[str, int] = {}
     prompt_closure_budget: Optional[int] = None
     prompt_closure_files: list[str] = []
@@ -134,82 +300,15 @@ def load_custom_protected_policy(
             continue
         seen_files.add(cand_path)
 
-        try:
-            lst = os.lstat(cand_path)
-        except OSError:
-            return None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file is missing or unreadable: {raw_cand!r}."
-        if stat.S_ISLNK(lst.st_mode):
-            return None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file must not be a symlink: {raw_cand!r}."
-        if not stat.S_ISREG(lst.st_mode):
-            return None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file must be a regular file: {raw_cand!r}."
-        if lst.st_size > CUSTOM_POLICY_MAX_BYTES:
-            return None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file exceeds {CUSTOM_POLICY_MAX_BYTES} bytes: {raw_cand!r}."
-
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(cand_path, open_flags)
-            try:
-                fst = os.fstat(fd)
-                if not stat.S_ISREG(fst.st_mode):
-                    return None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file must be a regular file: {raw_cand!r}."
-                if fst.st_size > CUSTOM_POLICY_MAX_BYTES:
-                    return None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file exceeds {CUSTOM_POLICY_MAX_BYTES} bytes: {raw_cand!r}."
-                chunks: list[bytes] = []
-                total = 0
-                while True:
-                    chunk = os.read(fd, 8192)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > CUSTOM_POLICY_MAX_BYTES:
-                        return None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file exceeds {CUSTOM_POLICY_MAX_BYTES} bytes: {raw_cand!r}."
-                    chunks.append(chunk)
-                raw_bytes = b"".join(chunks)
-            finally:
-                os.close(fd)
-            data = json.loads(raw_bytes.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file is unreadable or invalid JSON: {raw_cand!r}."
-
-        if not isinstance(data, dict):
-            return None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy root must be a JSON object: {raw_cand!r}."
-        unknown = set(data.keys()) - CUSTOM_POLICY_ALLOWED_KEYS
-        if unknown:
-            return None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy contains unknown keys {sorted(unknown)}: {raw_cand!r}."
-        if data.get("schema_version") != "1.0":
-            return None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy schema_version must be '1.0': {raw_cand!r}."
-
-        for field_name in (
-            "protected_paths",
-            "protected_basenames",
-            "protected_dir_segments",
-            "protected_globs",
-            "guarded_script_patterns",
-            "prompt_closure_files",
-        ):
-            if field_name not in data:
-                continue
-            val = data[field_name]
-            if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() and "\x00" not in x for x in val):
-                return None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field {field_name!r} must be an array of non-empty strings."
+        data, _raw_bytes, err = _read_and_validate_policy_file(cand_path, raw_cand)
+        if err is not None or data is None:
+            return None, err or f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy validation failed: {raw_cand!r}."
 
         if "prompt_budgets" in data:
-            pb = data["prompt_budgets"]
-            if not isinstance(pb, dict):
-                return None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'prompt_budgets' must be a JSON object."
-            for pb_k, pb_v in pb.items():
-                if not isinstance(pb_k, str) or not pb_k.strip() or "\x00" in pb_k:
-                    return None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy 'prompt_budgets' keys must be non-empty strings without null bytes."
-                if isinstance(pb_v, bool) or not isinstance(pb_v, int) or not (PROMPT_BUDGET_MIN_BYTES <= pb_v <= PROMPT_BUDGET_MAX_BYTES):
-                    return None, (
-                        f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy 'prompt_budgets[{pb_k!r}]' must be an integer "
-                        f"between {PROMPT_BUDGET_MIN_BYTES} and {PROMPT_BUDGET_MAX_BYTES}."
-                    )
+            for pb_k, pb_v in data["prompt_budgets"].items():
                 norm_k = pb_k.strip().replace("\\", "/")
                 while norm_k.startswith("./"):
                     norm_k = norm_k[2:]
-                if not norm_k:
-                    return None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy 'prompt_budgets' contains empty normalized key."
                 norm_k_low = norm_k.lower()
                 if norm_k_low in prompt_budgets:
                     prompt_budgets[norm_k_low] = min(prompt_budgets[norm_k_low], pb_v)
@@ -218,33 +317,21 @@ def load_custom_protected_policy(
 
         if "prompt_closure_budget" in data:
             pcb = data["prompt_closure_budget"]
-            if isinstance(pcb, bool) or not isinstance(pcb, int) or not (PROMPT_CLOSURE_BUDGET_MIN_BYTES <= pcb <= PROMPT_CLOSURE_BUDGET_MAX_BYTES):
-                return None, (
-                    f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'prompt_closure_budget' must be an integer "
-                    f"between {PROMPT_CLOSURE_BUDGET_MIN_BYTES} and {PROMPT_CLOSURE_BUDGET_MAX_BYTES}."
-                )
             prompt_closure_budget = pcb if prompt_closure_budget is None else min(prompt_closure_budget, pcb)
 
         if "rule_ledger_path" in data:
-            rlp = data["rule_ledger_path"]
-            if not isinstance(rlp, str) or not rlp.strip() or "\x00" in rlp:
-                return None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'rule_ledger_path' must be a non-empty string."
             if rule_ledger_path is None:
-                rule_ledger_path = rlp.strip()
+                rule_ledger_path = data["rule_ledger_path"].strip()
 
         if "prompt_bounce_limit" in data:
             pbl = data["prompt_bounce_limit"]
-            if isinstance(pbl, bool) or not isinstance(pbl, int) or pbl < 1:
-                return None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'prompt_bounce_limit' must be an integer >= 1."
             prompt_bounce_limit = pbl if prompt_bounce_limit is None else min(prompt_bounce_limit, pbl)
 
         if "prompt_bounce_state_path" in data:
-            pbsp = data["prompt_bounce_state_path"]
-            if not isinstance(pbsp, str) or not pbsp.strip() or "\x00" in pbsp:
-                return None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'prompt_bounce_state_path' must be a non-empty string."
+            pbsp = data["prompt_bounce_state_path"].strip()
             if prompt_bounce_state_path is None:
-                prompt_bounce_state_path = pbsp.strip()
-            for form in _norm_policy_forms(pbsp.strip(), cwd_norm_fwd, cwd_real_fwd):
+                prompt_bounce_state_path = pbsp
+            for form in _norm_policy_forms(pbsp, cwd_norm_fwd, cwd_real_fwd):
                 if form is not None:
                     self_paths.add(form)
 
@@ -269,6 +356,11 @@ def load_custom_protected_policy(
         for entry in data.get("guarded_script_patterns", ()):
             guarded_scripts.append(entry.strip().replace("\\", "/").lower())
 
+        for entry in data.get("scratch_roots", ()):
+            cleaned_sr = entry.strip()
+            if cleaned_sr and cleaned_sr not in scratch_roots:
+                scratch_roots.append(cleaned_sr)
+
         for entry in data.get("prompt_closure_files", ()):
             cleaned_cf = entry.strip().replace("\\", "/")
             while cleaned_cf.startswith("./"):
@@ -292,6 +384,7 @@ def load_custom_protected_policy(
         "dir_segments": frozenset(dir_segments),
         "globs": tuple(globs),
         "guarded_script_patterns": tuple(guarded_scripts),
+        "scratch_roots": tuple(scratch_roots),
         "prompt_budgets": prompt_budgets,
         "prompt_closure_budget": prompt_closure_budget,
         "prompt_closure_files": tuple(prompt_closure_files),

@@ -23,7 +23,10 @@
   18. `tournament`       - APFS CoW offline 2-write 2-oracle tournament arena (`run | immunity-list | immunity-add`)
   19. `evolve`           - Self-evolution guard & morning digest (`verify-receipt | check-diff | breaker-status | breaker-record | digest`)
   20. `install-shims`    - Generate fail-closed POSIX command shims routing PATH-resolved commands through `redline_guard.py`
-  21. `rules`            - Zero-LLM prompt-to-code rule scanner, compiler, AST mutation gate, drift verifier, and savings reporter (`scan | compile | mutate | verify | gate | report | hash-slice`)
+  21. `rules`            - Zero-LLM prompt-to-code rule scanner, compiler, AST mutation gate, transactional apply, drift verifier, and savings reporter (`scan | compile | mutate | verify | gate | report | hash-slice | init-spec | apply`)
+  22. `policy`           - Validate user-defined protected_paths.json policy files (`validate`)
+  23. `activate`         - Transactionally activate VesperOS PATH shims, shell profile block, live probe, and state file
+  24. `deactivate`       - Idempotently remove VesperOS-managed shims, verified profile block, and state file
 """
 
 from __future__ import annotations
@@ -49,7 +52,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 CORE_6_TABLES: Tuple[str, ...] = (
     "events",
@@ -79,6 +82,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "05_engines/jit_crystallizer.py",
             "05_engines/tournament_arena.py",
             "05_engines/rule_crystallizer.py",
+            "05_engines/_rule_lexicon.py",
             "05_engines/mutation_tester.py",
             "06_playbooks/README.md",
             "06_playbooks/prompt_to_code_extraction.md",
@@ -96,8 +100,10 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "03_guards/redline_guard.py",
             "03_guards/_redline_ast.py",
             "03_guards/_redline_crypto.py",
+            "03_guards/_redline_g3.py",
             "03_guards/_redline_policy.py",
             "03_guards/_redline_prompt_budget.py",
+            "03_guards/activation_manager.py",
             "03_guards/shim_generator.py",
             "03_guards/redline_guard_hooks.json",
         ),
@@ -834,6 +840,8 @@ def cmd_arbitrate(args: argparse.Namespace, state_dir: Path, as_json: bool) -> i
         f"{decision.finding_id}: {decision.verdict} ({decision.reason}) "
         f"sha256={decision.patch_sha256 or 'none'}"
     )
+    if decision.diagnostics and decision.diagnostics.get("hint"):
+        plain = f"{plain}\n  hint: {decision.diagnostics['hint']}"
     _emit_output(out_dict, as_json=as_json, plain_text=plain)
     return 0 if decision.verdict == "ADOPTED" else 1
 
@@ -2137,10 +2145,24 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         "recommended_max_workers": rec_workers,
     }
 
+    am_mod = load_vesper_module("vesper_activation_manager", "03_guards/activation_manager.py")
+    act_report = am_mod.inspect_activation_status(
+        state_file=getattr(args, "state_file", None),
+        cwd=os.getcwd(),
+    )
+    require_active = bool(
+        getattr(args, "require_active", False)
+        or os.environ.get("VESPER_REQUIRE_ACTIVE", "").strip() == "1"
+    )
+    activation_status = act_report["activation_status"]
+    protection_level = act_report["protection_level"]
+    coverage = act_report["coverage"]
+    warnings = list(act_report["warnings"])
+
     required_adapters_ok = all(
         info["available"] for info in adapters_report.values() if info.get("required")
     )
-    overall_ok = bool(
+    core_ok = bool(
         priv_report["ok"]
         and fts_ok
         and rg_report["ok"]
@@ -2154,11 +2176,17 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         and tombstone_report["ok"]
         and required_adapters_ok
     )
+    require_active_failed = bool(require_active and activation_status != "ACTIVE")
+    overall_ok = bool(core_ok and not require_active_failed)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
-    result = {
+    result: Dict[str, Any] = {
         "ok": overall_ok,
         "elapsed_ms": elapsed_ms,
+        "activation_status": activation_status,
+        "protection_level": protection_level,
+        "coverage": coverage,
+        "warnings": warnings,
         "checks": {
             "privacy_lint": priv_report,
             "sqlite_fts5": {"ok": fts_ok, "detail": fts_detail},
@@ -2175,6 +2203,12 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             "runtime_environment": runtime_env_report,
         },
     }
+    if require_active_failed:
+        result["failure_reason"] = (
+            f"Active protection required (--require-active / VESPER_REQUIRE_ACTIVE=1) "
+            f"but activation_status is {activation_status}."
+        )
+
     plain_lines = [
         f"VesperOS Doctor: {'ALL GREEN' if overall_ok else 'FAILED'} ({elapsed_ms} ms)",
         f"  [1]  privacy_lint         : {'PASS' if priv_report['ok'] else 'FAIL'} ({priv_report['scanned_files']} files, {priv_report['violation_count']} violations)",
@@ -2193,8 +2227,15 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             f"{name}={'yes' if info['available'] else 'no(optional)' if not info['required'] else 'MISSING'}"
             for name, info in adapters_report.items()
         ),
+        f"  [13] activation           : {activation_status} (level={protection_level}, shims={coverage['shims_active_in_path']}/{coverage['shims_configured']})",
     ]
+    for w in warnings:
+        plain_lines.append(f"  {w}")
+    if require_active_failed:
+        plain_lines.append(f"  ERROR: {result['failure_reason']}")
     _emit_output(result, as_json=as_json, plain_text="\n".join(plain_lines))
+    if require_active_failed:
+        return 2
     return 0 if overall_ok else 1
 
 
@@ -3103,6 +3144,41 @@ def cmd_rules(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         _emit_output(res, as_json=as_json, plain_text=plain)
         return 0 if res["ok"] else 1
 
+    if act == "init-spec":
+        res = rc_mod.init_rule_spec(kind=args.kind, output_path=args.output)
+        if as_json:
+            _emit_output(res, as_json=True)
+        else:
+            plain = (
+                f"Wrote starter {res['kind']} rule spec -> {res['output_path']}"
+                if res["output_path"]
+                else json.dumps(res["spec"], ensure_ascii=False, indent=2)
+            )
+            _emit_output(res, as_json=False, plain_text=plain)
+        return 0
+
+    if act == "apply":
+        res = rc_mod.apply_rule_spec(
+            args.spec,
+            repo_dir=args.repo,
+            ledger_path=args.ledger,
+            out_dir=args.out_dir,
+            dry_run=args.dry_run,
+            min_mutation_score=args.min_mutation_score,
+        )
+        if res["ok"]:
+            plain = (
+                f"{'Dry-run plan' if res.get('dry_run') else 'Applied'} {res['rule_id']} ({res['kind']}) -> "
+                f"{res['validator_path']} + {res['test_path']} [{res['default_action']}]"
+            )
+        else:
+            plain = (
+                f"error ({res.get('stage')}): {res.get('error')} "
+                f"(rolled_back={res.get('rolled_back')}, action={res.get('default_action')})"
+            )
+        _emit_output(res, as_json=as_json, plain_text=plain)
+        return 0 if res["ok"] else 1
+
     if act == "report":
         res = rc_mod.report_ledger_savings(args.ledger, args.repo, baseline_bytes=args.baseline_bytes)
         if not res.get("ok"):
@@ -3147,6 +3223,107 @@ def cmd_rules(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     )
     _emit_output(res, as_json=as_json, plain_text=res["digest"]["markdown"])
     return 0 if res["ok"] else 1
+
+
+# =============================================================================
+# 22. `policy`, 23. `activate`, 24. `deactivate`
+# =============================================================================
+
+
+def cmd_policy(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    pol_mod = load_vesper_module("vesper_redline_policy", "03_guards/_redline_policy.py")
+    if args.policy_action == "validate":
+        res = pol_mod.validate_policy_file(args.file, cwd=os.getcwd())
+        if res["ok"]:
+            plain = (
+                f"Policy VALID: {res['path']} (schema_version={res['schema_version']}, "
+                f"sha256={res['sha256'][:12]}, keys={','.join(res['keys'])})"
+            )
+            _emit_output(res, as_json=as_json, plain_text=plain)
+            return 0
+        example_txt = json.dumps(res["minimal_valid_example"], ensure_ascii=False, indent=2)
+        plain = f"Policy INVALID: {res['error']}\nMinimal valid policy example:\n{example_txt}"
+        _emit_output(res, as_json=as_json, plain_text=plain)
+        return 2
+    raise ValueError(f"Unknown policy action: {args.policy_action!r}")
+
+
+def cmd_activate(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    am_mod = load_vesper_module("vesper_activation_manager", "03_guards/activation_manager.py")
+    guard_path = (REPO_ROOT / "03_guards" / "redline_guard.py").resolve()
+    try:
+        res = am_mod.activate(
+            policy_path=args.policy,
+            commands=args.commands,
+            mode=args.mode,
+            bin_dir=args.bin_dir,
+            state_file=args.state_file,
+            profile_path=args.profile,
+            no_profile=args.no_profile,
+            persist_hint=args.persist_hint,
+            print_env=args.print_env,
+            dry_run=args.dry_run,
+            force=args.force,
+            guard_path=guard_path,
+            python_bin=sys.executable,
+            cwd=os.getcwd(),
+        )
+    except am_mod.PolicyValidationError as exc:
+        err_payload = {
+            "ok": False,
+            "error": str(exc),
+            "error_type": type(exc).__name__,
+            **exc.details,
+        }
+        _emit_output(err_payload, as_json=as_json, plain_text=f"error: {exc}")
+        return 2
+
+    if as_json:
+        _emit_output(res, as_json=True)
+    elif args.print_env:
+        print(res["env_export"])
+    else:
+        lines = [
+            f"VesperOS Activation: {'DRY-RUN' if res['dry_run'] else 'ACTIVE'} (mode={res['mode']})",
+            f"  bin_dir    : {res['bin_dir']}",
+            f"  state_file : {res['state_file']}",
+            f"  shims      : {', '.join(sorted(res['shims'].keys()))}",
+            f"  export     : {res['env_export']}",
+            f"  Note       : {res['boundary_note']}",
+        ]
+        if res.get("persist_hint"):
+            ph = res["persist_hint"]
+            lines.extend(
+                [
+                    "",
+                    "# --- Container Entrypoint Restore Snippet ---",
+                    ph["entrypoint_restore_script"],
+                    "",
+                    "# --- Dockerfile ENV Snippet ---",
+                    ph["dockerfile_env_snippet"],
+                ]
+            )
+        _emit_output(res, as_json=False, plain_text="\n".join(lines))
+    return 0
+
+
+def cmd_deactivate(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    am_mod = load_vesper_module("vesper_activation_manager", "03_guards/activation_manager.py")
+    res = am_mod.deactivate(
+        state_file=args.state_file,
+        force=args.force,
+        dry_run=args.dry_run,
+    )
+    if res.get("already_inactive"):
+        plain = f"VesperOS already inactive (state_file={res['state_file']})."
+    else:
+        plain = (
+            f"VesperOS {'dry-run ' if res['dry_run'] else ''}deactivated: "
+            f"removed {len(res['removed_shims'])} shim(s), "
+            f"updated {len(res['updated_profiles'])} profile(s)."
+        )
+    _emit_output(res, as_json=as_json, plain_text=plain)
+    return 0
 
 
 # =============================================================================
@@ -3313,8 +3490,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo.add_argument("--no-audio", action="store_true", help="Skip /usr/bin/say audio file generation.")
 
     # 8. doctor
-    p_doc = sub.add_parser("doctor", help="Run one-shot health checks (privacy lint, FTS5, redline guard self-tests, kernel engines, and adapter probes).")
+    p_doc = sub.add_parser("doctor", help="Run one-shot health checks (privacy lint, FTS5, redline guard self-tests, kernel engines, adapter probes, and activation coverage).")
     _attach_global_flags(p_doc, prefix="sub_")
+    p_doc.add_argument(
+        "--require-active",
+        action="store_true",
+        default=False,
+        help="Fail with exit code 2 unless activation_status is ACTIVE (also enabled when VESPER_REQUIRE_ACTIVE=1).",
+    )
+    p_doc.add_argument(
+        "--state-file",
+        type=Path,
+        default=None,
+        help="Optional custom activation.json state file path.",
+    )
 
     # 9. privacy-lint
     p_priv = sub.add_parser("privacy-lint", help="Run the Day-0 zero-privacy scan gate.")
@@ -3523,7 +3712,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 21. rules
     p_rules = sub.add_parser(
         "rules",
-        help="Zero-LLM prompt-to-code rule scanner, compiler, AST mutation gate, verifier, and savings reporter (scan | compile | mutate | verify | gate | report | hash-slice).",
+        help="Zero-LLM prompt-to-code rule scanner, compiler, AST mutation gate, transactional apply, verifier, and savings reporter (scan | compile | mutate | verify | gate | report | hash-slice | init-spec | apply).",
     )
     _attach_global_flags(p_rules, prefix="sub_")
     rules_sub = p_rules.add_subparsers(dest="rules_action", required=True)
@@ -3610,6 +3799,81 @@ def build_parser() -> argparse.ArgumentParser:
     p_rh.add_argument("--line-start", type=int, required=True, help="1-based inclusive starting line number.")
     p_rh.add_argument("--line-end", type=int, required=True, help="1-based inclusive ending line number.")
 
+    p_rinit = rules_sub.add_parser("init-spec", help="Generate a starter declarative rule_spec JSON template.")
+    _attach_global_flags(p_rinit, prefix="leaf_")
+    p_rinit.add_argument(
+        "--kind",
+        choices=(
+            "forbid_command_pattern",
+            "forbid_path",
+            "forbid_regex_in_files",
+            "max_file_bytes",
+            "require_file_exists",
+            "require_json_keys",
+        ),
+        default="forbid_path",
+        help="Declarative mechanical rule kind (default: forbid_path).",
+    )
+    p_rinit.add_argument("--output", type=Path, default=None, help="Optional output file path for the generated spec JSON.")
+
+    p_rapply = rules_sub.add_parser(
+        "apply",
+        help="Transactionally compile, mutation-test, register ledger, verify, and gate a declarative rule spec.",
+    )
+    _attach_global_flags(p_rapply, prefix="leaf_")
+    p_rapply.add_argument("--spec", type=Path, required=True, help="Path to declarative rule_spec JSON file.")
+    p_rapply.add_argument("--repo", type=Path, required=True, help="Target repository directory.")
+    p_rapply.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
+    p_rapply.add_argument("--out-dir", type=Path, default=None, help="Optional repo-relative output directory for generated files.")
+    p_rapply.add_argument("--dry-run", action="store_true", default=False, help="Preview planned output paths without writing files.")
+    p_rapply.add_argument(
+        "--min-mutation-score",
+        type=float,
+        default=0.80,
+        help="Minimum AST mutation kill score in (0, 1.0] (default: 0.80).",
+    )
+
+    # 22. policy
+    p_pol = sub.add_parser("policy", help="Validate VesperOS protected_paths.json policy files (validate).")
+    _attach_global_flags(p_pol, prefix="sub_")
+    pol_sub = p_pol.add_subparsers(dest="policy_action", required=True)
+    p_pval = pol_sub.add_parser("validate", help="Strictly validate a protected_paths.json policy file against runtime rules.")
+    _attach_global_flags(p_pval, prefix="leaf_")
+    p_pval.add_argument("file", type=Path, help="Path to protected_paths.json policy file.")
+
+    # 23. activate
+    p_act = sub.add_parser(
+        "activate",
+        help="Transactionally install VesperOS PATH shims, update shell profile idempotently, run live probe, and record activation state.",
+    )
+    _attach_global_flags(p_act, prefix="sub_")
+    p_act.add_argument("--policy", type=Path, default=None, help="Optional protected_paths.json policy file (validated before any write).")
+    p_act.add_argument("--commands", nargs="+", default=None, help="Command name(s) to wrap (default: rm mv cp dd).")
+    p_act.add_argument(
+        "--mode",
+        choices=("auto", "interactive", "unattended"),
+        default="auto",
+        help="Supervision mode passed to redline_guard.py (default: auto).",
+    )
+    p_act.add_argument("--bin-dir", type=Path, default=None, help="Target shim directory (default: $XDG_DATA_HOME/vesper/shims or ~/.local/share/vesper/shims).")
+    p_act.add_argument("--state-file", type=Path, default=None, help="Activation state file path (default: $XDG_STATE_HOME/vesper/activation.json).")
+    p_act.add_argument("--profile", type=Path, default=None, help="Target POSIX shell profile file (default: auto-detected .zshrc/.bashrc/.profile).")
+    p_act.add_argument("--no-profile", action="store_true", default=False, help="Skip modifying any shell profile file.")
+    p_act.add_argument("--persist-hint", action="store_true", default=False, help="Emit container entrypoint restore script and Dockerfile ENV PATH snippet without editing files.")
+    p_act.add_argument("--print-env", action="store_true", default=False, help="Emit POSIX export statements suitable for eval.")
+    p_act.add_argument("--dry-run", action="store_true", default=False, help="Preview activation plan without writing files.")
+    p_act.add_argument("--force", action="store_true", default=False, help="Allow overwriting existing non-VesperOS files in --bin-dir.")
+
+    # 24. deactivate
+    p_deact = sub.add_parser(
+        "deactivate",
+        help="Idempotently remove VesperOS-managed shims, verified shell profile block, and activation state file.",
+    )
+    _attach_global_flags(p_deact, prefix="sub_")
+    p_deact.add_argument("--state-file", type=Path, default=None, help="Activation state file path (default: $XDG_STATE_HOME/vesper/activation.json).")
+    p_deact.add_argument("--force", action="store_true", default=False, help="Remove managed profile block even if its hash was modified by the user.")
+    p_deact.add_argument("--dry-run", action="store_true", default=False, help="Preview deactivation actions without modifying disk.")
+
     return parser
 
 
@@ -3659,6 +3923,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "evolve": cmd_evolve,
         "install-shims": cmd_install_shims,
         "rules": cmd_rules,
+        "policy": cmd_policy,
+        "activate": cmd_activate,
+        "deactivate": cmd_deactivate,
     }
     handler = dispatch[args.subcmd]
     try:

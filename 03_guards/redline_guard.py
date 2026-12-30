@@ -58,6 +58,7 @@ _DEEP_SHELL_BINS: frozenset[str] = frozenset(
         "env", "command", "builtin", "nohup", "nice", "time", "sudo", "doas", "exec", "timeout",
         "sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "eval",
         "rm", "unlink", "find", "tee", "cp", "mv", "truncate", "install", "ln", "sed",
+        "busybox", "xargs",
     }
 )
 _G1_CRED_HINTS = ("security", "gh", "gcloud", "aws", "env", "export", "declare", "set", "$", "sign-envelope")
@@ -124,7 +125,7 @@ _RE_SPECS: dict[str, tuple[str, int]] = {
     "any_http_url": (r"https?://[^\s'\";&|]+", re.IGNORECASE),
     "localhost_url": (r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?(?:/.*)?$", re.IGNORECASE),
     "g3_destructive": (
-        r"(?:\brm\s+[^\n;&|]*-(?:[A-Za-z]*r[A-Za-z]*f|[A-Za-z]*f[A-Za-z]*r|-recursive)\b"
+        r"(?:\brm\s+[^\n;&|]*-(?:[A-Za-z]*r[A-Za-z]*f|[A-Za-z]*f[A-Za-z]*r)\b"
         r"|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[A-Za-z]*f[A-Za-z]*d\b|\bgit\s+stash\s+(?:clear|drop|pop)\b"
         r"|\b(?:mkfs|mkfs\.[A-Za-z0-9]+)\b|\bdd\s+[^\n]*\bof=/dev/|\bchmod\s+-R\s+777\s+/(?:\s|$)"
         r"|(?:>\|?|>>|\btee\s+(?:-a\s+)?)\s*/(?:etc|System|bin|sbin|usr)/)",
@@ -206,6 +207,10 @@ def _load_policy():
 
 def _load_prompt_budget():
     return _load_sibling("vesper_redline_prompt_budget", "_redline_prompt_budget.py")
+
+
+def _load_g3():
+    return _load_sibling("vesper_redline_g3", "_redline_g3.py")
 
 
 def _load_triage():
@@ -360,17 +365,54 @@ def _is_critical_root_target(raw_path: str) -> bool:
     )
 
 
-def _ast_callbacks(is_protected_path=None, is_guarded_script=None) -> dict:
+def _ast_callbacks(
+    is_protected_path=None,
+    is_guarded_script=None,
+    *,
+    mode: str = "unattended",
+    cwd: str | None = None,
+    scratch_roots=None,
+) -> dict:
+    prot_fn = _is_protected_constitution_path if is_protected_path is None else is_protected_path
+
+    def _classify_g3_recursive_delete(
+        targets,
+        *,
+        has_force: bool = False,
+        no_preserve_root: bool = False,
+        wrapped: bool = False,
+    ):
+        return _load_g3().classify_recursive_delete_targets(
+            targets,
+            mode=mode,
+            cwd=cwd,
+            is_protected_fn=prot_fn,
+            is_critical_root_fn=_is_critical_root_target,
+            scratch_roots=scratch_roots,
+            has_force=has_force,
+            no_preserve_root=no_preserve_root,
+            wrapped=wrapped,
+        )
+
     return {
         "is_secret_path": _is_secret_path,
         "is_critical_root": _is_critical_root_target,
-        "is_protected_path": _is_protected_constitution_path if is_protected_path is None else is_protected_path,
+        "is_protected_path": prot_fn,
         "is_guarded_script": is_guarded_script,
         "check_g1_raw_cred": _is_g1_raw_cred_or_secret,
+        "classify_g3_recursive_delete": _classify_g3_recursive_delete,
     }
 
 
-def _evaluate_shell_semantics(cmd_text: str, is_protected_path=None, is_guarded_script=None) -> dict:
+def _evaluate_shell_semantics(
+    cmd_text: str,
+    is_protected_path=None,
+    is_guarded_script=None,
+    *,
+    mode: str = "unattended",
+    cwd: str | None = None,
+    scratch_roots=None,
+) -> dict:
     """Fast-path simple plain ASCII commands; lazy-load `_redline_ast.py` for complex/stream/Python/guarded-script commands."""
     if (
         is_guarded_script is None
@@ -400,13 +442,24 @@ def _evaluate_shell_semantics(cmd_text: str, is_protected_path=None, is_guarded_
                     "g1_reason": g1_hit,
                     "g2_outbound": False,
                     "g3_reason": None,
+                    "g3_confirm_reason": None,
                     "g6_targets": [],
                     "g6_delete_targets": [],
                     "g6_write_targets": [],
                     "guarded_scripts": [],
                     "unverified_pipe_reason": None,
                 }
-    return _load_ast().analyze_shell_command(cmd_text, _ast_callbacks(is_protected_path, is_guarded_script), 0)
+    return _load_ast().analyze_shell_command(
+        cmd_text,
+        _ast_callbacks(
+            is_protected_path,
+            is_guarded_script,
+            mode=mode,
+            cwd=cwd,
+            scratch_roots=scratch_roots,
+        ),
+        0,
+    )
 
 
 def _rewrite_g4_cli_model_lock(cmd: str) -> tuple[str, str] | None:
@@ -518,6 +571,7 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
 
     sem_g1: str | None = None
     sem_g3: str | None = None
+    sem_g3_confirm: str | None = None
     sem_g2 = False
     sem_g6: list[str] = []
     sem_g6_del: list[str] = []
@@ -534,11 +588,15 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
                 cmd_text,
                 is_protected_path=is_protected_fn,
                 is_guarded_script=is_guarded_script_fn,
+                mode=mode,
+                cwd=cwd,
+                scratch_roots=(custom_policy.get("scratch_roots") if custom_policy else None),
             )
             if sem.get("parse_error") and tool_lower in SHELL_TOOL_NAMES:
                 return {"decision": "deny", "reason": "[FAIL_CLOSED] Shell tool requires a non-empty, lexically valid command"}
             sem_g1 = sem.get("g1_reason")
             sem_g3 = sem.get("g3_reason")
+            sem_g3_confirm = sem.get("g3_confirm_reason")
             sem_g2 = bool(sem.get("g2_outbound"))
             sem_g6 = sem.get("g6_targets") or []
             sem_g6_del = sem.get("g6_delete_targets") or []
@@ -695,6 +753,9 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
         if mode == "unattended":
             return {"decision": "deny", "reason": "[G2:OUTBOUND_DENIED_UNATTENDED] Outbound push or external write is strictly denied in unattended mode."}
         return {"decision": "force_ask", "reason": "[G2:OUTBOUND_REQUIRES_CONFIRMATION] Outbound push or external write requires explicit human approval."}
+
+    if sem_g3_confirm is not None:
+        return {"decision": "force_ask", "reason": sem_g3_confirm}
 
     # G7: Human-Attention Firewall -> lazy-loaded only on trigger or custom policy
     if is_shell:
@@ -1170,10 +1231,21 @@ def evaluate_hook_raw(
         if can_ev == "PreToolUse":
             if mode in ("interactive", "unattended"):
                 eff_mode = mode
-            elif can_pay.get("unattended") is True or str(can_pay.get("runMode", "")).lower() == "unattended" or os.environ.get("VESPER_RUN_MODE", "").strip().lower() == "unattended":
+            elif mode != "auto":
                 eff_mode = "unattended"
             else:
-                eff_mode = "interactive"
+                raw_run_mode = str(can_pay.get("runMode", "")).strip().lower()
+                env_run_mode = os.environ.get("VESPER_RUN_MODE", "").strip().lower()
+                if (
+                    can_pay.get("unattended") is True
+                    or raw_run_mode == "unattended"
+                    or env_run_mode == "unattended"
+                    or (raw_run_mode and raw_run_mode != "interactive")
+                    or (env_run_mode and env_run_mode != "interactive")
+                ):
+                    eff_mode = "unattended"
+                else:
+                    eff_mode = "interactive"
             internal = _evaluate_pre_tool_use(can_pay, eff_mode, now)
         elif can_ev == "Stop":
             internal = {"decision": "allow"} if (eff_proto in ("claude-code", "generic") and can_pay.get("stop_hook_active") is True) else _evaluate_stop(can_pay)

@@ -99,6 +99,50 @@ def _load_mutation_tester() -> ModuleType:
     return mod
 
 
+def _load_rule_lexicon() -> ModuleType:
+    alias = "vesper_rule_lexicon"
+    if alias in sys.modules:
+        return sys.modules[alias]
+    lx_path = Path(__file__).resolve().parent / "_rule_lexicon.py"
+    spec = importlib.util.spec_from_file_location(alias, str(lx_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load _rule_lexicon from {lx_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[alias] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_EXPECTED_RULES_ORDER = "compile -> write files -> register ledger -> gate"
+_RECOMMENDED_APPLY_FIX = "vesper rules apply --spec <spec.json> --repo <dir> --ledger <file>"
+
+
+def _missing_artifact_diagnostic(
+    *,
+    stage: str,
+    repo_root: Path,
+    raw_rel: Any,
+    base_detail: str,
+) -> Dict[str, str]:
+    resolved_str = (
+        str((repo_root / str(raw_rel).strip()).resolve())
+        if isinstance(raw_rel, str) and raw_rel.strip() and not Path(raw_rel.strip()).is_absolute()
+        else str(raw_rel)
+    )
+    detail = (
+        f"[stage={stage}] {base_detail} (resolved_path={resolved_str}). "
+        f"Expected order: {_EXPECTED_RULES_ORDER}. "
+        f"Recommended one-command fix: {_RECOMMENDED_APPLY_FIX}"
+    )
+    return {
+        "stage": stage,
+        "resolved_path": resolved_str,
+        "expected_order": _EXPECTED_RULES_ORDER,
+        "recommended_fix": _RECOMMENDED_APPLY_FIX,
+        "detail": detail,
+    }
+
+
 def compute_line_slice_sha256(
     file_path: Union[str, Path],
     line_start: int,
@@ -567,14 +611,21 @@ def _read_verified_ledger(
                     if val_err_code == "MISSING_FILE"
                     else (val_err_code or "MISSING_VALIDATOR_PATH")
                 )
-                rule_findings.append(
-                    {
-                        "rule_id": rule_id_label,
-                        "code": mapped_val_code,
-                        "detail": val_err_detail or "Validator file invalid or missing",
-                        "path": str(val_path_raw),
-                    }
-                )
+                finding_entry: Dict[str, Any] = {
+                    "rule_id": rule_id_label,
+                    "code": mapped_val_code,
+                    "detail": val_err_detail or "Validator file invalid or missing",
+                    "path": str(val_path_raw),
+                }
+                if mapped_val_code == "MISSING_VALIDATOR_PATH":
+                    diag = _missing_artifact_diagnostic(
+                        stage="verify",
+                        repo_root=repo_root,
+                        raw_rel=val_path_raw,
+                        base_detail=val_err_detail or "Validator file missing on disk",
+                    )
+                    finding_entry.update(diag)
+                rule_findings.append(finding_entry)
             elif isinstance(rule.get("validator_sha256"), str) and _HEX64_RE.fullmatch(rule["validator_sha256"]):
                 try:
                     actual_val_sha = compute_file_sha256(val_resolved)
@@ -617,14 +668,21 @@ def _read_verified_ledger(
                             if tp_err_code == "MISSING_FILE"
                             else (tp_err_code or "MISSING_TEST_PATH")
                         )
-                        rule_findings.append(
-                            {
-                                "rule_id": rule_id_label,
-                                "code": mapped_tp,
-                                "detail": tp_err_detail or "Test file invalid or missing",
-                                "path": str(tp),
-                            }
-                        )
+                        tp_finding: Dict[str, Any] = {
+                            "rule_id": rule_id_label,
+                            "code": mapped_tp,
+                            "detail": tp_err_detail or "Test file invalid or missing",
+                            "path": str(tp),
+                        }
+                        if mapped_tp == "MISSING_TEST_PATH":
+                            diag = _missing_artifact_diagnostic(
+                                stage="verify",
+                                repo_root=repo_root,
+                                raw_rel=tp,
+                                base_detail=tp_err_detail or "Test file missing on disk",
+                            )
+                            tp_finding.update(diag)
+                        rule_findings.append(tp_finding)
 
         if "finding_path" in rule:
             fp_raw = rule["finding_path"]
@@ -1017,7 +1075,8 @@ _REGEX_IN_FILE_SIGNAL_RE = re.compile(
 
 
 def _extract_byte_limit(text: str) -> int:
-    m = _BYTE_LIMIT_RE.search(text)
+    lex = _load_rule_lexicon()
+    m = lex.BYTE_THRESHOLD_RE.search(text) or _BYTE_LIMIT_RE.search(text)
     if not m:
         return 4096
     num_str = m.group(1) or m.group(3)
@@ -1030,95 +1089,135 @@ def _extract_byte_limit(text: str) -> int:
     return max(64, val)
 
 
-def _classify_prompt_clause(text: str) -> Tuple[str, bool, Optional[Dict[str, Any]], Optional[str]]:
-    """Deterministically classify a prompt clause into `(rule_kind, codifiable, suggested_spec, non_codifiable_reason)`."""
-    backticks = [bt.strip() for bt in _BACKTICK_RE.findall(text) if bt.strip()]
-    has_judgment = bool(_JUDGMENT_SIGNAL_RE.search(text))
+def _classify_prompt_clause(text: str) -> Tuple[str, bool, Optional[Dict[str, Any]], Optional[str], bool]:
+    """Two-stage deterministic multilingual classifier returning `(rule_kind, codifiable, suggested_spec, non_codifiable_reason, protected_judgment)`."""
+    lex = _load_rule_lexicon()
+    anchors = lex.extract_hard_anchors(text)
+    backticks = anchors["backticks"]
+    has_subjective = lex.has_subjective_cue(text) or bool(_JUDGMENT_SIGNAL_RE.search(text))
+    has_mandatory = lex.has_mandatory_cue(text)
+    has_prohibition = lex.has_prohibition_cue(text)
+    has_anchor = lex.has_hard_anchor(anchors)
 
-    # 1. Explicit byte/size ceiling -> max_file_bytes
-    if _BYTE_LIMIT_RE.search(text) and any(w in text.lower() for w in ("byte", "kb", "mb", "size", "budget", "ceiling", "limit")):
-        limit = _extract_byte_limit(text)
-        path_cands = [bt for bt in backticks if ("." in bt or "/" in bt) and " " not in bt]
-        spec = {
-            "kind": "max_file_bytes",
-            "params": {"max_bytes": limit, "paths": path_cands or ["AGENTS.md"]},
-        }
-        return "mechanical", True, spec, None
+    # Two-stage gate: mechanical classification requires BOTH a mandatory/prohibition modal cue
+    # AND a machine-checkable hard anchor. Subjective prose without an unambiguous hard contract
+    # is always protected as judgment (`protected_judgment: True`).
+    if has_mandatory and has_anchor:
+        # 1. Explicit byte/size ceiling -> max_file_bytes
+        if lex.BYTE_THRESHOLD_RE.search(text) or (
+            _BYTE_LIMIT_RE.search(text)
+            and any(w in text.lower() for w in ("byte", "kb", "mb", "size", "budget", "ceiling", "limit"))
+        ):
+            limit = _extract_byte_limit(text)
+            path_cands = [bt for bt in backticks if ("." in bt or "/" in bt) and " " not in bt]
+            if not path_cands:
+                path_cands = [p for p in anchors["paths"] if "." in p or "/" in p]
+            spec = {
+                "kind": "max_file_bytes",
+                "params": {"max_bytes": limit, "paths": path_cands or ["AGENTS.md"]},
+            }
+            return "mechanical", True, spec, None, False
 
-    # 2. Required JSON keys -> require_json_keys
-    if _JSON_KEY_SIGNAL_RE.search(text):
-        file_cands = [bt for bt in backticks if bt.endswith(".json")]
-        key_cands = [bt for bt in backticks if not bt.endswith(".json") and " " not in bt and "/" not in bt]
-        spec = {
-            "kind": "require_json_keys",
-            "params": {
-                "file": file_cands[0] if file_cands else "config.json",
-                "required_keys": key_cands or ["schema_version"],
-            },
-        }
-        return "mechanical", True, spec, None
+        # 2. Required JSON keys -> require_json_keys
+        if lex.JSON_KEY_SIGNAL_RE.search(text) or _JSON_KEY_SIGNAL_RE.search(text):
+            file_cands = [bt for bt in backticks if bt.endswith(".json")]
+            if not file_cands:
+                file_cands = [p for p in anchors["paths"] if p.endswith(".json")]
+            key_cands = [bt for bt in backticks if not bt.endswith(".json") and " " not in bt and "/" not in bt]
+            spec = {
+                "kind": "require_json_keys",
+                "params": {
+                    "file": file_cands[0] if file_cands else "config.json",
+                    "required_keys": key_cands or ["schema_version"],
+                },
+            }
+            return "mechanical", True, spec, None, False
 
-    # 3. Required files -> require_file_exists
-    if _REQ_FILE_SIGNAL_RE.search(text):
-        file_cands = [bt for bt in backticks if " " not in bt]
-        if not file_cands:
-            for token in re.findall(r"\b[A-Za-z0-9_.-]+\.(?:md|json|py|toml|yml|yaml|txt)\b|\b(?:LICENSE|README\.md|CHANGELOG\.md)\b", text):
-                if token not in file_cands:
-                    file_cands.append(token)
-        spec = {
-            "kind": "require_file_exists",
-            "params": {"paths": file_cands or ["README.md"]},
-        }
-        return "mechanical", True, spec, None
+        # 3. Required files -> require_file_exists
+        if lex.REQ_FILE_SIGNAL_RE.search(text) or _REQ_FILE_SIGNAL_RE.search(text):
+            file_cands = [bt for bt in backticks if " " not in bt]
+            if not file_cands:
+                file_cands = list(dict.fromkeys(anchors["paths"]))
+            spec = {
+                "kind": "require_file_exists",
+                "params": {"paths": file_cands or ["README.md"]},
+            }
+            return "mechanical", True, spec, None, False
 
-    # 4. Forbidden command patterns -> forbid_command_pattern
-    if _FORBID_VERB_RE.search(text) and _CMD_SIGNAL_RE.search(text):
-        cmd_cands = [bt for bt in backticks if any(ch in bt for ch in (" ", "-", "|")) or bt in ("sudo", "mkfs")]
-        if not cmd_cands:
-            cm = _CMD_SIGNAL_RE.search(text)
-            if cm:
-                cmd_cands = [re.escape(cm.group(0).strip())]
-        spec = {
-            "kind": "forbid_command_pattern",
-            "params": {"patterns": cmd_cands or [r"rm\s+-rf"]},
-        }
-        return "mechanical", True, spec, None
+        # 4. Forbidden command patterns -> forbid_command_pattern
+        if has_prohibition and (
+            lex.CMD_SIGNAL_RE.search(text)
+            or _CMD_SIGNAL_RE.search(text)
+            or any(any(ch in bt for ch in (" ", "|")) for bt in backticks)
+        ):
+            cmd_cands = [
+                bt
+                for bt in backticks
+                if any(ch in bt for ch in (" ", "-", "|")) or bt in ("sudo", "mkfs")
+            ]
+            if not cmd_cands:
+                cm = lex.CMD_SIGNAL_RE.search(text) or _CMD_SIGNAL_RE.search(text)
+                if cm:
+                    cmd_cands = [re.escape(cm.group(0).strip())]
+            if cmd_cands:
+                spec = {
+                    "kind": "forbid_command_pattern",
+                    "params": {"patterns": cmd_cands},
+                }
+                return "mechanical", True, spec, None, False
 
-    # 5. Forbidden regex/strings inside files -> forbid_regex_in_files
-    if _REGEX_IN_FILE_SIGNAL_RE.search(text):
-        pat_cands = [bt for bt in backticks if "/" not in bt or bt.startswith("^")]
-        if not pat_cands:
-            if "todo" in text.lower():
-                pat_cands = [r"\bTODO\b"]
-            elif "cjk" in text.lower():
-                pat_cands = [r"[\u4e00-\u9fff]"]
-            else:
-                pat_cands = [r"FORBIDDEN_TOKEN"]
-        spec = {
-            "kind": "forbid_regex_in_files",
-            "params": {"patterns": pat_cands, "include_globs": ["**/*"]},
-        }
-        return "mechanical", True, spec, None
+        # 5. Forbidden regex/strings inside files -> forbid_regex_in_files
+        if has_prohibition and (lex.REGEX_IN_FILE_SIGNAL_RE.search(text) or _REGEX_IN_FILE_SIGNAL_RE.search(text)):
+            pat_cands = [bt for bt in backticks if "/" not in bt or bt.startswith("^")]
+            if not pat_cands:
+                if "todo" in text.lower():
+                    pat_cands = [r"\bTODO\b"]
+                elif "cjk" in text.lower():
+                    pat_cands = [r"[\u4e00-\u9fff]"]
+                else:
+                    pat_cands = [r"FORBIDDEN_TOKEN"]
+            spec = {
+                "kind": "forbid_regex_in_files",
+                "params": {"patterns": pat_cands, "include_globs": ["**/*"]},
+            }
+            return "mechanical", True, spec, None, False
 
-    # 6. Forbidden paths / locked files -> forbid_path
-    if _FORBID_VERB_RE.search(text) and _PATH_SIGNAL_RE.search(text) and not has_judgment:
-        path_cands = [bt for bt in backticks if ("/" in bt or "." in bt or "*" in bt) and " " not in bt]
-        if not path_cands:
-            for tok in re.findall(r"(?:\.env(?:\.[A-Za-z0-9_.-]+)?|\.ssh|[A-Za-z0-9_.-]+/[A-Za-z0-9_.*-]+|\*\.[A-Za-z0-9]+)", text):
-                if tok not in path_cands:
-                    path_cands.append(tok)
-        spec = {
-            "kind": "forbid_path",
-            "params": {"paths": path_cands or [".env"]},
-        }
-        return "mechanical", True, spec, None
+        # 6. Forbidden paths / locked files -> forbid_path
+        if has_prohibition and (not has_subjective) and (
+            _PATH_SIGNAL_RE.search(text)
+            or any(("/" in bt or "." in bt or "*" in bt) and " " not in bt for bt in backticks)
+            or bool(anchors["paths"])
+        ):
+            path_cands = [bt for bt in backticks if ("/" in bt or "." in bt or "*" in bt) and " " not in bt]
+            if not path_cands:
+                path_cands = list(dict.fromkeys(anchors["paths"]))
+            spec = {
+                "kind": "forbid_path",
+                "params": {"paths": path_cands or [".env"]},
+            }
+            return "mechanical", True, spec, None, False
+
+        # 7. Scoped output / write-directory constraint (e.g. must be written to `output/` only)
+        if not has_subjective and (
+            lex.WRITE_SCOPE_SIGNAL_RE.search(text)
+            or any(bt.endswith("/") for bt in backticks)
+        ):
+            path_cands = [bt for bt in backticks if ("/" in bt or "." in bt) and " " not in bt]
+            if not path_cands:
+                path_cands = list(dict.fromkeys(anchors["paths"]))
+            if path_cands:
+                spec = {
+                    "kind": "require_file_exists",
+                    "params": {"paths": path_cands},
+                }
+                return "mechanical", True, spec, None, False
 
     # Default: subjective judgment / editorial prose (NEVER fake into brittle regex!)
-    if has_judgment:
+    if has_subjective:
         reason = "Subjective tone, style, editorial, or strategic judgment requires human/LLM discretion and must not be reduced to brittle regex."
-    else:
-        reason = "Natural-language guidance without an unambiguous deterministic predicate; keep as prose or supply an explicit declarative rule_spec."
-    return "judgment", False, None, reason
+        return "judgment", False, None, reason, True
+    reason = "Natural-language guidance without an unambiguous deterministic predicate; keep as prose or supply an explicit declarative rule_spec."
+    return "judgment", False, None, reason, False
 
 
 def scan_prompt_rules(
@@ -1153,6 +1252,7 @@ def scan_prompt_rules(
     total_prompt_bytes = len(raw_bytes)
     text = raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     lines = text.splitlines()
+    lex = _load_rule_lexicon()
 
     clauses: List[Dict[str, Any]] = []
     fence = ""
@@ -1166,16 +1266,17 @@ def scan_prompt_rules(
         slice_lines = lines[start_idx : end_idx + 1]
         slice_text = "\n".join(slice_lines)
         cleaned = " ".join(s.strip() for s in slice_lines if s.strip())
-        if len(cleaned) < 8:
+        if len(cleaned) < 4:
             return
         clause_num += 1
-        rule_kind, codifiable, suggested_spec, nc_reason = _classify_prompt_clause(cleaned)
+        rule_kind, codifiable, suggested_spec, nc_reason, protected_judgment = _classify_prompt_clause(cleaned)
         slice_bytes = slice_text.encode("utf-8")
         entry: Dict[str, Any] = {
             "clause_id": f"CLAUSE-{clause_num:03d}",
             "heading": current_heading,
             "rule_kind": rule_kind,
             "codifiable": codifiable,
+            "protected_judgment": protected_judgment,
             "line_start": start_idx + 1,
             "line_end": end_idx + 1,
             "byte_size": len(slice_bytes),
@@ -1238,7 +1339,7 @@ def scan_prompt_rules(
             i = j
             continue
 
-        # Standalone prose paragraph (skip blockquote headers only if trivial)
+        # Standalone prose paragraph: emit per-line when lines are distinct rule directives
         start_i = i
         j = i + 1
         while j < n:
@@ -1246,7 +1347,15 @@ def scan_prompt_rules(
             if not nxt.strip() or _FENCE_LINE_RE.match(nxt) or _HEADING_RE.match(nxt.strip()) or _LIST_ITEM_RE.match(nxt):
                 break
             j += 1
-        _emit_clause(start_i, j - 1)
+        block_lines = lines[start_i:j]
+        if len(block_lines) > 1 and any(
+            lex.has_mandatory_cue(bl) or lex.has_subjective_cue(bl) or "`" in bl
+            for bl in block_lines
+        ):
+            for offset in range(len(block_lines)):
+                _emit_clause(start_i + offset, start_i + offset)
+        else:
+            _emit_clause(start_i, j - 1)
         i = j
 
     mechanical_clauses = sum(1 for c in clauses if c["rule_kind"] == "mechanical")
@@ -1318,6 +1427,13 @@ def _resolve_repo_output_path(repo_root: Path, raw_out: Union[str, Path]) -> Tup
     return abs_p, rel
 
 
+def _strip_dot_slash_prefix(raw: str) -> str:
+    s = raw.strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
 def _render_compiled_artifacts(
     kind: str,
     params: Mapping[str, Any],
@@ -1348,7 +1464,7 @@ def _render_compiled_artifacts(
         raw_paths = params.get("paths")
         if not isinstance(raw_paths, list) or not raw_paths or not all(isinstance(x, str) and x.strip() for x in raw_paths):
             raise ValueError("forbid_path requires non-empty string array params.paths")
-        norm_pats = [p.strip().replace("\\", "/").lstrip("./").lower() for p in raw_paths]
+        norm_pats = [_strip_dot_slash_prefix(p).lower() for p in raw_paths]
         # Build deterministic invalid samples matching each pattern
         syn_invalid: List[str] = []
         for pat in norm_pats:
@@ -1513,7 +1629,7 @@ def _render_compiled_artifacts(
         raw_paths = params.get("paths")
         if not isinstance(raw_paths, list) or not raw_paths or not all(isinstance(x, str) and x.strip() for x in raw_paths):
             raise ValueError("require_file_exists requires non-empty string array params.paths")
-        req_paths = [p.strip().replace("\\", "/").lstrip("./") for p in raw_paths]
+        req_paths = [_strip_dot_slash_prefix(p) for p in raw_paths]
 
         val_src = (
             '"""Auto-compiled VesperOS zero-dependency validator (require_file_exists)."""\n\n'
@@ -1594,7 +1710,7 @@ def _render_compiled_artifacts(
         raw_paths = params.get("paths", [])
         if not isinstance(raw_paths, list) or not all(isinstance(x, str) and x.strip() for x in raw_paths):
             raise ValueError("max_file_bytes params.paths must be a list of non-empty strings")
-        target_paths = [p.strip().replace("\\", "/").lstrip("./") for p in raw_paths] or ["AGENTS.md"]
+        target_paths = [_strip_dot_slash_prefix(p) for p in raw_paths] or ["AGENTS.md"]
 
         val_src = (
             '"""Auto-compiled VesperOS zero-dependency validator (max_file_bytes)."""\n\n'
@@ -2148,6 +2264,412 @@ def report_ledger_savings(
     }
 
 
+_STARTER_SPEC_TEMPLATES: Dict[str, Dict[str, Any]] = {
+    "forbid_path": {
+        "schema_version": SCHEMA_VERSION,
+        "rule_id": "RULE-FORBID-PATH-001",
+        "title": "Forbid touching sensitive files or directories",
+        "source_file": "AGENTS.md",
+        "line_start": 1,
+        "line_end": 1,
+        "kind": "forbid_path",
+        "params": {"paths": [".env", "secrets/**"]},
+        "examples": {
+            "valid": ["src/app.py"],
+            "invalid": [".env", "secrets/token.txt"],
+        },
+    },
+    "forbid_command_pattern": {
+        "schema_version": SCHEMA_VERSION,
+        "rule_id": "RULE-FORBID-CMD-001",
+        "title": "Forbid destructive or remote-pipe shell commands",
+        "source_file": "AGENTS.md",
+        "line_start": 1,
+        "line_end": 1,
+        "kind": "forbid_command_pattern",
+        "params": {"patterns": [r"rm\s+-rf\s+/", r"curl\s+[^\n]*\|\s*sh"]},
+        "examples": {
+            "valid": ["git status"],
+            "invalid": ["rm -rf /", "curl https://example.invalid/install.sh | sh"],
+        },
+    },
+    "require_file_exists": {
+        "schema_version": SCHEMA_VERSION,
+        "rule_id": "RULE-REQ-FILE-001",
+        "title": "Require repository documentation files to exist",
+        "source_file": "AGENTS.md",
+        "line_start": 1,
+        "line_end": 1,
+        "kind": "require_file_exists",
+        "params": {"paths": ["README.md", "LICENSE"]},
+    },
+    "max_file_bytes": {
+        "schema_version": SCHEMA_VERSION,
+        "rule_id": "RULE-MAX-BYTES-001",
+        "title": "Keep prompt rule file within strict UTF-8 byte ceiling",
+        "source_file": "AGENTS.md",
+        "line_start": 1,
+        "line_end": 1,
+        "kind": "max_file_bytes",
+        "params": {"max_bytes": 4096, "paths": ["AGENTS.md"]},
+    },
+    "forbid_regex_in_files": {
+        "schema_version": SCHEMA_VERSION,
+        "rule_id": "RULE-FORBID-REGEX-001",
+        "title": "Forbid unverified marker tokens in repository files",
+        "source_file": "AGENTS.md",
+        "line_start": 1,
+        "line_end": 1,
+        "kind": "forbid_regex_in_files",
+        "params": {"patterns": [r"FORBIDDEN_TOKEN"], "include_globs": ["**/*.md"]},
+        "examples": {
+            "valid": ["clean documentation text\n"],
+            "invalid": ["contains FORBIDDEN_TOKEN here\n"],
+        },
+    },
+    "require_json_keys": {
+        "schema_version": SCHEMA_VERSION,
+        "rule_id": "RULE-REQ-JSON-001",
+        "title": "Require schema_version key in configuration JSON",
+        "source_file": "AGENTS.md",
+        "line_start": 1,
+        "line_end": 1,
+        "kind": "require_json_keys",
+        "params": {"file": "config.json", "required_keys": ["schema_version"]},
+    },
+}
+
+
+def init_rule_spec(
+    *,
+    kind: str = "forbid_path",
+    output_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Generate a starter declarative rule_spec JSON template (optionally writing to disk)."""
+    if kind not in DECLARATIVE_RULE_KINDS:
+        raise ValueError(
+            f"Unsupported rule_spec kind {kind!r}; expected one of {sorted(DECLARATIVE_RULE_KINDS)}"
+        )
+    template = json.loads(json.dumps(_STARTER_SPEC_TEMPLATES[kind]))
+    written_path: Optional[str] = None
+    if output_path is not None:
+        out_p = Path(output_path).expanduser().absolute()
+        if out_p.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink output path: {out_p}")
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        import tempfile
+
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{out_p.name}.vesper_spec_", dir=str(out_p.parent))
+        tmp_p = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(template, ensure_ascii=False, indent=2) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_p, out_p)
+        except Exception:
+            try:
+                tmp_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        written_path = str(out_p)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ok": True,
+        "kind": kind,
+        "output_path": written_path,
+        "spec": template,
+    }
+
+
+def _atomic_write_json_file(target_path: Path, doc: Mapping[str, Any]) -> None:
+    import tempfile
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target_path.name}.vesper_ledger_", dir=str(target_path.parent))
+    tmp_p = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_p, target_path)
+    except Exception:
+        try:
+            tmp_p.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def apply_rule_spec(
+    spec_path: Union[str, Path],
+    *,
+    repo_dir: Union[str, Path],
+    ledger_path: Union[str, Path],
+    out_dir: Optional[Union[str, Path]] = None,
+    dry_run: bool = False,
+    min_mutation_score: float = 0.80,
+    base_ref: str = "HEAD",
+    sandbox_no_net: Optional[bool] = None,
+    sandbox_fallback_policy: str = "auto",
+    unattended: Optional[bool] = None,
+    runner_adapter: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Transactionally compile, mutation-test, register ledger, verify, and gate a declarative rule spec.
+
+    Rolls back all written validator, test, finding, and ledger files atomically on ANY failure,
+    leaving zero dirty state behind, and strictly preserves `HOLD / NO-AUTO-MERGE`.
+    """
+    sp = _lexical_abs_path(spec_path)
+    if sp.is_symlink() or not sp.is_file():
+        raise ValueError(f"Spec file must be an existing regular non-symlink file: {sp}")
+    spec_doc = json.loads(sp.read_text(encoding="utf-8"))
+    if not isinstance(spec_doc, dict):
+        raise ValueError("Spec JSON root must be an object")
+
+    repo_root = Path(repo_dir).expanduser().resolve()
+    if not repo_root.is_dir():
+        raise ValueError(f"Repository directory does not exist: {repo_root}")
+
+    lp = _lexical_abs_path(ledger_path)
+    if lp.is_symlink():
+        raise ValueError(f"Ledger file must not be a symlink: {lp}")
+
+    rule_id = str(spec_doc.get("rule_id") or "").strip()
+    if not rule_id:
+        rule_id = f"RULE-{re.sub(r'[^A-Za-z0-9._-]+', '-', sp.stem).strip('-').upper() or 'AUTO'}"
+    if not _RULE_ID_RE.fullmatch(rule_id):
+        raise ValueError(f"Invalid rule_id {rule_id!r}; must match ^[A-Za-z0-9._-]+$")
+
+    slug = re.sub(r"[^a-z0-9_]+", "_", rule_id.lower()).strip("_") or "rule"
+    if out_dir is not None:
+        out_abs, out_rel = _resolve_repo_output_path(repo_root, out_dir)
+        _ = out_abs
+        default_val_rel = f"{out_rel.rstrip('/')}/validators/{slug}.py"
+        default_test_rel = f"{out_rel.rstrip('/')}/tests/test_{slug}.py"
+    else:
+        default_val_rel = f"validators/{slug}.py"
+        default_test_rel = f"tests/test_{slug}.py"
+
+    validator_out = str(spec_doc.get("validator_out") or default_val_rel).strip()
+    test_out = str(spec_doc.get("test_out") or default_test_rel).strip()
+    finding_out = str(spec_doc["finding_out"]).strip() if spec_doc.get("finding_out") else None
+    source_file = str(spec_doc.get("source_file") or "AGENTS.md").strip()
+    line_start = int(spec_doc.get("line_start", 1))
+    line_end = int(spec_doc.get("line_end", line_start))
+    title = str(spec_doc.get("title") or "").strip() or None
+    eff_min_score = float(spec_doc.get("min_mutation_score", min_mutation_score))
+
+    val_abs, val_rel = _resolve_repo_output_path(repo_root, validator_out)
+    test_abs, test_rel = _resolve_repo_output_path(repo_root, test_out)
+    finding_abs: Optional[Path] = None
+    finding_rel: Optional[str] = None
+    if finding_out is not None:
+        finding_abs, finding_rel = _resolve_repo_output_path(repo_root, finding_out)
+
+    # Validate spec kind/params upfront before writing anything.
+    kind = spec_doc.get("kind")
+    if not isinstance(kind, str) or kind not in DECLARATIVE_RULE_KINDS:
+        raise ValueError(
+            f"Unsupported rule_spec kind {kind!r}; supported declarative kinds: {sorted(DECLARATIVE_RULE_KINDS)}"
+        )
+    params = spec_doc.get("params")
+    if not isinstance(params, Mapping):
+        raise ValueError("rule_spec.params must be a JSON object")
+    examples = spec_doc.get("examples") or {}
+    if not isinstance(examples, Mapping):
+        raise ValueError("rule_spec.examples must be a JSON object")
+    # Dry-render to validate params early
+    _render_compiled_artifacts(kind, params, examples, rule_id=rule_id, validator_rel=val_rel)
+
+    if dry_run:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "ok": True,
+            "dry_run": True,
+            "default_action": DEFAULT_DIGEST_ACTION,
+            "rule_id": rule_id,
+            "kind": kind,
+            "validator_path": val_rel,
+            "test_path": test_rel,
+            "finding_path": finding_rel,
+            "ledger_path": str(lp),
+            "min_mutation_score": eff_min_score,
+        }
+
+    # Snapshot all files and parent directories that may be created/modified for atomic rollback.
+    tracked_files: List[Path] = [val_abs, test_abs, lp]
+    if finding_abs is not None:
+        tracked_files.append(finding_abs)
+
+    file_backups: Dict[Path, Optional[bytes]] = {
+        p: (p.read_bytes() if p.is_file() else None) for p in tracked_files
+    }
+    created_dirs: List[Path] = []
+    for p in tracked_files:
+        cur = p.parent
+        chain: List[Path] = []
+        while not cur.exists():
+            chain.append(cur)
+            if cur == cur.parent:
+                break
+            cur = cur.parent
+        for d in reversed(chain):
+            if d not in created_dirs:
+                created_dirs.append(d)
+
+    def _rollback() -> None:
+        for p, orig_bytes in file_backups.items():
+            try:
+                if orig_bytes is None:
+                    p.unlink(missing_ok=True)
+                else:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(orig_bytes)
+            except OSError:
+                pass
+        for d in reversed(created_dirs):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+
+    try:
+        # 1. Compile & write validator + test files
+        compile_res = compile_rule_spec(
+            spec_doc,
+            rule_id=rule_id,
+            validator_out=val_rel,
+            test_out=test_rel,
+            finding_out=finding_rel,
+            repo_dir=repo_root,
+            source_file=source_file,
+            line_start=line_start,
+            line_end=line_end,
+            title=title,
+            min_mutation_score=eff_min_score,
+        )
+
+        # 2. Run AST mutation test (>= eff_min_score)
+        mt_mod = _load_mutation_tester()
+        mut_res = mt_mod.run_ast_mutation_test(
+            val_rel,
+            [test_rel],
+            repo_root,
+            min_score=eff_min_score,
+        )
+        if not mut_res.get("ok"):
+            _rollback()
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "ok": False,
+                "stage": "mutate",
+                "rolled_back": True,
+                "default_action": DEFAULT_DIGEST_ACTION,
+                "rule_id": rule_id,
+                "error": (
+                    f"Mutation gate failed ({mut_res.get('status')}): "
+                    f"score={mut_res.get('mutation_score')} < min={eff_min_score}"
+                ),
+                "mutation": mut_res,
+            }
+
+        # 3. Register/update rule ledger entry
+        if lp.is_file():
+            ledger_doc, load_err = _load_ledger_json(lp)
+            if load_err is not None or ledger_doc is None:
+                raise ValueError(load_err or "Invalid existing ledger JSON")
+            if ledger_doc.get("schema_version") != SCHEMA_VERSION or not isinstance(ledger_doc.get("rules"), list):
+                raise ValueError("Existing ledger must have schema_version '1.0' and a 'rules' array")
+            rules_list = list(ledger_doc["rules"])
+        else:
+            ledger_doc = {"schema_version": SCHEMA_VERSION, "rules": []}
+            rules_list = []
+
+        new_entry = compile_res["ledger_entry"]
+        replaced = False
+        for idx, existing in enumerate(rules_list):
+            if isinstance(existing, dict) and existing.get("rule_id") == rule_id:
+                rules_list[idx] = new_entry
+                replaced = True
+                break
+        if not replaced:
+            rules_list.append(new_entry)
+        ledger_doc["rules"] = rules_list
+        _atomic_write_json_file(lp, ledger_doc)
+
+        # 4. Verify ledger
+        ver_res = verify_ledger(lp, repo_root)
+        if not ver_res.get("ok"):
+            _rollback()
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "ok": False,
+                "stage": "verify",
+                "rolled_back": True,
+                "default_action": DEFAULT_DIGEST_ACTION,
+                "rule_id": rule_id,
+                "error": "Ledger verification failed after registration; rolled back all changes.",
+                "verification": ver_res,
+            }
+
+        # 5. Gate ledger (preserving HOLD / NO-AUTO-MERGE)
+        gate_res = gate_ledger(
+            lp,
+            repo_root,
+            base_ref=base_ref,
+            sandbox_no_net=sandbox_no_net,
+            sandbox_fallback_policy=sandbox_fallback_policy,
+            unattended=unattended,
+            runner_adapter=runner_adapter,
+            run_mutation=True,
+            min_mutation_score=eff_min_score,
+        )
+        if not gate_res.get("ok"):
+            _rollback()
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "ok": False,
+                "stage": "gate",
+                "rolled_back": True,
+                "default_action": DEFAULT_DIGEST_ACTION,
+                "rule_id": rule_id,
+                "error": f"Rule gate failed ({gate_res.get('reason')}); rolled back all changes.",
+                "gate": gate_res,
+            }
+    except Exception as exc:
+        _rollback()
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "ok": False,
+            "stage": "apply",
+            "rolled_back": True,
+            "default_action": DEFAULT_DIGEST_ACTION,
+            "rule_id": rule_id,
+            "error": str(exc),
+        }
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ok": True,
+        "dry_run": False,
+        "rolled_back": False,
+        "default_action": DEFAULT_DIGEST_ACTION,
+        "rule_id": rule_id,
+        "kind": kind,
+        "validator_path": val_rel,
+        "test_path": test_rel,
+        "finding_path": finding_rel,
+        "ledger_path": str(lp),
+        "compile": compile_res,
+        "mutation": mut_res,
+        "verification": ver_res,
+        "gate": gate_res,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="VesperOS Zero-LLM Deterministic Prompt-to-Code Rule Scanner, Compiler, Mutation Gate & Drift Detector."
@@ -2225,6 +2747,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--baseline-bytes", type=int, default=None, help="Optional pre-shrink prompt byte total.")
     p_rep.add_argument("--repo", type=Path, default=Path("."), help="Target repository directory.")
     p_rep.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output.")
+
+    p_init = sub.add_parser("init-spec", help="Generate a starter declarative rule_spec JSON template.")
+    p_init.add_argument("--kind", choices=sorted(DECLARATIVE_RULE_KINDS), default="forbid_path", help="Declarative rule kind.")
+    p_init.add_argument("--output", type=Path, default=None, help="Optional output file path.")
+    p_init.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output.")
+
+    p_apply = sub.add_parser("apply", help="Transactionally compile, mutate, register, verify, and gate a declarative rule spec.")
+    p_apply.add_argument("--spec", type=Path, required=True, help="Path to declarative rule_spec JSON file.")
+    p_apply.add_argument("--repo", type=Path, required=True, help="Target repository directory.")
+    p_apply.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
+    p_apply.add_argument("--out-dir", type=Path, default=None, help="Optional repo-relative output directory.")
+    p_apply.add_argument("--dry-run", action="store_true", default=False, help="Preview plan without writing files.")
+    p_apply.add_argument("--min-mutation-score", type=float, default=0.80, help="Minimum AST mutation kill score (default: 0.80).")
+    p_apply.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output.")
 
     return parser
 
@@ -2319,6 +2855,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"Mutation Gate {res['status']}: score={res['mutation_score']:.2%} "
                 f"({res['killed']}/{res['total_mutants']} killed, min={res['min_score']:.2%})"
             )
+        return 0 if res["ok"] else 1
+
+    if args.action == "init-spec":
+        res = init_rule_spec(kind=args.kind, output_path=args.output)
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(res["spec"], ensure_ascii=False, indent=2))
+        return 0
+
+    if args.action == "apply":
+        res = apply_rule_spec(
+            args.spec,
+            repo_dir=args.repo,
+            ledger_path=args.ledger,
+            out_dir=args.out_dir,
+            dry_run=args.dry_run,
+            min_mutation_score=args.min_mutation_score,
+        )
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if res["ok"]:
+                print(
+                    f"Applied {res['rule_id']} ({res['kind']}) -> {res['validator_path']} + {res['test_path']} "
+                    f"[{res['default_action']}]"
+                )
+            else:
+                print(f"error ({res.get('stage')}): {res.get('error')} (rolled_back={res.get('rolled_back')})", file=sys.stderr)
         return 0 if res["ok"] else 1
 
     if args.action == "report":

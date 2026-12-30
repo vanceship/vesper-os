@@ -14,6 +14,7 @@ Boundary:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ import re
 import shlex
 import sys
 import tempfile
+from types import ModuleType
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 SHIM_MARKER_PREFIX = "# VesperOS-Managed-Shim:"
@@ -81,6 +83,20 @@ _SHIM_PY_CHECK = (
     "    sys.stderr.write(f'vesper-shim: guard evaluation error ({type(exc).__name__}) (fail-closed)\\n')\n"
     "    sys.exit(126)\n"
 )
+
+
+def _load_policy_module() -> ModuleType:
+    alias = "vesper_redline_policy"
+    if alias in sys.modules:
+        return sys.modules[alias]
+    pol_path = Path(__file__).resolve().parent / "_redline_policy.py"
+    spec = importlib.util.spec_from_file_location(alias, str(pol_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load _redline_policy from {pol_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[alias] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def validate_command_name(raw_name: str) -> str:
@@ -262,11 +278,26 @@ def generate_shims(
         raise FileNotFoundError(f"redline_guard.py not found at {guard_resolved}")
 
     policy_resolved: Optional[str] = None
-    if policy_path is not None and str(policy_path).strip():
+    policy_sha256: Optional[str] = None
+    if policy_path is not None:
         raw_pol = str(policy_path).strip()
-        if "\x00" in raw_pol:
-            raise ValueError("policy_path must not contain null bytes")
-        policy_resolved = str(Path(raw_pol).expanduser().resolve())
+        if not raw_pol or "\x00" in raw_pol:
+            pol_mod = _load_policy_module()
+            example_json = json.dumps(pol_mod.MINIMAL_VALID_POLICY_EXAMPLE, ensure_ascii=False)
+            raise ValueError(
+                "[G6:PROTECTED_PATHS_POLICY_INVALID] policy_path must be a non-empty path without null bytes. "
+                f"Minimal valid policy example: {example_json}"
+            )
+        pol_mod = _load_policy_module()
+        val_res = pol_mod.validate_policy_file(raw_pol)
+        if not val_res.get("ok"):
+            example_json = json.dumps(
+                val_res.get("minimal_valid_example", pol_mod.MINIMAL_VALID_POLICY_EXAMPLE),
+                ensure_ascii=False,
+            )
+            raise ValueError(f"{val_res['error']} Minimal valid policy example: {example_json}")
+        policy_resolved = str(Path(val_res["path"]).expanduser().resolve())
+        policy_sha256 = str(val_res["sha256"])
 
     is_dry_run = bool(dry_run or output_dir is None)
     rendered: Dict[str, str] = {
@@ -321,6 +352,7 @@ def generate_shims(
         "dry_run": is_dry_run,
         "mode": mode,
         "policy": policy_resolved,
+        "policy_sha256": policy_sha256,
         "guard_path": str(guard_resolved),
         "output_dir": str(resolved_out_dir) if resolved_out_dir is not None else None,
         "commands": validated_cmds,

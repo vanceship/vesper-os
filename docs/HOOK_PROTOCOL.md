@@ -290,3 +290,73 @@ To integrate a new agent host natively—or wrap `redline_guard.py` from another
 4. **`render_fail_closed(protocol, reason, raw_event)`**: Emit a valid deny payload in your host's wire format whenever parsing, validation, or evaluation fails.
 
 If your host does not require a bespoke wire format, prefer calling `--protocol generic` directly so you inherit all future VesperOS gates with zero adapter maintenance.
+
+---
+
+## Integration Gotchas
+
+### 1. Minimal Valid `protected_paths.json` (Always Include `"schema_version": "1.0"`)
+
+Both runtime `redline_guard.py` and pre-flight commands (`vesper policy validate`, `vesper install-shims --policy`, `vesper activate --policy`) fail closed when `"schema_version": "1.0"` is omitted or unknown keys appear. Complete minimal example with optional `scratch_roots`:
+
+```json
+{
+  "schema_version": "1.0",
+  "protected_paths": ["deploy/prod/k8s.yaml"],
+  "scratch_roots": ["/tmp/my-team-scratch"]
+}
+```
+
+Validate any policy file before deploying:
+
+```sh
+vesper policy validate .vesper/protected_paths.json --json
+```
+
+### 2. `finding.patch_diff_path` Resolves Relative to the Finding File's Directory
+
+When calling `HealArbiter` or `vesper arbitrate --repo <repo> --finding <path/to/finding.json>`, relative `patch_diff_path` values resolve against **`finding_base_dir` (the directory containing `finding.json`)**, NOT `repo_dir`. If a patch file cannot be found, `HealArbiter` returns `verdict: "DROPPED"`, `reason: "missing_or_empty_patch"`, and populates `diagnostics` showing both the finding-relative path and the repo-relative path (plus whether each exists).
+
+### 3. Prompt-to-Code `rules` Step Order & One-Command `vesper rules apply`
+
+Manual multi-step `vesper rules` workflows must follow this exact sequence:
+
+```text
+compile -> write files -> register ledger -> gate
+```
+
+Registering a `rule_ledger.json` entry before the validator or test files exist on disk causes `vesper rules verify` / `gate` to fail closed with `MISSING_VALIDATOR_PATH` or `MISSING_TEST_PATH`. Prefer the transactional one-command workflow instead:
+
+```sh
+# 1. Generate a starter declarative rule spec
+vesper rules init-spec --kind forbid_path --output specs/no_env.json --json
+
+# 2. Transactionally compile -> AST mutate (>= 80%) -> register ledger -> verify -> gate (auto-rollbacks on any failure; preserves HOLD / NO-AUTO-MERGE)
+vesper rules apply --spec specs/no_env.json --repo . --ledger .vesper/rule_ledger.json --json
+```
+
+### 4. Activation Lifecycle (`vesper activate` / `deactivate`), Persistence Hints & Honest L1 vs L2 Boundaries
+
+Installing VesperOS alone does not activate shell shims. Use the transactional lifecycle commands:
+
+```sh
+# Activate shims, idempotently update shell profile sentinel block, run live probe, and record 0600 activation.json
+vesper activate --policy .vesper/protected_paths.json --mode interactive --json
+
+# Export PATH immediately in the current shell session
+eval "$(vesper activate --print-env)"
+
+# Emit non-mutating container entrypoint restore script & Dockerfile ENV PATH snippet
+vesper activate --dry-run --persist-hint
+
+# Enforce active coverage in CI / container readiness checks (exits 2 unless activation_status == "ACTIVE")
+vesper doctor --require-active --json
+VESPER_REQUIRE_ACTIVE=1 vesper doctor --json
+
+# Cleanly remove managed shims, verified profile block, and state file (refuses user-edited blocks unless --force)
+vesper deactivate --json
+```
+
+**Honest L1 vs L2 Coverage Boundary**:
+- **L1 (`L1_SHIMS_ONLY`)**: PATH shims are **advisory wrappers** that intercept PATH-resolved command invocations (`rm`, `mv`, `cp`, `dd`, etc.). They do **not** intercept direct absolute binary paths (`/bin/rm`) or in-process calls (`os.remove()`).
+- **L2 (`L2_HOOKS` / `L2_HOOKS_AND_SHIMS`)**: Combine native client `PreToolUse` hooks (Claude Code / Antigravity / `--protocol generic`) and OS-level sandboxes (`sandbox-exec` / `bwrap`) for stronger enforcement boundaries.

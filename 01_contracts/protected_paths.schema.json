@@ -95,6 +95,14 @@
       "type": "string",
       "minLength": 1,
       "description": "Optional path to persistent JSON bounce-counter state file (defaults to <cwd>/.vesper/prompt_bounce_state.json)."
+    },
+    "scratch_roots": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional additional scratch directory roots eligible for interactive recursive-delete confirmation when no -f/--force flag is used and targets pass symlink, mountinfo, and st_dev checks."
     }
   }
 }

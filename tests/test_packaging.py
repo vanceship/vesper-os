@@ -33,7 +33,7 @@ class TestStdlibPackaging(unittest.TestCase):
         self.assertIn('build-backend = "_vesper_build"', pyproject)
         self.assertIn('backend-path = ["."]', pyproject)
         self.assertIn('name = "vesper-os"', pyproject)
-        self.assertIn('version = "1.7.0"', pyproject)
+        self.assertIn('version = "1.8.0"', pyproject)
         self.assertIn("dependencies = []", pyproject)
         self.assertIn('vesper = "vesper_os.vesper:main"', pyproject)
 
@@ -55,8 +55,10 @@ class TestStdlibPackaging(unittest.TestCase):
                 self.assertIn("vesper_os/03_guards/redline_guard.py", names)
                 self.assertIn("vesper_os/03_guards/_redline_ast.py", names)
                 self.assertIn("vesper_os/03_guards/_redline_crypto.py", names)
+                self.assertIn("vesper_os/03_guards/_redline_g3.py", names)
                 self.assertIn("vesper_os/03_guards/_redline_policy.py", names)
                 self.assertIn("vesper_os/03_guards/_redline_prompt_budget.py", names)
+                self.assertIn("vesper_os/03_guards/activation_manager.py", names)
                 self.assertIn("vesper_os/03_guards/shim_generator.py", names)
                 self.assertIn("vesper_os/03_guards/privacy_lint.py", names)
                 self.assertIn("vesper_os/03_guards/evolution_guard.py", names)
@@ -64,6 +66,7 @@ class TestStdlibPackaging(unittest.TestCase):
                 self.assertIn("vesper_os/05_engines/jit_crystallizer.py", names)
                 self.assertIn("vesper_os/05_engines/tournament_arena.py", names)
                 self.assertIn("vesper_os/05_engines/rule_crystallizer.py", names)
+                self.assertIn("vesper_os/05_engines/_rule_lexicon.py", names)
                 self.assertIn("vesper_os/05_engines/mutation_tester.py", names)
                 self.assertIn("vesper_os/01_contracts/jit_receipt.schema.json", names)
                 self.assertIn("vesper_os/01_contracts/council.schema.json", names)
@@ -74,16 +77,19 @@ class TestStdlibPackaging(unittest.TestCase):
                 # All packaged files outside dist-info must stay isolated under vesper_os/ and bounded
                 pkg_files = [n for n in names if not n.startswith(f"{backend.DIST_INFO_DIR}/")]
                 self.assertTrue(all(n.startswith("vesper_os/") for n in pkg_files))
-                self.assertLess(len(pkg_files), 60)
+                self.assertLess(len(pkg_files), 80)
 
-                # Include the release docs and v1.7.0 artifacts byte-exact, keeping unrelated docs assets out.
+                # Include the release docs and v1.8.0 artifacts byte-exact, keeping unrelated docs assets out.
                 for rel in (
                     "README.zh-CN.md",
                     "CHANGELOG.md",
                     "docs/HOOK_PROTOCOL.md",
+                    "03_guards/_redline_g3.py",
                     "03_guards/_redline_prompt_budget.py",
+                    "03_guards/activation_manager.py",
                     "03_guards/shim_generator.py",
                     "05_engines/rule_crystallizer.py",
+                    "05_engines/_rule_lexicon.py",
                     "05_engines/mutation_tester.py",
                     "01_contracts/rule_ledger.schema.json",
                     "06_playbooks/prompt_to_code_extraction.md",
@@ -183,7 +189,7 @@ class TestStdlibPackaging(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(ver_proc.returncode, 0, msg=ver_proc.stderr)
-            self.assertEqual(ver_proc.stdout.strip(), "vesper 1.7.0")
+            self.assertEqual(ver_proc.stdout.strip(), "vesper 1.8.0")
 
             doc_proc = subprocess.run(
                 [str(vesper_bin), "doctor", "--json"],
