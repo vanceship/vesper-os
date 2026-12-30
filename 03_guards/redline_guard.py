@@ -61,6 +61,10 @@ _DEEP_SHELL_BINS: frozenset[str] = frozenset(
         "busybox", "xargs",
     }
 )
+_G1_SECRET_PATH_HINTS = (
+    ".ssh", ".gnupg", ".aws", ".kube", ".netrc", ".npmrc", ".pypirc",
+    "id_", ".pem", ".p12", ".pfx", ".key", "credentials.json", "secret", "/proc/",
+)
 _G1_CRED_HINTS = ("security", "gh", "gcloud", "aws", "env", "export", "declare", "set", "$", "sign-envelope")
 _G3_HINTS = ("rm", "reset", "clean", "stash", "mkfs", "dd", "chmod", ">", "tee")
 _G6_WRITE_HINTS = (">", "tee", "sed", "cp", "mv", "rm", "unlink", "truncate", "install", "ln")
@@ -288,14 +292,17 @@ def _contains_unquoted_dotenv_secret(text: str) -> str | None:
     return None
 
 
-def _is_secret_path(text: str) -> bool:
-    return bool(_rx("g1_secret_path").search(text) or _contains_unquoted_dotenv_secret(text))
+def _is_secret_path(text: str, text_lower: str | None = None) -> bool:
+    tl = text.lower() if text_lower is None else text_lower
+    if any(h in tl for h in _G1_SECRET_PATH_HINTS) and _rx("g1_secret_path").search(text):
+        return True
+    return ".env" in tl and bool(_contains_unquoted_dotenv_secret(text))
 
 
 def _is_g1_raw_cred_or_secret(text: str, text_lower: str | None = None) -> bool:
-    if _rx("g1_secret_path").search(text) or _contains_unquoted_dotenv_secret(text):
-        return True
     tl = text.lower() if text_lower is None else text_lower
+    if _is_secret_path(text, tl):
+        return True
     return any(h in tl for h in _G1_CRED_HINTS) and bool(_rx("g1_cred_cmd").search(text))
 
 
@@ -372,6 +379,7 @@ def _ast_callbacks(
     mode: str = "unattended",
     cwd: str | None = None,
     scratch_roots=None,
+    custom_policy=None,
 ) -> dict:
     prot_fn = _is_protected_constitution_path if is_protected_path is None else is_protected_path
 
@@ -389,6 +397,7 @@ def _ast_callbacks(
             is_protected_fn=prot_fn,
             is_critical_root_fn=_is_critical_root_target,
             scratch_roots=scratch_roots,
+            custom_policy=custom_policy,
             has_force=has_force,
             no_preserve_root=no_preserve_root,
             wrapped=wrapped,
@@ -412,6 +421,7 @@ def _evaluate_shell_semantics(
     mode: str = "unattended",
     cwd: str | None = None,
     scratch_roots=None,
+    custom_policy=None,
 ) -> dict:
     """Fast-path simple plain ASCII commands; lazy-load `_redline_ast.py` for complex/stream/Python/guarded-script commands."""
     if (
@@ -457,6 +467,7 @@ def _evaluate_shell_semantics(
             mode=mode,
             cwd=cwd,
             scratch_roots=scratch_roots,
+            custom_policy=custom_policy,
         ),
         0,
     )
@@ -537,7 +548,7 @@ def _g7_constitution_needs_full_eval() -> bool:
     return tuple(p.replace('\\"', '"') for p in pats) != _G7_DEFAULT_TRIGGER_PATTERNS
 
 
-def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
+def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None, *, g3_mode: str | None = None) -> dict:
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
         return {"decision": "deny", "reason": "[FAIL_CLOSED] PreToolUse payload missing valid toolCall object"}
@@ -588,9 +599,10 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
                 cmd_text,
                 is_protected_path=is_protected_fn,
                 is_guarded_script=is_guarded_script_fn,
-                mode=mode,
+                mode=(mode if g3_mode is None else g3_mode),
                 cwd=cwd,
                 scratch_roots=(custom_policy.get("scratch_roots") if custom_policy else None),
+                custom_policy=custom_policy,
             )
             if sem.get("parse_error") and tool_lower in SHELL_TOOL_NAMES:
                 return {"decision": "deny", "reason": "[FAIL_CLOSED] Shell tool requires a non-empty, lexically valid command"}
@@ -1229,24 +1241,34 @@ def evaluate_hook_raw(
                 )
 
         if can_ev == "PreToolUse":
-            if mode in ("interactive", "unattended"):
-                eff_mode = mode
-            elif mode != "auto":
+            raw_run_mode = str(can_pay.get("runMode", "")).strip().lower()
+            env_run_mode = os.environ.get("VESPER_RUN_MODE", "").strip().lower()
+            if mode == "interactive":
+                eff_mode = "interactive"
+                eff_g3_mode = "interactive"
+            elif mode == "unattended" or mode != "auto":
                 eff_mode = "unattended"
+                eff_g3_mode = "unattended"
             else:
-                raw_run_mode = str(can_pay.get("runMode", "")).strip().lower()
-                env_run_mode = os.environ.get("VESPER_RUN_MODE", "").strip().lower()
-                if (
+                # mode == "auto": preserve legacy interactive default for G2/G6b,
+                # but require an explicit interactive signal for G3 recursive-delete downgrade.
+                explicit_unattended = (
                     can_pay.get("unattended") is True
                     or raw_run_mode == "unattended"
                     or env_run_mode == "unattended"
                     or (raw_run_mode and raw_run_mode != "interactive")
                     or (env_run_mode and env_run_mode != "interactive")
-                ):
+                )
+                if explicit_unattended:
                     eff_mode = "unattended"
+                    eff_g3_mode = "unattended"
                 else:
                     eff_mode = "interactive"
-            internal = _evaluate_pre_tool_use(can_pay, eff_mode, now)
+                    explicit_interactive = (
+                        raw_run_mode == "interactive" or env_run_mode == "interactive"
+                    )
+                    eff_g3_mode = "interactive" if explicit_interactive else "unattended"
+            internal = _evaluate_pre_tool_use(can_pay, eff_mode, now, g3_mode=eff_g3_mode)
         elif can_ev == "Stop":
             internal = {"decision": "allow"} if (eff_proto in ("claude-code", "generic") and can_pay.get("stop_hook_active") is True) else _evaluate_stop(can_pay)
         elif can_ev == "PreInvocation":

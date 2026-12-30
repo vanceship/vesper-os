@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
@@ -355,6 +356,68 @@ class TestV18ActivationAndPolicy(unittest.TestCase):
         st_sdrift = am.inspect_activation_status(state_file=self.state_file, env=env_active)
         self.assertEqual(st_sdrift["activation_status"], "DRIFT")
         self.assertTrue(st_sdrift["coverage"]["shim_drift"])
+
+    def test_persist_hint_dockerfile_quoting_with_spaces_and_quotes(self) -> None:
+        tricky_bin = self._tmp / 'bin with "double" and \'single\''
+        tricky_pol = self._tmp / 'policy with "double" and \'single\'.json'
+        tricky_pol.write_text('{"schema_version":"1.0"}\n', encoding="utf-8")
+        res = am.activate(
+            policy_path=tricky_pol,
+            commands=["rm", "mv"],
+            mode="interactive",
+            bin_dir=tricky_bin,
+            state_file=self.state_file,
+            profile_path=self.profile,
+            persist_hint=True,
+            print_env=True,
+            dry_run=True,
+            guard_path=GUARD_SCRIPT,
+            env=self._base_env(),
+        )
+        self.assertTrue(res["ok"])
+        docker_lines = res["persist_hint"]["dockerfile_env_snippet"].splitlines()
+        self.assertEqual(
+            [shlex.split(line)[1] for line in docker_lines],
+            [
+                f"PATH={tricky_bin}:$PATH",
+                f"VESPER_PROTECTED_PATHS_FILE={tricky_pol}",
+            ],
+        )
+
+    def test_activate_force_rollback_restores_existing_symlink_and_file_mode(self) -> None:
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        user_target = self._tmp / "user-command"
+        user_target.write_bytes(b"user-binary-bytes")
+        mv_link = self.bin_dir / "mv"
+        os.symlink(str(user_target), str(mv_link))
+        rm_orig = self.bin_dir / "rm"
+        rm_orig.write_bytes(b"#!/bin/sh\necho orig-rm\n")
+        os.chmod(rm_orig, 0o750)
+
+        with mock.patch.object(
+            am,
+            "run_live_probe",
+            return_value={"ok": False, "detail": "injected live probe failure"},
+        ):
+            with self.assertRaises(RuntimeError):
+                am.activate(
+                    policy_path=self.valid_policy,
+                    commands=["rm", "mv"],
+                    mode="interactive",
+                    bin_dir=self.bin_dir,
+                    state_file=self.state_file,
+                    profile_path=self.profile,
+                    force=True,
+                    guard_path=GUARD_SCRIPT,
+                    env=self._base_env(),
+                )
+
+        self.assertTrue(mv_link.is_symlink())
+        self.assertEqual(os.readlink(mv_link), str(user_target))
+        self.assertTrue(rm_orig.is_file() and not rm_orig.is_symlink())
+        self.assertEqual(rm_orig.read_bytes(), b"#!/bin/sh\necho orig-rm\n")
+        self.assertEqual(stat.S_IMODE(os.lstat(rm_orig).st_mode), 0o750)
+        self.assertFalse(self.state_file.exists())
 
 
 if __name__ == "__main__":

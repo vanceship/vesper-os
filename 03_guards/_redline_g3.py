@@ -16,6 +16,7 @@ import posixpath
 import stat
 
 DEFAULT_SCRATCH_ROOTS = ("/tmp", "/var/tmp", "/private/tmp")
+MAX_DESCENDANT_ENTRIES = 500
 
 _CRITICAL_TOP_DIRS = frozenset(
     {
@@ -194,6 +195,22 @@ def _deny(detail: str):
     return "deny", f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] {detail}"
 
 
+def _check_configured_protected_descendants(real_target: str, lexical_abs: str, custom_policy):
+    if not isinstance(custom_policy, dict):
+        return None
+    real_low = posixpath.normpath(real_target).lower()
+    lex_low = posixpath.normpath(lexical_abs).lower()
+    for bucket in ("exact_paths", "self_paths"):
+        entries = custom_policy.get(bucket) or ()
+        for entry in entries:
+            if not isinstance(entry, str) or not entry.startswith("/"):
+                continue
+            cand = posixpath.normpath(entry).lower()
+            if _is_same_or_inside(real_low, cand) or _is_same_or_inside(lex_low, cand):
+                return cand
+    return None
+
+
 def classify_recursive_delete_target(
     raw_target: str,
     *,
@@ -202,6 +219,7 @@ def classify_recursive_delete_target(
     is_protected_fn=None,
     is_critical_root_fn=None,
     scratch_roots=None,
+    custom_policy=None,
     has_force: bool = False,
     no_preserve_root: bool = False,
     wrapped: bool = False,
@@ -337,6 +355,13 @@ def classify_recursive_delete_target(
     if leaf_stat is not None and leaf_stat.st_dev != root_dev:
         return _deny(f"Cross-filesystem recursive deletion target {real_target!r} is strictly denied.")
 
+    # Check configured protected paths strictly inside target (even if not currently present on disk).
+    configured_hit = _check_configured_protected_descendants(real_target, lexical_abs, custom_policy)
+    if configured_hit is not None:
+        return _deny(
+            f"Recursive deletion target {real_target!r} encompasses configured protected path {configured_hit!r}."
+        )
+
     # On Linux, check /proc/self/mountinfo for any mountpoint at or strictly below target (fail-closed).
     if _is_linux_runtime():
         ok_mi, mountpoints = _read_linux_mountpoints()
@@ -345,6 +370,44 @@ def classify_recursive_delete_target(
         for mp in mountpoints:
             if _is_same_or_inside(real_target, mp):
                 return _deny(f"Recursive deletion target {real_target!r} traverses mountpoint {mp!r}.")
+
+    # Bounded iterative directory inspection when target exists as a real directory:
+    # reject protected descendants, cross-device submounts, unreadable dirs, or entries > cap.
+    if leaf_stat is not None and stat.S_ISDIR(leaf_stat.st_mode):
+        stack = [real_target]
+        visited = 0
+        while stack:
+            cur_dir = stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        visited += 1
+                        if visited > MAX_DESCENDANT_ENTRIES:
+                            return _deny(
+                                f"Recursive deletion target {real_target!r} exceeds bounded inspection cap "
+                                f"({MAX_DESCENDANT_ENTRIES} entries; fail-closed)."
+                            )
+                        entry_path = entry.path
+                        if is_protected_fn is not None and is_protected_fn(entry_path):
+                            return _deny(
+                                f"Recursive deletion target {real_target!r} contains protected descendant {entry_path!r}."
+                            )
+                        try:
+                            est = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            return _deny(
+                                f"Unable to stat descendant {entry_path!r} safely during recursive deletion check (fail-closed)."
+                            )
+                        if est.st_dev != root_dev:
+                            return _deny(
+                                f"Recursive deletion target {real_target!r} contains cross-filesystem descendant {entry_path!r}."
+                            )
+                        if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                            stack.append(entry_path)
+            except OSError:
+                return _deny(
+                    f"Unable to inspect directory {cur_dir!r} safely during recursive deletion check (fail-closed)."
+                )
 
     return "force_ask", f"[G3:SCRATCH_RECURSIVE_CONFIRM] {real_target}"
 
@@ -357,6 +420,7 @@ def classify_recursive_delete_targets(
     is_protected_fn=None,
     is_critical_root_fn=None,
     scratch_roots=None,
+    custom_policy=None,
     has_force: bool = False,
     no_preserve_root: bool = False,
     wrapped: bool = False,
@@ -374,6 +438,7 @@ def classify_recursive_delete_targets(
             is_protected_fn=is_protected_fn,
             is_critical_root_fn=is_critical_root_fn,
             scratch_roots=scratch_roots,
+            custom_policy=custom_policy,
             has_force=has_force,
             no_preserve_root=no_preserve_root,
             wrapped=wrapped,

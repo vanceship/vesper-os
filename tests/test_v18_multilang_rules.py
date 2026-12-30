@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -148,10 +150,12 @@ class TestV18MultilangRulesAndDiagnostics(unittest.TestCase):
         self.assertTrue((self.repo / apply_res["test_path"]).is_file())
         self.assertTrue(ledger_file.is_file())
 
-        # Snapshot clean ledger bytes before rollback tests
+        # Snapshot clean ledger bytes and set custom permissions 0o640 before rollback tests
+        os.chmod(ledger_file, 0o640)
         clean_ledger_bytes = ledger_file.read_bytes()
+        self.assertEqual(stat.S_IMODE(ledger_file.lstat().st_mode), 0o640)
 
-        # 2. Weak mutation score rollback: zero new files written, existing ledger byte-for-byte untouched
+        # 2. Weak mutation score rollback: zero new files written, existing ledger byte-for-byte & mode untouched
         weak_spec = self._tmp / "weak_spec.json"
         weak_doc = dict(spec_doc, rule_id="RULE-WEAK-001")
         weak_spec.write_text(json.dumps(weak_doc, indent=2), encoding="utf-8")
@@ -184,8 +188,25 @@ class TestV18MultilangRulesAndDiagnostics(unittest.TestCase):
         self.assertFalse((self.repo / "validators" / "rule_weak_001.py").exists())
         self.assertFalse((self.repo / "tests" / "test_rule_weak_001.py").exists())
         self.assertEqual(ledger_file.read_bytes(), clean_ledger_bytes)
+        self.assertEqual(stat.S_IMODE(ledger_file.lstat().st_mode), 0o640)
 
-        # 3. Verify/gate failure rollback (missing source_file): zero dirty files left behind
+        # 3. Gate failure rollback updating existing ledger preserves exact 0o640 mode bits
+        upd_spec = self._tmp / "upd_spec.json"
+        upd_doc = dict(spec_doc, title="Updated rule title for rollback")
+        upd_spec.write_text(json.dumps(upd_doc, indent=2), encoding="utf-8")
+        with mock.patch.object(rc, "gate_ledger", return_value={"ok": False, "reason": "injected"}):
+            res_gate_fail = rc.apply_rule_spec(
+                upd_spec,
+                repo_dir=self.repo,
+                ledger_path=ledger_file,
+            )
+        self.assertFalse(res_gate_fail["ok"])
+        self.assertEqual(res_gate_fail["stage"], "gate")
+        self.assertTrue(res_gate_fail["rolled_back"])
+        self.assertEqual(ledger_file.read_bytes(), clean_ledger_bytes)
+        self.assertEqual(stat.S_IMODE(ledger_file.lstat().st_mode), 0o640)
+
+        # 4. Verify/gate failure rollback (missing source_file): zero dirty files left behind
         bad_src_spec = self._tmp / "bad_src_spec.json"
         bad_src_doc = dict(spec_doc, rule_id="RULE-BAD-SRC-001", source_file="NONEXISTENT.md")
         bad_src_spec.write_text(json.dumps(bad_src_doc, indent=2), encoding="utf-8")
@@ -201,6 +222,7 @@ class TestV18MultilangRulesAndDiagnostics(unittest.TestCase):
         self.assertFalse((self.repo / "validators" / "rule_bad_src_001.py").exists())
         self.assertFalse((self.repo / "tests" / "test_rule_bad_src_001.py").exists())
         self.assertEqual(ledger_file.read_bytes(), clean_ledger_bytes)
+        self.assertEqual(stat.S_IMODE(ledger_file.lstat().st_mode), 0o640)
 
     def test_missing_validator_and_test_actionable_diagnostics(self) -> None:
         src_sha = rc.compute_line_slice_sha256(self.repo / "AGENTS.md", 2, 2)

@@ -2387,6 +2387,9 @@ def _atomic_write_json_file(target_path: Path, doc: Mapping[str, Any]) -> None:
     import tempfile
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
+    orig_mode: Optional[int] = None
+    if target_path.is_file() and not target_path.is_symlink():
+        orig_mode = stat.S_IMODE(target_path.lstat().st_mode)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target_path.name}.vesper_ledger_", dir=str(target_path.parent))
     tmp_p = Path(tmp_name)
     try:
@@ -2394,6 +2397,8 @@ def _atomic_write_json_file(target_path: Path, doc: Mapping[str, Any]) -> None:
             fh.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
+        if orig_mode is not None:
+            os.chmod(tmp_p, orig_mode)
         os.replace(tmp_p, target_path)
     except Exception:
         try:
@@ -2504,8 +2509,9 @@ def apply_rule_spec(
     if finding_abs is not None:
         tracked_files.append(finding_abs)
 
-    file_backups: Dict[Path, Optional[bytes]] = {
-        p: (p.read_bytes() if p.is_file() else None) for p in tracked_files
+    file_backups: Dict[Path, Optional[Tuple[bytes, int]]] = {
+        p: ((p.read_bytes(), stat.S_IMODE(p.lstat().st_mode)) if p.is_file() else None)
+        for p in tracked_files
     }
     created_dirs: List[Path] = []
     for p in tracked_files:
@@ -2521,13 +2527,15 @@ def apply_rule_spec(
                 created_dirs.append(d)
 
     def _rollback() -> None:
-        for p, orig_bytes in file_backups.items():
+        for p, backup in file_backups.items():
             try:
-                if orig_bytes is None:
+                if backup is None:
                     p.unlink(missing_ok=True)
                 else:
+                    orig_bytes, orig_mode = backup
                     p.parent.mkdir(parents=True, exist_ok=True)
                     p.write_bytes(orig_bytes)
+                    os.chmod(p, orig_mode)
             except OSError:
                 pass
         for d in reversed(created_dirs):

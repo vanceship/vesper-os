@@ -146,6 +146,10 @@ def render_profile_block(bin_dir: Union[str, Path], policy_path: Optional[Union[
     return f"{PROFILE_MARKER_START}\n{body}\n{PROFILE_MARKER_END}"
 
 
+def _escape_dockerfile_double_quoted(val: str) -> str:
+    return val.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def render_persist_hint(
     *,
     bin_dir: Union[str, Path],
@@ -175,10 +179,11 @@ def render_persist_hint(
             'exec "$@"',
         ]
     )
+    escaped_bin = _escape_dockerfile_double_quoted(bin_str)
     dockerfile_lines = [
-        f'ENV PATH="{bin_str}:$PATH"',
+        f'ENV PATH="{escaped_bin}:$PATH"',
         *(
-            [f'ENV VESPER_PROTECTED_PATHS_FILE="{policy_path}"']
+            [f'ENV VESPER_PROTECTED_PATHS_FILE="{_escape_dockerfile_double_quoted(str(policy_path))}"']
             if policy_path
             else []
         ),
@@ -621,11 +626,15 @@ def activate(
     try:
         # Step 2: Snapshot & atomically install shims into bin_dir
         bin_dir_existed = eff_bin_dir.exists()
-        shim_backups: Dict[Path, Optional[Tuple[bytes, int]]] = {}
+        shim_backups: Dict[Path, Optional[Tuple[str, Any]]] = {}
         for cmd in validated_cmds:
             p = eff_bin_dir / cmd
-            if p.is_file() and not p.is_symlink():
-                shim_backups[p] = (p.read_bytes(), stat.S_IMODE(os.lstat(p).st_mode))
+            if p.is_symlink():
+                shim_backups[p] = ("symlink", os.readlink(p))
+            elif p.is_file():
+                shim_backups[p] = ("file", (p.read_bytes(), stat.S_IMODE(os.lstat(p).st_mode)))
+            elif p.is_dir():
+                shim_backups[p] = ("directory", None)
             else:
                 shim_backups[p] = None
 
@@ -637,8 +646,19 @@ def activate(
                     except OSError:
                         pass
                 else:
-                    orig_bytes, orig_mode = backup
-                    _atomic_write_bytes(p, orig_bytes, mode=orig_mode)
+                    kind, payload_val = backup
+                    if kind == "symlink":
+                        try:
+                            if p.exists() or p.is_symlink():
+                                p.unlink(missing_ok=True)
+                            os.symlink(str(payload_val), str(p))
+                        except OSError:
+                            pass
+                    elif kind == "file":
+                        orig_bytes, orig_mode = payload_val
+                        _atomic_write_bytes(p, orig_bytes, mode=orig_mode)
+                    elif kind == "directory":
+                        pass
             if not bin_dir_existed:
                 try:
                     eff_bin_dir.rmdir()
