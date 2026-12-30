@@ -73,13 +73,14 @@
           "action": {
             "type": "string",
             "minLength": 1,
-            "description": "Authorized grant action (e.g. unlock_protected_write, write_protected_rule, modify_constitution, delete_protected_rule, run_guarded_script, modify_frozen_path).",
+            "description": "Authorized grant action (e.g. unlock_protected_write, write_protected_rule, modify_constitution, delete_protected_rule, run_guarded_script, retire_prompt_rule, modify_frozen_path).",
             "examples": [
               "unlock_protected_write",
               "write_protected_rule",
               "modify_constitution",
               "delete_protected_rule",
               "run_guarded_script",
+              "retire_prompt_rule",
               "modify_frozen_path"
             ]
           },

@@ -145,7 +145,7 @@ class TestV16QaFixes(unittest.TestCase):
         ver = rc.verify_ledger(ledger_file, repo)
         self.assertTrue(ver["ok"], msg=ver)
 
-        gated = rc.gate_ledger(ledger_file, repo, sandbox_no_net=False)
+        gated = rc.gate_ledger(ledger_file, repo, sandbox_no_net=False, run_mutation=False)
         self.assertTrue(gated["ok"], msg=gated)
         self.assertEqual(gated["arbitration_results"][0]["finding_path"], "finding.json")
         self.assertEqual(gated["arbitration_results"][0]["verdict"], "ADOPTED")
@@ -197,7 +197,7 @@ class TestV16QaFixes(unittest.TestCase):
 
         self.assertTrue(rc.verify_ledger(ledger_file, repo)["ok"])
         self.assertTrue(heal.match_immutable_path(bracket_rel, bracket_rel, case_insensitive=False))
-        gated = rc.gate_ledger(ledger_file, repo, sandbox_no_net=False)
+        gated = rc.gate_ledger(ledger_file, repo, sandbox_no_net=False, run_mutation=False)
         self.assertFalse(gated["ok"])
         self.assertEqual(gated["arbitration_results"][0]["verdict"], "REJECTED")
         self.assertEqual(gated["arbitration_results"][0]["reason"], "PATCH_TOUCHES_IMMUTABLE")
@@ -362,7 +362,7 @@ class TestV16QaFixes(unittest.TestCase):
             dec.verdict = "REJECTED"
             dec.reason = "stubbed_rejection"
             dec.to_dict.return_value = {}
-            res = rc.gate_ledger(ledger_file, repo)
+            res = rc.gate_ledger(ledger_file, repo, run_mutation=False)
 
         self.assertFalse(res["ok"], msg=res)
         self.assertEqual(m_load.call_count, 1)
@@ -411,7 +411,7 @@ class TestV16QaFixes(unittest.TestCase):
                     json.dumps({"schema_version": "1.0", "rules": [{**rule, "test_paths": [locked_rel]}]}),
                     encoding="utf-8",
                 )
-                res_ok = rc.gate_ledger(ledger_file, repo, sandbox_no_net=False)
+                res_ok = rc.gate_ledger(ledger_file, repo, sandbox_no_net=False, run_mutation=False)
                 self.assertTrue(res_ok["ok"], msg=res_ok["arbitration_results"])
 
                 # Modifying the literal locked file itself must be REJECTED
@@ -436,7 +436,7 @@ class TestV16QaFixes(unittest.TestCase):
                     ),
                     encoding="utf-8",
                 )
-                res_bad = rc.gate_ledger(ledger_file, repo, sandbox_no_net=False)
+                res_bad = rc.gate_ledger(ledger_file, repo, sandbox_no_net=False, run_mutation=False)
                 self.assertFalse(res_bad["ok"])
                 self.assertEqual(res_bad["arbitration_results"][0]["reason"], "PATCH_TOUCHES_IMMUTABLE")
 

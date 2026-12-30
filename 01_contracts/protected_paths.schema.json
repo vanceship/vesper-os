@@ -52,6 +52,49 @@
         "minLength": 1
       },
       "description": "Case-insensitive script basenames, relative paths, or glob patterns (matched lazily via fnmatch) whose execution requires confirmation in interactive mode or a signed run_guarded_script G6 unlock envelope in unattended mode."
+    },
+    "prompt_budgets": {
+      "type": "object",
+      "propertyNames": {
+        "minLength": 1,
+        "pattern": "^[^\\x00]*[^\\x00\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000][^\\x00]*$"
+      },
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 64,
+        "maximum": 1048576
+      },
+      "description": "Map of basename or repo-relative POSIX prompt path to maximum UTF-8 byte ceiling (64..1048576)."
+    },
+    "prompt_closure_budget": {
+      "type": "integer",
+      "minimum": 128,
+      "maximum": 4194304,
+      "description": "Maximum total unique UTF-8 bytes across the loaded prompt closure (deduplicated by content SHA-256)."
+    },
+    "prompt_closure_files": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional array of repo-relative POSIX paths or globs specifying the custom prompt closure root set."
+    },
+    "rule_ledger_path": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional repo-relative POSIX path to rule_ledger.json used for Rule Conservation enforcement."
+    },
+    "prompt_bounce_limit": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 2,
+      "description": "Maximum consecutive prompt-budget or rule-conservation denials per target before COOLDOWN_DEFER breaker triggers."
+    },
+    "prompt_bounce_state_path": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional path to persistent JSON bounce-counter state file (defaults to <cwd>/.vesper/prompt_bounce_state.json)."
     }
   }
 }

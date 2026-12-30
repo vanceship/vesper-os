@@ -1,107 +1,124 @@
 # Prompt-to-Code Rule Extraction Playbook
 
-> **Division of Labor**: Your **host AI coding assistant** (Claude Code, Codex, Antigravity, Cursor, etc.) reads natural-language policy Markdown and proposes deterministic Python 3.9+ stdlib validators, tests, and a `rule_ledger.json` manifest. **VesperOS stays 100% zero-LLM and zero-network**: its kernel deterministically verifies 1-byte source/code drift, enforces `test_paths` as mandatory `immutable_paths` in 4-gate isolated worktree arbitration, and emits a `HOLD / NO-AUTO-MERGE` morning digest.
+> **Zero-LLM, Zero-Network Ratchet Pipeline**: VesperOS enforces hard UTF-8 prompt byte budgets (per-file and transitive prompt-closure ceilings) with a **Monotonic Ratchet**, a **Rule Conservation Law**, a **2-Bounce Circuit Breaker (`COOLDOWN_DEFER`)**, a deterministic **Prompt Scanner & Declarative Rule Compiler**, and a **Pure-Stdlib AST Mutation Tester (`>= 80%`)**. Subjective editorial/judgment rules stay explicitly preserved as prose (`codifiable: false`), while mechanical checks compile into 0-token Python 3.9+ stdlib validators.
 
 ---
 
 ## Why Crystallize Prose Rules into Code?
 
-- Natural-language rules in `AGENTS.md`, `CLAUDE.md`, or team style guides are easy for an LLM to forget or rationalize around during long unattended runs.
-- Deterministic Python 3.9+ stdlib checks run in milliseconds with zero token cost and fail closed with reproducible exit codes.
-- Not every prose guideline can be reduced to code (for example, tone, taste, or architectural judgment). VesperOS explicitly records those rules with `"codifiable": false` and a mandatory `"non_codifiable_reason"` so nothing is silently dropped or faked.
+- Bloated `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `SOUL.md`, `MEMORY.md`, and `SKILL.md` files burn recurring prompt tokens on every single turn and encourage LLMs to rationalize around rules during long unattended runs.
+- Naive per-file caps are easy to bypass by splitting 1 bloated file into 10 smaller linked files. VesperOS closes that loophole with a **transitive SHA-256-deduplicated prompt-closure budget** (`prompt_closure_budget`) covering local relative Markdown links (`[x](./sub.md)`), `@./sub.md` imports, and `include: sub.md` directives.
+- Naive size caps also risk **deadlocking legacy bloated files** or **silently deleting uncompiled rules**. VesperOS prevents both:
+  - **Monotonic Ratchet Anti-Deadlock**: Reading is always allowed, and any edit that strictly shrinks every exceeded byte ceiling (`new_bytes < old_bytes`) is always allowed so a legacy 20 KB prompt can shrink step-by-step without deadlock.
+  - **Rule Conservation Law (`[G5:RULE_EVAPORATION_BLOCKED]`)**: Removing or mutating a tracked mechanical rule from a prompt file is blocked unless its validator is `status == "verified"` on disk (exact `validator_sha256` + existing `test_paths`) or a signed `retire_prompt_rule` G6 unlock envelope matches the exact projected prompt bytes.
+  - **2-Bounce Circuit Breaker (`[G5:PROMPT_BOUNCE_BREAKER]`)**: After exceeding `prompt_bounce_limit` (default `2`) consecutive denials on the same target, VesperOS emits `"status": "COOLDOWN_DEFER"` so agents stop burning tokens in retry loops.
 
 ---
 
-## 4-Step Workflow
+## Complete 7-Step Pipeline (`scan -> compile -> mutate -> verify -> gate -> shrink -> report`)
 
-### Step 1 — Host AI Extracts Candidate Rules & Computes Line-Slice Hashes
+### Step 0 — Enable Prompt Budgets in `.vesper/protected_paths.json`
 
-Ask your host AI agent to inspect a policy document (e.g. `docs/TEAM_POLICY.md`) and partition each obligation into:
-
-1. **Codifiable rules** (`"codifiable": true`): deterministic constraints checkable via pure Python stdlib (file structure, naming, schema fields, forbidden calls, byte budgets).
-2. **Prose-only rules** (`"codifiable": false`): subjective or human-judgment guidelines documented with `"non_codifiable_reason"`.
-
-For every rule's exact inclusive 1-based line range `[line_start..line_end]`, compute the deterministic LF-normalized SHA-256 using the VesperOS kernel:
-
-```sh
-vesper rules hash-slice --file docs/TEAM_POLICY.md --line-start 12 --line-end 18 --json
-```
-
-### Step 2 — Host AI Authoring of Stdlib Validators, Tests & `rule_ledger.json`
-
-For each codifiable rule, the host AI writes:
-
-- A pure-stdlib validator script inside the repository (e.g. `validators/check_rule_001.py`), recording its exact raw-byte SHA-256 in `validator_sha256`.
-- One or more immutable unit test files listed in `test_paths` (e.g. `["tests/test_rule_001.py"]`).
-- An optional `finding_path` pointing to a `finding.json` (conforming to `01_contracts/finding.schema.json`) when the rule fixes an existing repository violation.
-- A `rule_ledger.json` file conforming strictly to [`01_contracts/rule_ledger.schema.json`](../01_contracts/rule_ledger.schema.json):
+Configure optional prompt-budget fields in `<cwd>/.vesper/protected_paths.json` (strict schema: `01_contracts/protected_paths.schema.json`; 0.0 ms fast-path overhead when unset):
 
 ```json
 {
   "schema_version": "1.0",
-  "rules": [
-    {
-      "rule_id": "RULE-001",
-      "title": "Forbid bare TODO markers in shipped config files",
-      "source_file": "docs/TEAM_POLICY.md",
-      "line_start": 12,
-      "line_end": 18,
-      "source_sha256": "<64-hex-sha256-from-vesper-rules-hash-slice>",
-      "codifiable": true,
-      "validator_path": "validators/check_rule_001.py",
-      "validator_sha256": "<64-hex-sha256-of-validator-bytes>",
-      "test_paths": ["tests/test_rule_001.py"],
-      "finding_path": "findings/rule_001.finding.json",
-      "status": "pending"
-    },
-    {
-      "rule_id": "RULE-002",
-      "title": "Keep executive summaries concise and direct",
-      "source_file": "docs/TEAM_POLICY.md",
-      "line_start": 20,
-      "line_end": 23,
-      "source_sha256": "<64-hex-sha256-from-vesper-rules-hash-slice>",
-      "codifiable": false,
-      "non_codifiable_reason": "Editorial conciseness requires human judgment and cannot be decided by a deterministic parser."
-    }
-  ]
+  "prompt_budgets": {
+    "AGENTS.md": 4096,
+    "MEMORY.md": 4096,
+    "SKILL.md": 4096
+  },
+  "prompt_closure_budget": 12288,
+  "rule_ledger_path": ".vesper/rule_ledger.json",
+  "prompt_bounce_limit": 2
 }
 ```
 
-### Step 3 — Deterministic Drift & Containment Verification (`vesper rules verify`)
+Whenever an agent tries to grow a budgeted prompt (or spill bloat into linked files), `redline_guard.py` blocks the write with `[G5:PROMPT_BUDGET_EXCEEDED]` and returns a machine-readable JSON compile contract pointing directly to this pipeline.
 
-Run the zero-LLM drift detector locally or in CI:
+### Step 1 — Scan Prompt Clauses (`vesper rules scan`)
 
-```sh
-vesper rules verify --ledger rule_ledger.json --repo . --json
-```
-
-`05_engines/rule_crystallizer.py` checks fail-closed:
-
-- Strict `rule_ledger.schema.json` conformance (`schema_version: "1.0"`, `additionalProperties: false`, unique `rule_id`).
-- Strict repository containment for every path (rejects `..` traversal, absolute paths, and symlink components).
-- **1-byte `SOURCE_LINE_DRIFT`** detection whenever `source_file[line_start..line_end]` changes by even one byte.
-- **1-byte `VALIDATOR_CODE_DRIFT`** detection whenever `validator_path` changes without re-verifying the ledger.
-- Presence of every `test_paths` and optional `finding_path` entry, plus a structured `non_codifiable_report` for human visibility.
-
-### Step 4 — Anti-Test-Tampering Arbitration & `HOLD / NO-AUTO-MERGE` Digest (`vesper rules gate`)
-
-Execute the full deterministic gate:
+Deterministically partition a prompt document into **mechanical** (`codifiable: true`, with starter `suggested_spec`) vs **judgment** (`codifiable: false`, with explicit `non_codifiable_reason` — never faked into brittle regex):
 
 ```sh
-vesper rules gate --ledger rule_ledger.json --repo . --mode unattended --json
+vesper rules scan AGENTS.md --repo . --json
 ```
 
-`gate_ledger()` performs three strict guarantees:
+Each clause includes exact 1-based `[line_start..line_end]`, LF-normalized `source_sha256`, UTF-8 `byte_size`, and `estimated_reducible_bytes`.
 
-1. **Fail-Closed Pre-Check**: Runs `verify_ledger()` first and immediately halts if any rule is invalid or drifted.
-2. **Mandatory Anti-Test-Tampering Lock**: For every codifiable rule specifying `finding_path`, runs `HealArbiter` in an isolated `git worktree` and injects `rule["test_paths"]` as **mandatory arbiter-level `immutable_paths`**. Even if an untrusted agent omits `immutable_paths` from `finding.json`, any patch attempting to modify, delete, rename, or replace a listed test file is rejected before `verify_cmd` executes (`PATCH_TOUCHES_IMMUTABLE`).
-3. **Human-in-the-Loop Default (`HOLD / NO-AUTO-MERGE`)**: Emits a compact 1-card 3-line morning digest strictly defaulting to `HOLD / NO-AUTO-MERGE`—VesperOS never auto-merges or pushes crystallized rules without explicit human approval.
+### Step 2 — Compile Mechanical Specs into 0-Token Stdlib Validators (`vesper rules compile`)
+
+Compile any of the 6 declarative pure-stdlib rule kinds (`forbid_path`, `forbid_command_pattern`, `require_file_exists`, `max_file_bytes`, `forbid_regex_in_files`, `require_json_keys`) into a standalone validator, an independent `unittest` suite, an optional `finding.json` (with `immutable_paths` pre-locked), and a ready-to-paste `rule_ledger.json` entry:
+
+```sh
+vesper rules compile \
+  --spec specs/no_env_touch.json \
+  --rule-id RULE-001 \
+  --validator-out validators/check_no_env.py \
+  --test-out tests/test_check_no_env.py \
+  --source-file AGENTS.md --line-start 4 --line-end 5 \
+  --repo . --json
+```
+
+Attempting to compile a `judgment` or `codifiable: false` rule fails closed immediately.
+
+### Step 3 — Verify Validator Strength with Pure-Stdlib AST Mutation Testing (`vesper rules mutate`)
+
+Block hollow stubs (`pass`, constant `return True`, bare `except: pass`) and weak test suites via deterministic single-site AST mutation testing (default kill threshold `>= 0.80`):
+
+```sh
+vesper rules mutate \
+  --validator validators/check_no_env.py \
+  --test tests/test_check_no_env.py \
+  --min-score 0.80 --repo . --json
+```
+
+### Step 4 — Register & Verify 1-Byte Drift (`vesper rules verify`)
+
+Record the compiled entry (plus any `codifiable: false` judgment rules, optionally marked `"protected_judgment": true` for Rule Conservation) in `.vesper/rule_ledger.json` conforming to [`01_contracts/rule_ledger.schema.json`](../01_contracts/rule_ledger.schema.json), then run:
+
+```sh
+vesper rules verify --ledger .vesper/rule_ledger.json --repo . --json
+```
+
+`verify_ledger()` checks fail-closed schema conformance, strict repository containment (no `..` traversal or symlinks), 1-byte `SOURCE_LINE_DRIFT`, and 1-byte `VALIDATOR_CODE_DRIFT`.
+
+### Step 5 — Run Combined Mutation + Anti-Test-Tampering Gate (`vesper rules gate`)
+
+Run the unified deterministic gate:
+
+```sh
+vesper rules gate --ledger .vesper/rule_ledger.json --repo . --mode unattended --json
+```
+
+`gate_ledger()` enforces three guarantees:
+
+1. **Fail-Closed Ledger Pre-Check**: Halts immediately if any rule is invalid or drifted.
+2. **AST Mutation Gate (default on)**: Runs `run_ast_mutation_test()` on every codifiable rule (`HOLLOW_VALIDATOR` or `MUTATION_SCORE_TOO_LOW` rejects the rule; `--skip-mutation` is strictly opt-in for legacy fast smoke checks).
+3. **Anti-Test-Tampering Arbitration & `HOLD / NO-AUTO-MERGE`**: When a rule specifies `finding_path`, runs `HealArbiter` in an isolated `git worktree` with `rule["test_paths"]` enforced as mandatory arbiter-level `immutable_paths`, and emits a 1-card 3-line morning digest strictly defaulting to `HOLD / NO-AUTO-MERGE`.
+
+### Step 6 — Shrink the Prompt Safely
+
+Once a mechanical rule passes gating and is marked `"status": "verified"` in `rule_ledger.json` (with live `validator_path` matching `validator_sha256` and existing `test_paths`), remove its redundant prose slice from `AGENTS.md` / `MEMORY.md` / `SKILL.md`.
+
+- The **Monotonic Ratchet** allows the shrinking edit immediately.
+- The **Rule Conservation Law** verifies the rule is conserved in verified code before allowing the prose slice to retire.
+- To retire a `"protected_judgment": true` prose rule or an unverified mechanical rule intentionally, sign an offline G6 envelope with `"action": "retire_prompt_rule"` matching the exact projected prompt bytes SHA-256 (strictly separated from `write_protected_rule`, `delete_protected_rule`, and `run_guarded_script`).
+
+### Step 7 — Quantify Real Byte & Token Savings (`vesper rules report`)
+
+Measure exact prompt shrinkage, mechanical vs judgment ratio, and heuristic recurring token savings (`utf8_bytes_div_3.5_heuristic`):
+
+```sh
+vesper rules report --ledger .vesper/rule_ledger.json --baseline-bytes 8192 --repo . --json
+```
 
 ---
 
 ## Safety Invariants
 
-- Zero LLM API calls, zero network access, and zero third-party packages inside VesperOS.
-- All ledger and validator files must pass `03_guards/privacy_lint.py` with `0` violations.
-- Built-in red-line constitution paths (`00_constitution/`, `03_guards/`) remain locked under G6 cryptographic unlock envelopes and are never weakened by extracted rules.
+- 100% Python 3.9+ stdlib: zero LLM API calls, zero network calls, zero third-party packages.
+- Zero fast-path overhead (`<= 20.0 ms` cold start in `redline_guard.py -B -S`) when prompt budgets are unset.
+- All ledger, spec, validator, and test files must pass `03_guards/privacy_lint.py` with `0` violations.
+- Built-in red-line constitution paths (`00_constitution/`, `03_guards/`) remain locked under G6 cryptographic unlock envelopes and are never weakened.

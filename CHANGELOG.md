@@ -2,6 +2,25 @@
 
 All notable changes to **VesperOS** are documented in this file.
 
+## [1.7.0] - 2026-12-30
+
+### Added
+- **Prompt-Budget Closure Ratchet Gate & Rule Conservation Lock**:
+  - Extended `01_contracts/protected_paths.schema.json` (preserving `schema_version: "1.0"`, `additionalProperties: false`, 100% backwards-compatible) and `03_guards/_redline_policy.py` with optional `prompt_budgets`, `prompt_closure_budget`, `prompt_closure_files`, `rule_ledger_path`, `prompt_bounce_limit`, and `prompt_bounce_state_path`.
+  - Extended `01_contracts/envelope.schema.json` and `03_guards/_redline_crypto.py` with `"retire_prompt_rule"` as a valid signed G6 grant action strictly separated from write, delete, and `run_guarded_script` actions.
+  - Added lazy-loaded pure-stdlib sibling `03_guards/_redline_prompt_budget.py` (0.0 ms overhead when unset; reads always allowed) enforcing exact projected in-memory UTF-8 byte calculation across `write_file`/`edit_file`/multi-edits, transitive SHA-256-deduplicated prompt-closure ceilings (blocking splitting 1 bloated file into 10 linked files), monotonic ratchet anti-deadlock (strict shrink always allowed on legacy over-budget files), Rule Conservation Lock (`[G5:RULE_EVAPORATION_BLOCKED]`) against `rule_ledger.json`, blind shell mutation blocking, machine-readable JSON compile contracts in denial reasons, and a persistent atomic `0600` 2-bounce circuit breaker (`[G5:PROMPT_BOUNCE_BREAKER]`, `"status": "COOLDOWN_DEFER"`).
+- **Deterministic Prompt-to-Code Scanner, 6-Kind Declarative Rule Compiler, Pure-Stdlib AST Mutation Tester & Token-Savings Reporter**:
+  - Extended `01_contracts/rule_ledger.schema.json` with optional `rule_kind`, `rule_spec`, `min_mutation_score`, and `protected_judgment`.
+  - Added `05_engines/mutation_tester.py` providing pure-stdlib AST hollow-validator linting (`HOLLOW_VALIDATOR` rejecting stub/constant-only/exception-swallowing validators) and deterministic single-site AST mutation testing (`ast.NodeTransformer` + `ast.unparse`, default kill threshold `>= 0.80`) inside isolated symlink-safe temp workspaces.
+  - Upgraded `05_engines/rule_crystallizer.py` and wired `vesper rules {scan,compile,mutate,report}` alongside existing `{verify,gate,hash-slice}`:
+    - `scan_prompt_rules()`: deterministic Markdown clause scanner splitting mechanical (`suggested_spec`) vs judgment (`codifiable: false`, `non_codifiable_reason`) rules without faking subjective prose into regex.
+    - `compile_rule_spec()`: deterministic compiler for all 6 declarative pure-stdlib rule kinds (`forbid_path`, `forbid_command_pattern`, `require_file_exists`, `max_file_bytes`, `forbid_regex_in_files`, `require_json_keys`) emitting standalone validators, `>= 80%` mutation-killing `unittest` suites, optional `finding.json`, and exact `rule_ledger.json` entries while refusing subjective judgment rules fail-closed.
+    - Integrated mandatory AST mutation gating into `gate_ledger()` (default `run_mutation=True`, `--skip-mutation` opt-out for legacy smoke checks) keeping morning digests strictly `HOLD / NO-AUTO-MERGE`.
+    - `report_ledger_savings()`: quantifies prompt byte shrinkage, mechanical vs judgment ratio, and heuristic recurring token savings (`utf8_bytes_div_3.5_heuristic`).
+- **Showcase Playbook, Packaging & Permanent Test Suites**:
+  - Updated `06_playbooks/prompt_to_code_extraction.md`, `README.md`, `README.zh-CN.md`, `_vesper_build.py`, `pyproject.toml`, and `.github/workflows/ci.yml` for `v1.7.0`.
+  - Added permanent pure-English test suites `tests/test_prompt_budget_ratchet.py`, `tests/test_prompt_to_code_compiler.py`, and `tests/test_mutation_tester.py`.
+
 ## [1.6.0] - 2026-12-30
 
 ### Added

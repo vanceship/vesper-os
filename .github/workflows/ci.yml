@@ -109,6 +109,13 @@ jobs:
           PYEOF
           "$VENV_DIR/bin/vesper" install-shims --help > /dev/null
           "$VENV_DIR/bin/vesper" rules --help > /dev/null
+          "$VENV_DIR/bin/vesper" rules scan "$REPO_DIR/README.md" --json > "$RUNNER_TEMP/pkg_rules_scan.json"
+          "$VENV_DIR/bin/python" -B - << 'PYEOF'
+          import json, os
+          sc = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_rules_scan.json"), encoding="utf-8"))
+          assert sc["ok"] is True and sc["total_prompt_bytes"] > 0 and sc["total_clauses"] >= 1, sc
+          print(f"Installed rules scan OK (clauses={sc['total_clauses']}, bytes={sc['total_prompt_bytes']})")
+          PYEOF
           "$VENV_DIR/bin/vesper" install-shims rm --dry-run --json > "$RUNNER_TEMP/pkg_shim_rm.json"
           "$VENV_DIR/bin/python" -B - << 'PYEOF'
           import json, os
@@ -152,7 +159,9 @@ jobs:
               ["triage"], ["compile-rules"], ["scan-cache-bench"], ["event-tick"],
               ["sign-envelope"], ["install-hooks"], ["emit-timer"],
               ["jit"], ["tournament"], ["evolve"],
-              ["install-shims"], ["rules"], ["rules", "verify"], ["rules", "gate"], ["rules", "hash-slice"],
+              ["install-shims"], ["rules"], ["rules", "scan"], ["rules", "compile"],
+              ["rules", "mutate"], ["rules", "verify"], ["rules", "gate"], ["rules", "report"],
+              ["rules", "hash-slice"],
           ]
           for sub in subcmds:
               proc = subprocess.run(

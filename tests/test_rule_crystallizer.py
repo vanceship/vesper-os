@@ -295,7 +295,7 @@ class TestRuleCrystallizer(unittest.TestCase):
             encoding="utf-8",
         )
         ledger_good = self._make_clean_ledger(finding_path="findings/rule_001.json", filename="rule_ledger_good.json")
-        res_good = rc.gate_ledger(ledger_good, self.repo, sandbox_no_net=False)
+        res_good = rc.gate_ledger(ledger_good, self.repo, sandbox_no_net=False, run_mutation=False)
         self.assertTrue(res_good["ok"], msg=res_good)
         self.assertEqual(res_good["default_action"], "HOLD / NO-AUTO-MERGE")
         self.assertEqual(res_good["digest"]["default_action"], "HOLD / NO-AUTO-MERGE")
@@ -328,7 +328,7 @@ class TestRuleCrystallizer(unittest.TestCase):
             encoding="utf-8",
         )
         ledger_bad = self._make_clean_ledger(finding_path="findings/rule_001_bad.json", filename="rule_ledger_bad.json")
-        res_bad = rc.gate_ledger(ledger_bad, self.repo, sandbox_no_net=False)
+        res_bad = rc.gate_ledger(ledger_bad, self.repo, sandbox_no_net=False, run_mutation=False)
         self.assertFalse(res_bad["ok"])
         self.assertEqual(res_bad["default_action"], "HOLD / NO-AUTO-MERGE")
         self.assertEqual(res_bad["arbitration_results"][0]["verdict"], "REJECTED")
@@ -358,6 +358,7 @@ class TestRuleCrystallizer(unittest.TestCase):
                 "--repo",
                 str(self.repo),
                 "--allow-network",
+                "--skip-mutation",
                 "--json",
             ],
             capture_output=True,

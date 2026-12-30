@@ -26,6 +26,7 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 SUPPORTED_SIG_ALGS: frozenset[str] = frozenset({"hmac-sha256", "ssh-ed25519"})
 SSH_SIG_NAMESPACE = "vesper-envelope"
+RETIRE_PROMPT_RULE_ACTION = "retire_prompt_rule"
 ALLOWED_UNLOCK_ENVELOPE_KEYS: frozenset[str] = frozenset(
     {
         "envelope_id",
@@ -399,6 +400,27 @@ def verify_unlock_envelope(
                 return False, "Guarded script SHA-256 does not match unlock envelope grant"
             return True, f"Unlocked guarded script by cryptographically verified envelope {env_id!r}"
         return False, f"No matching run_guarded_script unlock grant for target {norm_req_target!r}"
+
+    if required_action == RETIRE_PROMPT_RULE_ACTION:
+        if content_text is None:
+            return False, "Cannot verify content_sha256 for retire_prompt_rule without projected content"
+        actual_retire_sha = hashlib.sha256(content_text.encode("utf-8")).hexdigest()
+        for grant in grants:
+            if not isinstance(grant, Mapping):
+                continue
+            g_action = str(grant.get("action", "")).strip()
+            g_target = str(grant.get("target", "")).strip()
+            g_sha = str(grant.get("content_sha256", "")).strip().lower()
+            if g_action != RETIRE_PROMPT_RULE_ACTION or not g_target:
+                continue
+            if normalize_compare_target(g_target, cwd) != norm_req_target:
+                continue
+            if len(g_sha) != 64 or not all(c in "0123456789abcdef" for c in g_sha):
+                return False, "Grant missing valid 64-hex content_sha256"
+            if not hmac.compare_digest(actual_retire_sha, g_sha):
+                return False, "Projected prompt SHA-256 does not match retire_prompt_rule grant"
+            return True, f"Prompt rule retirement unlocked by cryptographically verified envelope {env_id!r}"
+        return False, f"No matching retire_prompt_rule unlock grant for target {norm_req_target!r}"
 
     actual_sha: Optional[str] = None
     if content_text is not None:

@@ -105,6 +105,68 @@
               "rejected"
             ],
             "description": "Verification status of a codifiable rule (required when codifiable is true)."
+          },
+          "rule_kind": {
+            "type": "string",
+            "enum": [
+              "mechanical",
+              "judgment"
+            ],
+            "description": "Optional rule classification; defaults to mechanical when codifiable is true and judgment when codifiable is false."
+          },
+          "rule_spec": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "params"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "forbid_path",
+                  "forbid_command_pattern",
+                  "require_file_exists",
+                  "max_file_bytes",
+                  "forbid_regex_in_files",
+                  "require_json_keys",
+                  "custom_python"
+                ],
+                "description": "Declarative pure-stdlib rule specification kind."
+              },
+              "params": {
+                "type": "object",
+                "description": "Kind-specific declarative parameters."
+              },
+              "examples": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "valid": {
+                    "type": "array",
+                    "description": "Positive control examples expected to pass the rule."
+                  },
+                  "invalid": {
+                    "type": "array",
+                    "description": "Negative examples expected to be rejected by the rule."
+                  }
+                }
+              }
+            },
+            "description": "Optional structured declarative rule specification for deterministic compilation."
+          },
+          "min_mutation_score": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1.0,
+            "default": 0.8,
+            "description": "Minimum AST mutation kill score required to pass the mutation gate (default 0.80)."
+          },
+          "protected_judgment": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true on a non-codifiable judgment rule, deleting or mutating its source slice requires a signed retire_prompt_rule G6 unlock envelope."
           }
         },
         "allOf": [

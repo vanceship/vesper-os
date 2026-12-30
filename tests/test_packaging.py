@@ -33,7 +33,7 @@ class TestStdlibPackaging(unittest.TestCase):
         self.assertIn('build-backend = "_vesper_build"', pyproject)
         self.assertIn('backend-path = ["."]', pyproject)
         self.assertIn('name = "vesper-os"', pyproject)
-        self.assertIn('version = "1.6.0"', pyproject)
+        self.assertIn('version = "1.7.0"', pyproject)
         self.assertIn("dependencies = []", pyproject)
         self.assertIn('vesper = "vesper_os.vesper:main"', pyproject)
 
@@ -56,6 +56,7 @@ class TestStdlibPackaging(unittest.TestCase):
                 self.assertIn("vesper_os/03_guards/_redline_ast.py", names)
                 self.assertIn("vesper_os/03_guards/_redline_crypto.py", names)
                 self.assertIn("vesper_os/03_guards/_redline_policy.py", names)
+                self.assertIn("vesper_os/03_guards/_redline_prompt_budget.py", names)
                 self.assertIn("vesper_os/03_guards/shim_generator.py", names)
                 self.assertIn("vesper_os/03_guards/privacy_lint.py", names)
                 self.assertIn("vesper_os/03_guards/evolution_guard.py", names)
@@ -63,6 +64,7 @@ class TestStdlibPackaging(unittest.TestCase):
                 self.assertIn("vesper_os/05_engines/jit_crystallizer.py", names)
                 self.assertIn("vesper_os/05_engines/tournament_arena.py", names)
                 self.assertIn("vesper_os/05_engines/rule_crystallizer.py", names)
+                self.assertIn("vesper_os/05_engines/mutation_tester.py", names)
                 self.assertIn("vesper_os/01_contracts/jit_receipt.schema.json", names)
                 self.assertIn("vesper_os/01_contracts/council.schema.json", names)
                 self.assertIn("vesper_os/01_contracts/protected_paths.schema.json", names)
@@ -74,13 +76,15 @@ class TestStdlibPackaging(unittest.TestCase):
                 self.assertTrue(all(n.startswith("vesper_os/") for n in pkg_files))
                 self.assertLess(len(pkg_files), 60)
 
-                # Include the release docs and v1.6.0 artifacts byte-exact, keeping unrelated docs assets out.
+                # Include the release docs and v1.7.0 artifacts byte-exact, keeping unrelated docs assets out.
                 for rel in (
                     "README.zh-CN.md",
                     "CHANGELOG.md",
                     "docs/HOOK_PROTOCOL.md",
+                    "03_guards/_redline_prompt_budget.py",
                     "03_guards/shim_generator.py",
                     "05_engines/rule_crystallizer.py",
+                    "05_engines/mutation_tester.py",
                     "01_contracts/rule_ledger.schema.json",
                     "06_playbooks/prompt_to_code_extraction.md",
                 ):
@@ -179,7 +183,7 @@ class TestStdlibPackaging(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(ver_proc.returncode, 0, msg=ver_proc.stderr)
-            self.assertEqual(ver_proc.stdout.strip(), "vesper 1.6.0")
+            self.assertEqual(ver_proc.stdout.strip(), "vesper 1.7.0")
 
             doc_proc = subprocess.run(
                 [str(vesper_bin), "doctor", "--json"],
@@ -223,6 +227,19 @@ class TestStdlibPackaging(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(rules_proc.returncode, 0, msg=rules_proc.stderr)
+
+            scan_proc = subprocess.run(
+                [str(vesper_bin), "rules", "scan", str(REPO_ROOT / "README.md"), "--json"],
+                cwd=str(tmp_path),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(scan_proc.returncode, 0, msg=scan_proc.stderr)
+            scan_data = json.loads(scan_proc.stdout)
+            self.assertTrue(scan_data["ok"])
+            self.assertGreater(scan_data["total_prompt_bytes"], 0)
 
         # Verify zero build/dist/*.egg-info residue in repository root
         for artifact_dir in ("build", "dist"):

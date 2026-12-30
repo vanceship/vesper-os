@@ -23,7 +23,7 @@
   18. `tournament`       - APFS CoW offline 2-write 2-oracle tournament arena (`run | immunity-list | immunity-add`)
   19. `evolve`           - Self-evolution guard & morning digest (`verify-receipt | check-diff | breaker-status | breaker-record | digest`)
   20. `install-shims`    - Generate fail-closed POSIX command shims routing PATH-resolved commands through `redline_guard.py`
-  21. `rules`            - Zero-LLM prompt-to-code rule ledger verification, drift gating, and line-slice hashing (`verify | gate | hash-slice`)
+  21. `rules`            - Zero-LLM prompt-to-code rule scanner, compiler, AST mutation gate, drift verifier, and savings reporter (`scan | compile | mutate | verify | gate | report | hash-slice`)
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 CORE_6_TABLES: Tuple[str, ...] = (
     "events",
@@ -79,6 +79,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "05_engines/jit_crystallizer.py",
             "05_engines/tournament_arena.py",
             "05_engines/rule_crystallizer.py",
+            "05_engines/mutation_tester.py",
             "06_playbooks/README.md",
             "06_playbooks/prompt_to_code_extraction.md",
         ),
@@ -96,6 +97,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "03_guards/_redline_ast.py",
             "03_guards/_redline_crypto.py",
             "03_guards/_redline_policy.py",
+            "03_guards/_redline_prompt_budget.py",
             "03_guards/shim_generator.py",
             "03_guards/redline_guard_hooks.json",
         ),
@@ -3057,6 +3059,63 @@ def cmd_rules(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         _emit_output(res, as_json=as_json, plain_text=plain)
         return 0 if res["ok"] else 1
 
+    if act == "scan":
+        res = rc_mod.scan_prompt_rules(args.prompt_file, args.repo)
+        plain = (
+            f"Scanned {res['prompt_file']} ({res['total_prompt_bytes']} B): "
+            f"{res['mechanical_clauses']} mechanical ({res['mechanical_bytes']} B reducible), "
+            f"{res['judgment_clauses']} judgment ({res['judgment_bytes']} B preserved)"
+        )
+        _emit_output(res, as_json=as_json, plain_text=plain)
+        return 0
+
+    if act == "compile":
+        spec_obj = json.loads(args.spec.read_text(encoding="utf-8"))
+        res = rc_mod.compile_rule_spec(
+            spec_obj,
+            rule_id=args.rule_id,
+            validator_out=args.validator_out,
+            test_out=args.test_out,
+            finding_out=args.finding_out,
+            repo_dir=args.repo,
+            source_file=args.source_file,
+            line_start=args.line_start,
+            line_end=args.line_end,
+            title=args.title,
+        )
+        plain = f"Compiled {res['rule_id']} ({res['kind']}) -> {res['validator_path']} + {res['test_path']}"
+        _emit_output(res, as_json=as_json, plain_text=plain)
+        return 0
+
+    if act == "mutate":
+        mt_mod = load_vesper_module("vesper_mutation_tester", "05_engines/mutation_tester.py")
+        res = mt_mod.run_ast_mutation_test(
+            args.validator,
+            args.tests,
+            args.repo,
+            min_score=args.min_score,
+            timeout_sec=args.timeout,
+        )
+        plain = (
+            f"Mutation Gate {res['status']}: score={res['mutation_score']:.2%} "
+            f"({res['killed']}/{res['total_mutants']} killed, min={res['min_score']:.2%})"
+        )
+        _emit_output(res, as_json=as_json, plain_text=plain)
+        return 0 if res["ok"] else 1
+
+    if act == "report":
+        res = rc_mod.report_ledger_savings(args.ledger, args.repo, baseline_bytes=args.baseline_bytes)
+        if not res.get("ok"):
+            _emit_output(res, as_json=as_json, plain_text=f"error: {res.get('error')}")
+            return 1
+        plain = (
+            f"Prompt Savings Report: saved={res['bytes_saved']} B "
+            f"(~{res['est_tokens_saved_per_turn']} tokens/turn, ~{res['est_tokens_saved_100_turns']} / 100 turns; "
+            f"method={res['estimate_method']})"
+        )
+        _emit_output(res, as_json=as_json, plain_text=plain)
+        return 0
+
     # gate
     ha_mod = load_vesper_module("vesper_heal_arbiter", "03_guards/heal_arbiter.py")
     if args.sandbox_no_net:
@@ -3083,6 +3142,8 @@ def cmd_rules(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         sandbox_fallback_policy=args.sandbox_fallback,
         unattended=unattended_opt,
         runner_adapter=runner,
+        run_mutation=not args.skip_mutation,
+        min_mutation_score=args.min_mutation_score,
     )
     _emit_output(res, as_json=as_json, plain_text=res["digest"]["markdown"])
     return 0 if res["ok"] else 1
@@ -3462,17 +3523,49 @@ def build_parser() -> argparse.ArgumentParser:
     # 21. rules
     p_rules = sub.add_parser(
         "rules",
-        help="Zero-LLM prompt-to-code rule ledger verification, drift gating, and line-slice hashing (verify | gate | hash-slice).",
+        help="Zero-LLM prompt-to-code rule scanner, compiler, AST mutation gate, verifier, and savings reporter (scan | compile | mutate | verify | gate | report | hash-slice).",
     )
     _attach_global_flags(p_rules, prefix="sub_")
     rules_sub = p_rules.add_subparsers(dest="rules_action", required=True)
+
+    p_rscan = rules_sub.add_parser("scan", help="Scan a Markdown prompt file and partition clauses into mechanical vs judgment rules.")
+    _attach_global_flags(p_rscan, prefix="leaf_")
+    p_rscan.add_argument("prompt_file", type=Path, help="Target Markdown prompt file to scan.")
+    p_rscan.add_argument("--repo", type=Path, default=None, help="Optional repository root for relative path reporting.")
+
+    p_rcomp = rules_sub.add_parser("compile", help="Compile a declarative mechanical rule_spec JSON into a stdlib validator and unittest suite.")
+    _attach_global_flags(p_rcomp, prefix="leaf_")
+    p_rcomp.add_argument("--spec", type=Path, required=True, help="Path to declarative rule_spec JSON file.")
+    p_rcomp.add_argument("--rule-id", type=str, required=True, help="Unique rule identifier.")
+    p_rcomp.add_argument("--validator-out", type=Path, required=True, help="Repo-relative output path for generated validator script.")
+    p_rcomp.add_argument("--test-out", type=Path, required=True, help="Repo-relative output path for generated unittest suite.")
+    p_rcomp.add_argument("--finding-out", type=Path, default=None, help="Optional repo-relative output path for generated finding.json.")
+    p_rcomp.add_argument("--source-file", type=str, default=None, help="Optional repo-relative source prompt file path.")
+    p_rcomp.add_argument("--line-start", type=int, default=1, help="1-based inclusive starting line in source file.")
+    p_rcomp.add_argument("--line-end", type=int, default=1, help="1-based inclusive ending line in source file.")
+    p_rcomp.add_argument("--title", type=str, default=None, help="Optional human-readable rule title.")
+    p_rcomp.add_argument("--repo", type=Path, default=Path("."), help="Target repository directory.")
+
+    p_rmut = rules_sub.add_parser("mutate", help="Run pure-stdlib AST hollow-validator lint and single-site mutation testing.")
+    _attach_global_flags(p_rmut, prefix="leaf_")
+    p_rmut.add_argument("--validator", type=Path, required=True, help="Repo-relative path to validator script.")
+    p_rmut.add_argument("--test", type=Path, action="append", required=True, dest="tests", help="Repo-relative test path (repeatable).")
+    p_rmut.add_argument("--min-score", type=float, default=0.80, help="Minimum mutation kill score in (0, 1.0] (default: 0.80).")
+    p_rmut.add_argument("--timeout", type=float, default=15.0, help="Per-mutant test timeout in seconds (default: 15.0).")
+    p_rmut.add_argument("--repo", type=Path, default=Path("."), help="Target repository directory.")
+
+    p_rrep = rules_sub.add_parser("report", help="Quantify prompt byte shrinkage and heuristic token savings from rule_ledger.json.")
+    _attach_global_flags(p_rrep, prefix="leaf_")
+    p_rrep.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
+    p_rrep.add_argument("--baseline-bytes", type=int, default=None, help="Optional pre-shrink prompt byte total.")
+    p_rrep.add_argument("--repo", type=Path, default=Path("."), help="Target repository directory.")
 
     p_rv = rules_sub.add_parser("verify", help="Verify rule_ledger.json schema, containment, and 1-byte source/validator drift.")
     _attach_global_flags(p_rv, prefix="leaf_")
     p_rv.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
     p_rv.add_argument("--repo", type=Path, default=Path("."), help="Target repository directory.")
 
-    p_rg = rules_sub.add_parser("gate", help="Verify rule ledger and gate codifiable findings with mandatory immutable test_paths.")
+    p_rg = rules_sub.add_parser("gate", help="Verify rule ledger, run AST mutation testing, and gate codifiable findings with mandatory immutable test_paths.")
     _attach_global_flags(p_rg, prefix="leaf_")
     p_rg.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
     p_rg.add_argument("--repo", type=Path, default=Path("."), help="Target repository directory.")
@@ -3497,6 +3590,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("auto", "seatbelt", "bwrap", "srt"),
         default="auto",
         help="Sandbox runner implementation (auto selects seatbelt on macOS, bwrap on Linux).",
+    )
+    p_rg.add_argument(
+        "--skip-mutation",
+        action="store_true",
+        default=False,
+        help="Skip AST mutation gate (legacy fast smoke checks only).",
+    )
+    p_rg.add_argument(
+        "--min-mutation-score",
+        type=float,
+        default=0.80,
+        help="Minimum AST mutation kill score in (0, 1.0] (default: 0.80).",
     )
 
     p_rh = rules_sub.add_parser("hash-slice", help="Compute deterministic UTF-8 LF-normalized SHA-256 of a 1-based inclusive line range.")

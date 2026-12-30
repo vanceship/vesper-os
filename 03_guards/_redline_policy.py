@@ -15,6 +15,12 @@ import stat
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 CUSTOM_POLICY_MAX_BYTES = 65536
+PROMPT_BUDGET_MIN_BYTES = 64
+PROMPT_BUDGET_MAX_BYTES = 1048576
+PROMPT_CLOSURE_BUDGET_MIN_BYTES = 128
+PROMPT_CLOSURE_BUDGET_MAX_BYTES = 4194304
+DEFAULT_PROMPT_BOUNCE_LIMIT = 2
+
 CUSTOM_POLICY_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "schema_version",
@@ -23,6 +29,12 @@ CUSTOM_POLICY_ALLOWED_KEYS: frozenset[str] = frozenset(
         "protected_dir_segments",
         "protected_globs",
         "guarded_script_patterns",
+        "prompt_budgets",
+        "prompt_closure_budget",
+        "prompt_closure_files",
+        "rule_ledger_path",
+        "prompt_bounce_limit",
+        "prompt_bounce_state_path",
     }
 )
 
@@ -102,6 +114,12 @@ def load_custom_protected_policy(
     dir_segments: set[str] = set()
     globs: list[str] = []
     guarded_scripts: list[str] = []
+    prompt_budgets: dict[str, int] = {}
+    prompt_closure_budget: Optional[int] = None
+    prompt_closure_files: list[str] = []
+    rule_ledger_path: Optional[str] = None
+    prompt_bounce_limit: Optional[int] = None
+    prompt_bounce_state_path: Optional[str] = None
     seen_files: set[str] = set()
 
     for raw_cand in candidates:
@@ -167,12 +185,68 @@ def load_custom_protected_policy(
             "protected_dir_segments",
             "protected_globs",
             "guarded_script_patterns",
+            "prompt_closure_files",
         ):
             if field_name not in data:
                 continue
             val = data[field_name]
             if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() and "\x00" not in x for x in val):
                 return None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field {field_name!r} must be an array of non-empty strings."
+
+        if "prompt_budgets" in data:
+            pb = data["prompt_budgets"]
+            if not isinstance(pb, dict):
+                return None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'prompt_budgets' must be a JSON object."
+            for pb_k, pb_v in pb.items():
+                if not isinstance(pb_k, str) or not pb_k.strip() or "\x00" in pb_k:
+                    return None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy 'prompt_budgets' keys must be non-empty strings without null bytes."
+                if isinstance(pb_v, bool) or not isinstance(pb_v, int) or not (PROMPT_BUDGET_MIN_BYTES <= pb_v <= PROMPT_BUDGET_MAX_BYTES):
+                    return None, (
+                        f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy 'prompt_budgets[{pb_k!r}]' must be an integer "
+                        f"between {PROMPT_BUDGET_MIN_BYTES} and {PROMPT_BUDGET_MAX_BYTES}."
+                    )
+                norm_k = pb_k.strip().replace("\\", "/")
+                while norm_k.startswith("./"):
+                    norm_k = norm_k[2:]
+                if not norm_k:
+                    return None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy 'prompt_budgets' contains empty normalized key."
+                norm_k_low = norm_k.lower()
+                if norm_k_low in prompt_budgets:
+                    prompt_budgets[norm_k_low] = min(prompt_budgets[norm_k_low], pb_v)
+                else:
+                    prompt_budgets[norm_k_low] = pb_v
+
+        if "prompt_closure_budget" in data:
+            pcb = data["prompt_closure_budget"]
+            if isinstance(pcb, bool) or not isinstance(pcb, int) or not (PROMPT_CLOSURE_BUDGET_MIN_BYTES <= pcb <= PROMPT_CLOSURE_BUDGET_MAX_BYTES):
+                return None, (
+                    f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'prompt_closure_budget' must be an integer "
+                    f"between {PROMPT_CLOSURE_BUDGET_MIN_BYTES} and {PROMPT_CLOSURE_BUDGET_MAX_BYTES}."
+                )
+            prompt_closure_budget = pcb if prompt_closure_budget is None else min(prompt_closure_budget, pcb)
+
+        if "rule_ledger_path" in data:
+            rlp = data["rule_ledger_path"]
+            if not isinstance(rlp, str) or not rlp.strip() or "\x00" in rlp:
+                return None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'rule_ledger_path' must be a non-empty string."
+            if rule_ledger_path is None:
+                rule_ledger_path = rlp.strip()
+
+        if "prompt_bounce_limit" in data:
+            pbl = data["prompt_bounce_limit"]
+            if isinstance(pbl, bool) or not isinstance(pbl, int) or pbl < 1:
+                return None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'prompt_bounce_limit' must be an integer >= 1."
+            prompt_bounce_limit = pbl if prompt_bounce_limit is None else min(prompt_bounce_limit, pbl)
+
+        if "prompt_bounce_state_path" in data:
+            pbsp = data["prompt_bounce_state_path"]
+            if not isinstance(pbsp, str) or not pbsp.strip() or "\x00" in pbsp:
+                return None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'prompt_bounce_state_path' must be a non-empty string."
+            if prompt_bounce_state_path is None:
+                prompt_bounce_state_path = pbsp.strip()
+            for form in _norm_policy_forms(pbsp.strip(), cwd_norm_fwd, cwd_real_fwd):
+                if form is not None:
+                    self_paths.add(form)
 
         for form in _norm_policy_forms(cand_path, cwd_norm_fwd, cwd_real_fwd):
             if form is not None:
@@ -195,6 +269,20 @@ def load_custom_protected_policy(
         for entry in data.get("guarded_script_patterns", ()):
             guarded_scripts.append(entry.strip().replace("\\", "/").lower())
 
+        for entry in data.get("prompt_closure_files", ()):
+            cleaned_cf = entry.strip().replace("\\", "/")
+            while cleaned_cf.startswith("./"):
+                cleaned_cf = cleaned_cf[2:]
+            if cleaned_cf:
+                prompt_closure_files.append(cleaned_cf)
+
+    has_prompt_budget_policy = bool(prompt_budgets or prompt_closure_budget is not None)
+    if has_prompt_budget_policy and cwd_norm_fwd is not None and prompt_bounce_state_path is None:
+        default_bounce = os.path.join(cwd_norm_fwd, ".vesper", "prompt_bounce_state.json")
+        for form in _norm_policy_forms(default_bounce, cwd_norm_fwd, cwd_real_fwd):
+            if form is not None:
+                self_paths.add(form)
+
     return {
         "cwd_norm_fwd": cwd_norm_fwd,
         "cwd_real_fwd": cwd_real_fwd,
@@ -204,6 +292,13 @@ def load_custom_protected_policy(
         "dir_segments": frozenset(dir_segments),
         "globs": tuple(globs),
         "guarded_script_patterns": tuple(guarded_scripts),
+        "prompt_budgets": prompt_budgets,
+        "prompt_closure_budget": prompt_closure_budget,
+        "prompt_closure_files": tuple(prompt_closure_files),
+        "rule_ledger_path": rule_ledger_path,
+        "prompt_bounce_limit": DEFAULT_PROMPT_BOUNCE_LIMIT if prompt_bounce_limit is None else prompt_bounce_limit,
+        "prompt_bounce_state_path": prompt_bounce_state_path,
+        "has_prompt_budget_policy": has_prompt_budget_policy,
     }, None
 
 

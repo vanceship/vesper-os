@@ -204,6 +204,10 @@ def _load_policy():
     return _load_sibling("vesper_redline_policy", "_redline_policy.py")
 
 
+def _load_prompt_budget():
+    return _load_sibling("vesper_redline_prompt_budget", "_redline_prompt_budget.py")
+
+
 def _load_triage():
     return _load_sibling("vesper_escalation_triage", "escalation_triage.py")
 
@@ -332,16 +336,17 @@ def _has_custom_protected_policy(payload: dict, cwd: str | None) -> bool:
 
 def _resolve_protected_path_policy(payload: dict, cwd: str | None):
     if not _has_custom_protected_policy(payload, cwd):
-        return _is_protected_constitution_path, None, None
+        return _is_protected_constitution_path, None, None, None
     pol_mod = _load_policy()
     custom_policy, err = pol_mod.load_custom_protected_policy(payload, cwd)
     if err is not None:
-        return _is_protected_constitution_path, None, err
+        return _is_protected_constitution_path, None, None, err
     if custom_policy is None:
-        return _is_protected_constitution_path, None, None
+        return _is_protected_constitution_path, None, None, None
     return (
         pol_mod.make_protected_path_matcher(custom_policy, _is_protected_constitution_path),
         pol_mod.make_guarded_script_matcher(custom_policy),
+        custom_policy,
         None,
     )
 
@@ -509,7 +514,7 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
     path_values = [args[pk] for pk in ("Path", "TargetFile", "AbsolutePath", "SearchPath", "SearchDirectory", "path") if isinstance(args.get(pk), str)]
     content_text = next((args[ck] for ck in ("Content", "Replacement", "content") if isinstance(args.get(ck), str)), None)
 
-    is_protected_fn, is_guarded_script_fn, custom_policy_err = _resolve_protected_path_policy(payload, cwd)
+    is_protected_fn, is_guarded_script_fn, custom_policy, custom_policy_err = _resolve_protected_path_policy(payload, cwd)
 
     sem_g1: str | None = None
     sem_g3: str | None = None
@@ -569,6 +574,29 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
     # G6: Protected constitution & custom rule path mutation -> deny unless cryptographically unlocked
     if custom_policy_err is not None and (tool_lower in WRITE_TOOL_NAMES or is_shell):
         return {"decision": "deny", "reason": custom_policy_err}
+
+    # G5b: Prompt-Budget Closure Ratchet & Rule Conservation Lock (lazy-loaded only when configured)
+    pb_reset_cb = None
+    if (
+        custom_policy is not None
+        and custom_policy.get("has_prompt_budget_policy")
+        and (tool_lower in WRITE_TOOL_NAMES or is_shell)
+    ):
+        pb_denial, pb_reset_cb = _load_prompt_budget().evaluate_prompt_budget_gate(
+            tool_lower=tool_lower,
+            args=args,
+            path_values=path_values,
+            is_shell=is_shell,
+            cmd_text=cmd_text,
+            cwd=cwd,
+            payload=payload,
+            custom_policy=custom_policy,
+            now_ts=_now_ts(now),
+            load_ast_fn=_load_ast,
+            load_crypto_fn=_load_crypto,
+        )
+        if pb_denial is not None:
+            return pb_denial
 
     protected_hits: list[str] = []
     if tool_lower in WRITE_TOOL_NAMES:
@@ -705,8 +733,12 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
             eff_cmd, sp = g5
             reasons.append(f"[G5:AUTO_SPILL_OVERWRITE] Wrapped long output to {sp}")
         if eff_cmd != cmd_text:
+            if pb_reset_cb is not None:
+                pb_reset_cb()
             return {"decision": "allow", "reason": "; ".join(reasons), "overwrite": {cmd_key: eff_cmd}}
 
+    if pb_reset_cb is not None:
+        pb_reset_cb()
     return {"decision": "allow"}
 
 
