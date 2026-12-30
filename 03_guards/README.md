@@ -1,11 +1,18 @@
-# 03_guards｜加速自愈与确定性门禁层（Phase 1 核心）
+# 03_guards — Safety Guardrails & Deterministic Verification
 
-本目录包含 VesperOS Phase 1 落地的三大纯标准库硬核安全与自愈模块：
+This directory contains the 5 pure-stdlib guardrail and verification modules that form VesperOS's deterministic defense perimeter:
 
-1. **`privacy_lint.py`｜首日零隐私扫描门禁**
-   - 拦截个人真实绝对路径模式（macOS `/Users/<name>/`、外置卷 `/Volumes/<volume>/`、Linux `/home/<name>/`、Windows `C:\Users\<name>\`）、常见 API Key/Token/私钥头正则，并支持外部明文词表（`--blocklist-file`）与零明文入仓的 SHA-256 哈希词表（`--blocklist-sha256`）。
-2. **`heal_arbiter.py`｜建设性自愈四关仲裁器**
-   - 践行「不带补丁的问题不算问题」：在一次性隔离 `git worktree` 中依次执行 **关 1 原版必红 → 关 2 补丁必绿 → 关 3 全量回归绿 → 关 4 反向撤回必复警**，彻底杜绝无复现嘴炮与假绿作弊补丁。
-3. **`undo_journal.py`｜瞬时撤回日志与确定性授权信封**
-   - `UndoJournal`：优先使用 macOS APFS `cp -c`（`clonefile`）实现 10 分钟 TTL 零拷贝快照与 SHA-256 原子恢复；`expire()` 硬断言绝不触碰原业务路径。
-   - `MandateEnvelope`：硬编码不可移除的红灯 5 线黑名单与受保护目标守卫，支持 `kill_all` 急停与 `(action, target, sha256(content_bytes))` 字节级精确核验。
+1. **`redline_guard.py`** (with reference template `redline_guard_hooks.json`)
+   - Enforces G1–G7 lifecycle boundaries plus a `Stop` anti-hand-off hook across **Antigravity** and **Claude Code Hooks** via `HookProtocolAdapter`.
+   - Uses `shlex` tokenization and Python `ast` static inspection to block obfuscated shell commands and inline `python -c` bypasses (such as quote splitting, flag splitting, `git -C/-c push`, and `find -delete/-exec`).
+   - Enforces fail-closed cryptographic verification (`ssh-ed25519` or `hmac-sha256` with nonce binding) for G6 protected-path unlock envelopes, with zero hardcoded private model defaults (`VESPER_CODEX_MODEL`).
+2. **`heal_arbiter.py`**
+   - Runs 4-gate constructive verification inside a disposable `git worktree`: **Gate 1 (base must fail) -> Gate 2 (patch must pass) -> Gate 3 (regression must pass) -> Gate 4 (revert must re-fail)**.
+   - Auto-probes macOS Seatbelt no-network + credential-directory write-deny sandboxing by default (`--sandbox-no-net` enforces strict fail-closed denial; `--allow-network` explicitly opts out).
+3. **`undo_journal.py`**
+   - **`UndoJournal`**: Takes 10-minute TTL instant snapshots via macOS APFS `cp -c` (`clonefile`, with cross-volume `copy2` fallback) and performs SHA-256-verified atomic restores; `expire()` strictly removes snapshots without touching original target files.
+   - **`MandateEnvelope`**: Hardcodes the 5 red-light blocklist boundaries and protected-target rules, supporting `kill_all` emergency stops and byte-exact `(action, target, content_sha256)` verification.
+4. **`escalation_triage.py`**
+   - Implements the G7 human-attention firewall: intercepts routine self-healing escalations from worker agents, routes them to coordinator handling, and logs sanitized JSONL audit trails while passing genuine tagged red-light escalations.
+5. **`privacy_lint.py`**
+   - Day-0 zero-privacy scan gate blocking personal absolute path patterns (`/Users/<name>/`, `/Volumes/<vol>/`, `/home/<name>/`, `C:\Users\<name>\`), common API key/token/private-key headers, and optional external plaintext (`--blocklist-file`) or SHA-256 (`--blocklist-sha256`) blocklists.

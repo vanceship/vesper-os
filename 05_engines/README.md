@@ -1,13 +1,15 @@
-# 05_engines｜执行与记忆引擎层（Engines）
+# 05_engines — Local Recall & Multi-Lane Racing (Experimental / Personal-Lab)
 
-本层以 100% Python 标准库落地 2 个引擎模块：
+> **Status: Experimental / Personal-Lab Extension.** These modules are optional lab engines and are not required to use VesperOS's core safety guardrails or event kernel.
 
-1. **`knowledge_graph.py`**：基于 SQLite FTS5 的轻量本地 Markdown 知识原子索引与 1 跳图谱召回引擎，支持增量扫描与严格 UTF-8 字节预算（默认 `<= 600 B`）裁剪，并基于任务结果回写命中权重。
-2. **`nightwatch_racer.py`**：5 路盲赛马（4 路候选 + 1 路必选对抗毒丸金丝雀）与唯一推荐裁决引擎。
-   - 支持子进程 `command` 赛道，在 `parallel=True` 下通过 `concurrent.futures.ProcessPoolExecutor` 真多进程并行隔离执行（每路独占独立临时目录与超时控制）；
-   - 传入不可 pickle 的闭包/`lambda` 时平滑降级为串行执行并在 `summary_json` 如实标注 `execution_mode: "inprocess_fallback"`；
-   - 内置周额度 10% 熔断与连续 7 日采纳率 `< 40%` 自动降频。
+This directory contains 2 pure-stdlib engine modules:
 
-## 诚实边界
-- `knowledge_graph.py` 为**SQLite FTS5 轻量本地关键词/二字切片索引与 1 跳关系召回**，非向量数据库或大规模图数据库；
-- 持久化多车道工作流引擎（如 `dbos-transact-py`、`jj-vcs/jj`）尚未接入生产路径。
+1. **`knowledge_graph.py`**: Lightweight SQLite FTS5 local Markdown knowledge-atom index and 1-hop relation recall engine with incremental scanning, strict UTF-8 byte-budget trimming (default `<= 600 B`), and outcome-based weight updates.
+2. **`nightwatch_racer.py`**: 5-lane blind-race runner (4 candidate lanes + 1 mandatory adversarial canary) with single-winner arbitration, weekly 10% budget circuit breaking, and 7-day `< 40%` adoption throttling.
+   - Subprocess `command` lanes run with real `concurrent.futures.ProcessPoolExecutor` isolation in `parallel=True` mode, providing isolated per-lane temporary directories and per-lane `SIGKILL` timeout/crash isolation.
+   - Legacy unpicklable Python closures or `lambda` callables fall back to serial execution and explicitly record `execution_mode: "inprocess_fallback"` in `summary_json`.
+
+## Honest Boundaries
+
+- `knowledge_graph.py` is a **lightweight SQLite FTS5 keyword/bigram index with 1-hop recall**, not a vector embedding store or full graph database.
+- Durable external workflow runtimes (such as `dbos-transact-py` or `jj-vcs/jj`) are not integrated into the production path.

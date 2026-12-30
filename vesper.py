@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""VesperOS（夜航）统一总入口 CLI (`vesper.py`)。
+"""VesperOS unified CLI entry point (`vesper.py`).
 
-100% Python 纯标准库实现，内置独立动态模块加载器（不依赖 `tests/`），
-统一串联五层架构的全部核心能力：
-  1. `status`          — 5 层模块齐备度、`brain.db` 6 表行数、活跃撤回快照数、`kill_all` 状态、`privacy_lint` 结论
-  2. `init-db`         — 幂等初始化 SQLite WAL `brain.db`
-  3. `index-atoms`     — 只读增量索引 Markdown 知识原子目录
-  4. `intent`          — 编译口语意图胶囊 → 召回 Top 3 原子(<=600B) → 写合同与注意力账 → 输出 7 行唯一决策卡(可选 `/usr/bin/say` 语音)
-  5. `undo`            — 瞬时撤回日志 `snapshot | restore | list | expire`
-  6. `arbitrate`       — 四关建设性自愈隔离 `git worktree` 裁决器
-  7. `nightwatch-demo` — 串联全 5 层跑通完整合成端到端夜航闭环（含每步毫秒级耗时与全绿总览 JSON）
-  8. `doctor`          — 一键健康自检（`privacy_lint` + FTS5 + `redline_guard` 离线攻防自检 + `escalation_triage` + V1.2 `constitution_compiler`/`fast_scan_cache`/`event_kernel` 自检 + 适配器探测）
-  9. `privacy-lint`    — 首日零隐私扫描门禁
-  10. `triage`         — G7 人类注意力防火墙分流判定与脱敏审计账本 24h 汇总
-  11. `compile-rules`  — 单源 JSON 宪法编译多端极薄规则壳与多角色身份卡（支持 `--dry-run` / `--verify` 1 字节漂移拦截）
-  12. `scan-cache-bench` — SQLite WAL 内容寻址增量扫描缓存 1,000 文件冷热交错压测
-  13. `event-tick`     — 零 LLM 空转统一事件调度内核单次脉冲（冷却/去重/聚合/<=500 B 精炼唤醒）
+100% Python stdlib implementation with a standalone dynamic module loader
+(zero `tests/` dependencies), providing a single CLI across all layers:
+  1.  `status`           - 5-layer module readiness, `brain.db` 6-table counts, active undo snapshots, `kill_all` state, and `privacy_lint` status
+  2.  `init-db`          - Idempotently initialize SQLite WAL `brain.db`
+  3.  `index-atoms`      - Incrementally index a local Markdown atoms directory (read-only)
+  4.  `intent`           - Compile an intent capsule, recall top-3 atoms (<=600 B), record contract/attention entries, and render a 7-line decision card
+  5.  `undo`             - 10-minute instant rollback journal (`snapshot | restore | list | expire`)
+  6.  `arbitrate`        - 4-gate isolated `git worktree` constructive self-healing arbiter
+  7.  `nightwatch-demo`  - Synthetic end-to-end 5-layer walkthrough with per-step timings and offline HTML cockpit
+  8.  `doctor`           - One-shot health check (`privacy_lint`, SQLite FTS5, `redline_guard`, `escalation_triage`, kernel engines, and adapter probes)
+  9.  `privacy-lint`     - Day-0 zero-privacy scan gate
+  10. `triage`           - G7 human-attention firewall routing and 24h sanitized audit summary
+  11. `compile-rules`    - Compile thin multi-client rule shells & role cards from single-source JSON, or verify 1-byte drift
+  12. `scan-cache-bench` - Run the SQLite WAL content-addressed incremental scan cache 1,000-file benchmark
+  13. `event-tick`       - Run a single zero-LLM-idle event kernel tick (cooldown, dedupe, batching, <=500 B wake payload)
+  14. `sign-envelope`    - Offline cryptographic signing for G6 unlock envelopes (`hmac-sha256` / `ssh-ed25519`)
+  15. `install-hooks`    - Generate or safely merge Antigravity / Claude Code red-line hook configurations
+  16. `emit-timer`       - Render `launchd` (`.plist`) or `systemd` (`.service` + `.timer`) zero-idle scheduler templates
 """
 
 from __future__ import annotations
@@ -54,7 +57,7 @@ CORE_6_TABLES: Tuple[str, ...] = (
 LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     (
         "L1_cockpit",
-        "指挥层 (Cockpit)",
+        "Cockpit (Experimental)",
         (
             "04_cockpit/intent_compiler.py",
             "04_cockpit/decision_card.py",
@@ -63,7 +66,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ),
     (
         "L2_isolated_lanes",
-        "隔离车道与引擎层 (Isolated Lanes & Engines)",
+        "Isolated Lanes & Engines (Experimental)",
         (
             "05_engines/knowledge_graph.py",
             "05_engines/nightwatch_racer.py",
@@ -72,7 +75,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ),
     (
         "L3_self_healing_guards",
-        "加速自愈护栏层 (Self-Healing Guards)",
+        "Safety Guardrails & Arbitration",
         (
             "03_guards/privacy_lint.py",
             "03_guards/heal_arbiter.py",
@@ -84,7 +87,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ),
     (
         "L4_event_bus_contracts",
-        "单库事件总线与契约层 (Event Bus & Contracts)",
+        "Event Kernel & Contracts",
         (
             "01_contracts/envelope.schema.json",
             "01_contracts/finding.schema.json",
@@ -101,7 +104,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ),
     (
         "L5_physical_constitution",
-        "物理安全宪法层 (Physical Constitution)",
+        "Dual-Layer Red-Line Rule Source",
         (
             "00_constitution/redlines.json",
         ),
@@ -2717,7 +2720,7 @@ def _attach_global_flags(parser: argparse.ArgumentParser, prefix: str) -> None:
 
 
 class _ArgumentError(ValueError):
-    """保留出错解析器，供 CLI 输出普通用法或 JSON 错误。"""
+    """Preserve the failing parser so the CLI can emit plain usage or structured JSON errors."""
 
     def __init__(self, parser: argparse.ArgumentParser, message: str):
         super().__init__(message)
@@ -2732,162 +2735,162 @@ class _ArgumentParser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     parser = _ArgumentParser(
         prog="vesper.py",
-        description="VesperOS（夜航）五层自治内核统一总入口 CLI（100% Python 纯标准库）。",
+        description="VesperOS: host-agnostic, zero-dependency safety guardrail, 4-gate verification, and zero-idle event exoskeleton CLI (100% Python stdlib).",
     )
     _attach_global_flags(parser, prefix="root_")
 
     sub = parser.add_subparsers(dest="subcmd", required=True)
 
     # 1. status
-    p_status = sub.add_parser("status", help="报告 5 层模块齐备度、brain.db 6 表行数、撤回快照数、急停与隐私结论。")
+    p_status = sub.add_parser("status", help="Report 5-layer module readiness, brain.db 6-table counts, active undo snapshots, kill_all state, and privacy_lint result.")
     _attach_global_flags(p_status, prefix="sub_")
 
     # 2. init-db
-    p_init = sub.add_parser("init-db", help="幂等初始化 SQLite WAL brain.db。")
+    p_init = sub.add_parser("init-db", help="Idempotently initialize SQLite WAL brain.db.")
     _attach_global_flags(p_init, prefix="sub_")
-    p_init.add_argument("--db", type=Path, default=None, help="可选自定义 brain.db 文件路径。")
+    p_init.add_argument("--db", type=Path, default=None, help="Optional custom path for brain.db.")
 
     # 3. index-atoms
-    p_idx = sub.add_parser("index-atoms", help="只读增量索引 Markdown 知识原子目录。")
+    p_idx = sub.add_parser("index-atoms", help="Incrementally index a Markdown knowledge atoms directory (read-only).")
     _attach_global_flags(p_idx, prefix="sub_")
-    p_idx.add_argument("--dir", type=Path, required=True, help="只读扫描的 Markdown 知识原子根目录。")
-    p_idx.add_argument("--db", type=Path, default=None, help="可选自定义目标 brain.db 路径。")
-    p_idx.add_argument("--no-prune", action="store_true", help="保留库中已不在目标目录中的历史条目。")
+    p_idx.add_argument("--dir", type=Path, required=True, help="Root directory of Markdown knowledge atoms to scan read-only.")
+    p_idx.add_argument("--db", type=Path, default=None, help="Optional custom target brain.db path.")
+    p_idx.add_argument("--no-prune", action="store_true", help="Keep historical database entries that are no longer present in the target directory.")
 
     # 4. intent
-    p_intent = sub.add_parser("intent", help="编译一句话意图胶囊、召回 Top 3 原子并输出 7 行唯一决策卡。")
+    p_intent = sub.add_parser("intent", help="Compile an intent capsule, recall top-3 atoms (<=600 B), and render a 7-line decision card.")
     _attach_global_flags(p_intent, prefix="sub_")
-    p_intent.add_argument("utterance", type=str, help="自然语言口语指令（支持单句多件连说）。")
-    p_intent.add_argument("--speak", action="store_true", help="调用 /usr/bin/say 合成 .aiff 语音播报。")
-    p_intent.add_argument("--audio-out", type=Path, default=None, help="指定输出 .aiff 音频路径。")
+    p_intent.add_argument("utterance", type=str, help="Natural-language command text (supports multi-action utterances).")
+    p_intent.add_argument("--speak", action="store_true", help="Synthesize an offline .aiff audio briefing via /usr/bin/say (macOS).")
+    p_intent.add_argument("--audio-out", type=Path, default=None, help="Target output path for the .aiff audio briefing.")
 
     # 5. undo
-    p_undo = sub.add_parser("undo", help="10 分钟瞬时撤回日志操作（snapshot | restore | list | expire）。")
+    p_undo = sub.add_parser("undo", help="10-minute instant rollback journal operations (snapshot | restore | list | expire).")
     _attach_global_flags(p_undo, prefix="sub_")
-    p_undo.add_argument("--journal", type=Path, default=None, help="可选自定义撤回日志目录。")
+    p_undo.add_argument("--journal", type=Path, default=None, help="Optional custom undo journal directory.")
     undo_sub = p_undo.add_subparsers(dest="undo_action", required=True)
 
-    p_u_snap = undo_sub.add_parser("snapshot", help="对目标文件建立瞬时写时复制快照。")
+    p_u_snap = undo_sub.add_parser("snapshot", help="Create an instant copy-on-write snapshot of a target file.")
     _attach_global_flags(p_u_snap, prefix="leaf_")
-    p_u_snap.add_argument("target_pos", nargs="?", default=None, help="目标文件路径（位置参数）。")
-    p_u_snap.add_argument("--target", type=Path, default=None, help="目标文件路径。")
-    p_u_snap.add_argument("--ttl", type=float, default=600.0, help="快照有效秒数（默认 600s）。")
-    p_u_snap.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="可选自定义撤回日志目录。")
+    p_u_snap.add_argument("target_pos", nargs="?", default=None, help="Target file path (positional).")
+    p_u_snap.add_argument("--target", type=Path, default=None, help="Target file path.")
+    p_u_snap.add_argument("--ttl", type=float, default=600.0, help="Snapshot TTL in seconds (default: 600).")
+    p_u_snap.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="Optional custom undo journal directory.")
 
-    p_u_rest = undo_sub.add_parser("restore", help="按 action_id 原子还原文件并校验 SHA-256。")
+    p_u_rest = undo_sub.add_parser("restore", help="Atomically restore a file by action_id with SHA-256 verification.")
     _attach_global_flags(p_u_rest, prefix="leaf_")
-    p_u_rest.add_argument("action_id_pos", nargs="?", default=None, help="快照 action_id（位置参数）。")
-    p_u_rest.add_argument("--action-id", type=str, default=None, help="快照 action_id。")
-    p_u_rest.add_argument("--force", action="store_true", help="允许强制恢复已过期的快照。")
-    p_u_rest.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="可选自定义撤回日志目录。")
+    p_u_rest.add_argument("action_id_pos", nargs="?", default=None, help="Snapshot action_id (positional).")
+    p_u_rest.add_argument("--action-id", type=str, default=None, help="Snapshot action_id.")
+    p_u_rest.add_argument("--force", action="store_true", help="Allow restoring an expired snapshot.")
+    p_u_rest.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="Optional custom undo journal directory.")
 
-    p_u_list = undo_sub.add_parser("list", help="列出当前撤回日志中的所有快照。")
+    p_u_list = undo_sub.add_parser("list", help="List all snapshots in the undo journal.")
     _attach_global_flags(p_u_list, prefix="leaf_")
-    p_u_list.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="可选自定义撤回日志目录。")
+    p_u_list.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="Optional custom undo journal directory.")
 
-    p_u_exp = undo_sub.add_parser("expire", help="安全清理已过期的克隆快照副本（绝不触碰原文件）。")
+    p_u_exp = undo_sub.add_parser("expire", help="Clean up expired snapshot clones without touching original files.")
     _attach_global_flags(p_u_exp, prefix="leaf_")
-    p_u_exp.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="可选自定义撤回日志目录。")
+    p_u_exp.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="Optional custom undo journal directory.")
 
     # 6. arbitrate
-    p_arb = sub.add_parser("arbitrate", help="运行四关建设性自愈隔离 git worktree 仲裁器。")
+    p_arb = sub.add_parser("arbitrate", help="Run the 4-gate constructive self-healing isolated git worktree arbiter.")
     _attach_global_flags(p_arb, prefix="sub_")
-    p_arb.add_argument("--repo", type=Path, default=Path("."), help="目标 Git 仓库路径。")
-    p_arb.add_argument("--finding", type=str, required=True, help="finding.json 文件路径或内联 JSON 字符串。")
-    p_arb.add_argument("--base-ref", type=str, default="HEAD", help="基准 Git 引用（默认 HEAD）。")
+    p_arb.add_argument("--repo", type=Path, default=Path("."), help="Target Git repository path.")
+    p_arb.add_argument("--finding", type=str, required=True, help="Path to a finding.json file or an inline JSON string.")
+    p_arb.add_argument("--base-ref", type=str, default="HEAD", help="Baseline Git ref (default: HEAD).")
     arb_net = p_arb.add_mutually_exclusive_group()
-    arb_net.add_argument("--sandbox-no-net", action="store_true", default=False, help="强制启用断网沙盒（宿主不支持时 fail-closed 报错）。")
-    arb_net.add_argument("--allow-network", action="store_true", default=False, help="显式豁免默认断网沙盒，允许门禁命令访问网络。")
+    arb_net.add_argument("--sandbox-no-net", action="store_true", default=False, help="Require no-network sandboxing (fail-closed if unsupported on host).")
+    arb_net.add_argument("--allow-network", action="store_true", default=False, help="Explicitly opt out of default no-network sandboxing and allow network access.")
 
     # 7. nightwatch-demo
-    p_demo = sub.add_parser("nightwatch-demo", help="串联全 5 层跑通完整合成端到端夜航闭环演练。")
+    p_demo = sub.add_parser("nightwatch-demo", help="Run a synthetic end-to-end 5-layer walkthrough and generate an offline cockpit HTML page.")
     _attach_global_flags(p_demo, prefix="sub_")
-    p_demo.add_argument("--out", type=Path, required=True, help="演练产物输出目录。")
-    p_demo.add_argument("--no-audio", action="store_true", help="跳过真实 /usr/bin/say 音频文件写入。")
+    p_demo.add_argument("--out", type=Path, required=True, help="Output directory for demo artifacts.")
+    p_demo.add_argument("--no-audio", action="store_true", help="Skip /usr/bin/say audio file generation.")
 
     # 8. doctor
-    p_doc = sub.add_parser("doctor", help="一键健康自检（隐私门禁 + FTS5 + 红线拦截自检 + 适配器探测）。")
+    p_doc = sub.add_parser("doctor", help="Run one-shot health checks (privacy lint, FTS5, redline guard self-tests, kernel engines, and adapter probes).")
     _attach_global_flags(p_doc, prefix="sub_")
 
     # 9. privacy-lint
-    p_priv = sub.add_parser("privacy-lint", help="运行首日零隐私扫描门禁。")
+    p_priv = sub.add_parser("privacy-lint", help="Run the Day-0 zero-privacy scan gate.")
     _attach_global_flags(p_priv, prefix="sub_")
-    p_priv.add_argument("--root", type=Path, default=None, help="扫描目标目录或文件（默认当前代码仓根目录）。")
-    p_priv.add_argument("--blocklist-file", type=Path, action="append", default=[], help="外部明文敏感词表文件。")
-    p_priv.add_argument("--blocklist-sha256", type=str, action="append", default=[], help="外部 SHA-256 词表 JSON 路径或内联 JSON。")
+    p_priv.add_argument("--root", type=Path, default=None, help="Target directory or file to scan (default: repository root).")
+    p_priv.add_argument("--blocklist-file", type=Path, action="append", default=[], help="External plaintext sensitive-term blocklist file.")
+    p_priv.add_argument("--blocklist-sha256", type=str, action="append", default=[], help="External SHA-256 blocklist JSON path or inline JSON.")
 
     # 10. triage
-    p_triage = sub.add_parser("triage", help="G7 人类注意力防火墙：分流判定非红灯上报并汇总脱敏审计账本。")
+    p_triage = sub.add_parser("triage", help="G7 human-attention firewall: classify non-redline escalations and summarize sanitized audit logs.")
     _attach_global_flags(p_triage, prefix="sub_")
-    p_triage.add_argument("--text", type=str, default=None, help="待分流判定的上报文本内容。")
-    p_triage.add_argument("--role", type=str, default="worker", help="调用方角色（默认 worker；coordinator/reviewer 豁免）。")
-    p_triage.add_argument("--policy", type=Path, default=None, help="可选外挂 JSON 策略文件路径（坏文件 fail-closed）。")
-    p_triage.add_argument("--audit-log", type=Path, default=None, help="可选脱敏 JSONL 审计账本写入路径。")
+    p_triage.add_argument("--text", type=str, default=None, help="Escalation text to classify.")
+    p_triage.add_argument("--role", type=str, default="worker", help="Caller role (default: worker; coordinator/reviewer are exempt).")
+    p_triage.add_argument("--policy", type=Path, default=None, help="Optional external JSON policy file (fail-closed on malformed files).")
+    p_triage.add_argument("--audit-log", type=Path, default=None, help="Optional output path for the sanitized JSONL audit log.")
     p_triage.add_argument(
         "--audit-summary",
         nargs="?",
         const="__DEFAULT__",
         default=None,
-        help="汇总脱敏 JSONL 审计账本（可传文件路径，省略路径时默认读取 state-dir/triage_audit.jsonl）。",
+        help="Summarize a sanitized JSONL audit log (pass a file path, or omit to read state-dir/triage_audit.jsonl).",
     )
-    p_triage.add_argument("--since-hours", type=float, default=24.0, help="审计汇总时间窗口小时数（默认 24）。")
+    p_triage.add_argument("--since-hours", type=float, default=24.0, help="Audit summary lookback window in hours (default: 24).")
 
     # 11. compile-rules
-    p_comp = sub.add_parser("compile-rules", help="单源 JSON 宪法编译多端极薄规则壳与身份卡，或验证 1 字节漂移。")
+    p_comp = sub.add_parser("compile-rules", help="Compile thin multi-client rule shells and role cards from single-source JSON, or verify 1-byte drift.")
     _attach_global_flags(p_comp, prefix="sub_")
-    p_comp.add_argument("--source", type=Path, default=None, help="单源 JSON 宪法文件路径。")
-    p_comp.add_argument("--sample", action="store_true", help="使用内置零隐私示例宪法。")
-    p_comp.add_argument("--out", type=Path, default=None, help="编译输出沙盒目录（非 --dry-run 时必填）。")
-    p_comp.add_argument("--dry-run", action="store_true", help="仅内存编译校验并计算 manifest，不写磁盘。")
-    p_comp.add_argument("--verify", type=Path, default=None, help="对指定已编译目录执行 1 字节漂移与未受管文件检测。")
+    p_comp.add_argument("--source", type=Path, default=None, help="Single-source JSON constitution file path.")
+    p_comp.add_argument("--sample", action="store_true", help="Use the built-in zero-privacy sample constitution.")
+    p_comp.add_argument("--out", type=Path, default=None, help="Output sandbox directory (required unless --dry-run is set).")
+    p_comp.add_argument("--dry-run", action="store_true", help="Compile and validate in memory and compute manifest without writing to disk.")
+    p_comp.add_argument("--verify", type=Path, default=None, help="Check a compiled output directory for 1-byte drift or unmanaged files.")
 
     # 12. scan-cache-bench
-    p_bench = sub.add_parser("scan-cache-bench", help="运行 SQLite WAL 内容寻址增量扫描缓存 1,000 文件压测。")
+    p_bench = sub.add_parser("scan-cache-bench", help="Run the SQLite WAL content-addressed incremental scan cache 1,000-file benchmark.")
     _attach_global_flags(p_bench, prefix="sub_")
-    p_bench.add_argument("--files", type=int, default=1000, help="合成语料文件数（默认 1000）。")
-    p_bench.add_argument("--rounds", type=int, default=5, help="冷热交错轮次（默认 5）。")
-    p_bench.add_argument("--min-speedup", type=float, default=50.0, help="最低热扫描加速比验收线（默认 50.0）。")
-    p_bench.add_argument("--no-content-hash", action="store_true", help="跳过 SHA-256 核验（默认开启防假绿强校验）。")
+    p_bench.add_argument("--files", type=int, default=1000, help="Number of synthetic corpus files (default: 1000).")
+    p_bench.add_argument("--rounds", type=int, default=5, help="Number of interleaved cold/warm rounds (default: 5).")
+    p_bench.add_argument("--min-speedup", type=float, default=50.0, help="Minimum required warm-scan speedup ratio (default: 50.0).")
+    p_bench.add_argument("--no-content-hash", action="store_true", help="Skip SHA-256 verification (anti-false-green hashing is enabled by default).")
 
     # 13. event-tick
-    p_tick = sub.add_parser("event-tick", help="零 LLM 空转统一事件调度内核单次脉冲（状态落入 brain.db）。")
+    p_tick = sub.add_parser("event-tick", help="Run a single zero-LLM-idle event kernel tick (persisted to brain.db).")
     _attach_global_flags(p_tick, prefix="sub_")
-    p_tick.add_argument("--db", type=Path, default=None, help="可选自定义 brain.db 路径（默认 state-dir/brain.db）。")
-    p_tick.add_argument("--hooks", type=Path, default=None, help="可选只读命令行传感器钩子 JSON 配置文件。")
-    p_tick.add_argument("--events-json", type=str, default=None, help="可选事件 JSON 文件路径或内联 JSON（用于确定性注入演练）。")
-    p_tick.add_argument("--batch-window", type=float, default=0.0, help="批量聚合时间窗口秒数（默认 0）。")
-    p_tick.add_argument("--cooldown-sec", type=float, default=0.0, help="传感器冷却窗口秒数（默认 0）。")
-    p_tick.add_argument("--dedupe-window-sec", type=float, default=300.0, help="事件指纹去重窗口秒数（默认 300）。")
-    p_tick.add_argument("--max-wake-bytes", type=int, default=500, help="唤醒负载 UTF-8 最大字节数（默认 500）。")
-    p_tick.add_argument("--force-flush", action="store_true", help="强制冲刷待聚合批次。")
-    p_tick.add_argument("--now", type=float, default=None, help="可选确定性 Unix 时间戳（秒）。")
+    p_tick.add_argument("--db", type=Path, default=None, help="Optional custom brain.db path (default: state-dir/brain.db).")
+    p_tick.add_argument("--hooks", type=Path, default=None, help="Optional read-only command sensor hooks JSON config file.")
+    p_tick.add_argument("--events-json", type=str, default=None, help="Optional events JSON file path or inline JSON for deterministic injection.")
+    p_tick.add_argument("--batch-window", type=float, default=0.0, help="Batch aggregation window in seconds (default: 0).")
+    p_tick.add_argument("--cooldown-sec", type=float, default=0.0, help="Sensor cooldown window in seconds (default: 0).")
+    p_tick.add_argument("--dedupe-window-sec", type=float, default=300.0, help="Event fingerprint deduplication window in seconds (default: 300).")
+    p_tick.add_argument("--max-wake-bytes", type=int, default=500, help="Maximum UTF-8 byte size for wake payloads (default: 500).")
+    p_tick.add_argument("--force-flush", action="store_true", help="Force-flush any pending aggregated batch.")
+    p_tick.add_argument("--now", type=float, default=None, help="Optional deterministic Unix timestamp in seconds.")
 
     # 14. sign-envelope
-    p_sign = sub.add_parser("sign-envelope", help="离线对 G6 解锁信封执行密码学签名（hmac-sha256 / ssh-ed25519）。")
+    p_sign = sub.add_parser("sign-envelope", help="Cryptographically sign a G6 unlock envelope offline (hmac-sha256 / ssh-ed25519).")
     _attach_global_flags(p_sign, prefix="sub_")
-    p_sign.add_argument("--input", type=Path, required=True, help="待签发的解锁信封 JSON 文件路径。")
-    p_sign.add_argument("--alg", choices=("hmac-sha256", "ssh-ed25519"), required=True, help="密码学签名算法。")
-    p_sign.add_argument("--key-id", type=str, required=True, help="签名密钥标识或 SSH principal 名称。")
-    p_sign.add_argument("--key-file", type=Path, default=None, help="Ed25519 私钥路径或 HMAC 密钥文件路径（HMAC 亦可读 VESPER_ENVELOPE_HMAC_KEY）。")
-    p_sign.add_argument("--nonce", type=str, default=None, help="可选自定义随机 nonce（省略则自动生成 128-bit 随机串）。")
-    p_sign.add_argument("--output", type=Path, default=None, help="可选签名信封输出路径（省略则直接输出 JSON 到 stdout）。")
+    p_sign.add_argument("--input", type=Path, required=True, help="Path to the draft unlock envelope JSON file.")
+    p_sign.add_argument("--alg", choices=("hmac-sha256", "ssh-ed25519"), required=True, help="Cryptographic signing algorithm.")
+    p_sign.add_argument("--key-id", type=str, required=True, help="Signing key identifier or SSH principal name.")
+    p_sign.add_argument("--key-file", type=Path, default=None, help="Path to an Ed25519 private key or HMAC secret file (HMAC also reads VESPER_ENVELOPE_HMAC_KEY).")
+    p_sign.add_argument("--nonce", type=str, default=None, help="Optional custom random nonce (auto-generates a 128-bit random string if omitted).")
+    p_sign.add_argument("--output", type=Path, default=None, help="Optional output path for the signed envelope (prints JSON to stdout if omitted).")
 
     # 15. install-hooks
-    p_hooks = sub.add_parser("install-hooks", help="生成或安全合并 Antigravity / Claude Code 物理红线钩子配置。")
+    p_hooks = sub.add_parser("install-hooks", help="Generate or safely merge Antigravity / Claude Code red-line hook configurations.")
     _attach_global_flags(p_hooks, prefix="sub_")
-    p_hooks.add_argument("--client", choices=("antigravity", "claude-code"), required=True, help="目标客户端类型。")
-    p_hooks.add_argument("--output", type=Path, default=None, help="可选输出 JSON 路径（省略则仅输出到 stdout，绝不自动改写用户家目录）。")
-    p_hooks.add_argument("--dry-run", action="store_true", help="仅向 stdout 打印合法配置 JSON，不写磁盘。")
-    p_hooks.add_argument("--mode", choices=("interactive", "unattended"), default=None, help="可选固定运行监督模式。")
-    p_hooks.add_argument("--protocol", choices=("auto", "antigravity", "claude-code"), default="auto", help="钩子协议模式（默认随 --client 匹配）。")
+    p_hooks.add_argument("--client", choices=("antigravity", "claude-code"), required=True, help="Target agent client format.")
+    p_hooks.add_argument("--output", type=Path, default=None, help="Optional output JSON path (prints to stdout if omitted; never edits user home directories automatically).")
+    p_hooks.add_argument("--dry-run", action="store_true", help="Print valid hook configuration JSON to stdout without writing to disk.")
+    p_hooks.add_argument("--mode", choices=("interactive", "unattended"), default=None, help="Optional fixed supervision mode.")
+    p_hooks.add_argument("--protocol", choices=("auto", "antigravity", "claude-code"), default="auto", help="Hook protocol mode (defaults to matching --client).")
 
     # 16. emit-timer
-    p_timer = sub.add_parser("emit-timer", help="生成 launchd (.plist) 或 systemd (.service + .timer) 零空转脉冲调度模板。")
+    p_timer = sub.add_parser("emit-timer", help="Generate launchd (.plist) or systemd (.service + .timer) zero-idle scheduler templates.")
     _attach_global_flags(p_timer, prefix="sub_")
-    p_timer.add_argument("--target", choices=("launchd", "systemd"), required=True, help="目标调度器类型。")
-    p_timer.add_argument("--interval", type=int, default=300, help="定时脉冲间隔秒数（必须 >= 10，默认 300）。")
-    p_timer.add_argument("--label", type=str, default=None, help="任务标签（仅限 [A-Za-z0-9._-]+）。")
-    p_timer.add_argument("--output", type=Path, default=None, help="可选输出路径（launchd 为文件路径，systemd 为输出目录；省略则仅输出到 stdout）。")
+    p_timer.add_argument("--target", choices=("launchd", "systemd"), required=True, help="Target host scheduler type.")
+    p_timer.add_argument("--interval", type=int, default=300, help="Tick interval in seconds (must be >= 10, default: 300).")
+    p_timer.add_argument("--label", type=str, default=None, help="Job label (restricted to [A-Za-z0-9._-]+).")
+    p_timer.add_argument("--output", type=Path, default=None, help="Optional output path (file for launchd, directory for systemd; prints to stdout if omitted).")
 
     return parser
 

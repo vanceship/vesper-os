@@ -1,7 +1,10 @@
-# 06_playbooks｜声明式剧本目录（模板占位 / 未内置生产剧本）
+# 06_playbooks — Declarative Playbooks (Template Placeholder)
 
-本目录为声明式自治剧本（Playbooks）的**模板与目录占位**，当前版本（`v1.3.0`）**尚未内置生产级现成业务剧本**。
+> **Status: Template Placeholder Directory.** No production playbooks are bundled in `v1.3.0`.
 
-## 计划约束规范
-- 任何新增剧本不得绕过 `00_constitution/redlines.json` 红灯 5 线规则源；
-- 任何新增剧本严禁包含个人路径、组织私密词或硬编码凭据，入仓前必须通过 `03_guards/privacy_lint.py` 零违规校验。
+This directory reserves a clean location for future declarative automation playbooks.
+
+## Planned Constraints
+
+- Any playbook added here must respect the 5 red-light boundaries in `00_constitution/redlines.json` and never bypass local guard hooks.
+- Playbooks must contain zero personal paths, private organizational terms, or hardcoded credentials, and must pass `03_guards/privacy_lint.py` with `violation_count: 0`.

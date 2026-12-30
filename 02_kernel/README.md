@@ -1,20 +1,20 @@
-# 02_kernel｜可插拔内核适配层
+# 02_kernel — Pluggable Kernel & Stdlib Runtime
 
-本层负责屏蔽底层版本控制引擎（VCS）与进程级操作系统沙盒的实现差异，向上层 `03_guards/` 提供稳定的纯标准库抽象接口。
+This layer abstracts host VCS and OS sandboxing differences behind pure-stdlib contracts and provides the core deterministic runtime engines used by `03_guards/` and `vesper.py`.
 
-## 核心适配器（`adapters.py`）
+## Pluggable Adapters (`adapters.py`)
 
-1. **`VcsUndoAdapter`**：
-   - 默认实现：`GitVcsUndoAdapter`（基于一次性 `git worktree add/remove --force`、`git apply` / `git apply -R` 与分支强制回收，确保裁决过程零残留）。
-   - 演进槽位：`JjVcsUndoAdapter`（预留 Phase 3 无缝切换 `jj-vcs/jj` 并发工作区与 `jj op undo`）。
-2. **`SandboxRunnerAdapter`**：
-   - 默认实现：`MacOsSandboxExecRunner`（支持进程组级超时强杀 `os.killpg`、强制禁写 `.pyc` 以及可选的 macOS `/usr/bin/sandbox-exec` 全断网策略包裹）。
-   - 演进槽位：`SrtSandboxRunnerAdapter`（预留 Phase 3 无缝切换 `anthropics/sandbox-runtime`）。
+1. **`VcsUndoAdapter`**:
+   - **`GitVcsUndoAdapter`** (production default): Manages ephemeral isolated `git worktree` workspaces (`git worktree add/remove --force`, `git apply` / `git apply -R`) with strict cleanup. Separates read-only checkpoint verification (`verify_checkpoint()`) from explicit worktree mutation (`restore_checkpoint(paths=..., force=...)`).
+   - **`JjVcsUndoAdapter`** (experimental reserved slot): Placeholder interface for future `jj-vcs/jj` integration; all methods currently raise `NotImplementedError`.
+2. **`SandboxRunnerAdapter`**:
+   - **`MacOsSandboxExecRunner`** (macOS default): Enforces process-group timeout termination (`os.killpg`), disables `.pyc` emission, and live-probes `/usr/bin/sandbox-exec` to apply a no-network plus credential-directory write-deny Seatbelt profile when supported by the host.
+   - **`SrtSandboxRunnerAdapter`** (implemented optional adapter): Bridges execution to an installed `anthropics/sandbox-runtime` (`srt`) binary when available on the host (not live-verified against upstream `srt` on the macOS release host).
 
-## V1.0–V1.2 纯标准库内核引擎
+## Core Pure-Stdlib Engines
 
-- `brain_db.py`：SQLite WAL 单库事件总线、合同账本、双时态事实与注意力账本。
-- `compiler_6op.py`：6 算子确定性数据编译流水线。
-- `constitution_compiler.py`（V1.2）：单源 JSON 宪法编译引擎（极薄规则壳、身份卡、硬字节上限、确定性 `manifest.json` 与 1 字节漂移检测）。
-- `fast_scan_cache.py`（V1.2）：SQLite WAL 内容寻址增量扫描缓存引擎（5 键防假绿校验与 1,000 文件交错压测）。
-- `event_kernel.py`（V1.2）：零 LLM 空转统一事件调度内核（只读传感器回调/钩子、冷却、去重、聚合与 `<=500 B` UTF-8 唤醒负载，持久化复用到 `brain.db`）。
+- **`event_kernel.py`**: Zero-LLM-idle deterministic event scheduler supporting read-only sensor callbacks/hooks, cooldowns, deduplication, batch aggregation, strict `<= 500 B` UTF-8 wake payloads, and host scheduler template generation via `render_launchd_plist()` and `render_systemd_units()` (`vesper emit-timer`). Persists state in `brain.db`.
+- **`constitution_compiler.py`**: Compiles a single-source JSON constitution into thin multi-client rule shells and role cards with hard byte budgets, deterministic `manifest.json`, and 1-byte drift detection.
+- **`fast_scan_cache.py`**: SQLite WAL content-addressed incremental scan cache with 5-key anti-false-green validation and a 1,000-file cold/warm benchmark harness.
+- **`brain_db.py`**: SQLite WAL single-database ledger for events, contracts, bi-temporal facts, atoms, race records, and attention accounting.
+- **`compiler_6op.py`**: Deterministic 6-operator data compilation pipeline.
