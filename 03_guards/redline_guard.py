@@ -509,10 +509,13 @@ def _safe_read_g7_text_file(
     parent_real = Path(os.path.realpath(str(candidate.parent)))
     # Check whether any path component introduces a symlink escape.
     norm_abs = Path(os.path.abspath(str(candidate)))
-    has_symlink_redirect = is_direct_symlink or (
-        resolved != norm_abs
-        and not str(resolved).startswith(("/private/tmp/", "/private/var/"))
-    )
+    # Compare after expanding only the platform's leading aliases.
+    # Resolving the entire candidate here would hide redirects within the workspace.
+    for alias in (Path("/tmp"), Path("/var")):
+        if _is_path_within(norm_abs, alias):
+            norm_abs = Path(os.path.realpath(alias)) / norm_abs.relative_to(alias)
+            break
+    has_symlink_redirect = is_direct_symlink or resolved != norm_abs
     if has_symlink_redirect:
         in_allowed_root = any(_is_path_within(resolved, root) for root in allowed_roots)
         in_same_parent = _is_path_within(resolved, parent_real)
@@ -622,11 +625,13 @@ def _evaluate_g7_attention_firewall(
         if content is not None:
             file_contents.append(content)
 
-    # Combine extracted texts; fallback to command string if no explicit message flag was passed.
-    combined_parts = [part for part in (*inline_texts, *file_contents) if part.strip()]
-    combined_text = "\n".join(combined_parts) if combined_parts else cmd_text
-
-    verdict = triage_mod.classify_escalation(combined_text, actor_role=actor_role, policy=policy)
+    # Each explicit message must qualify independently. Keep the first denied verdict for the ledger.
+    messages = [*inline_texts, *file_contents] or [cmd_text]
+    combined_text = "\n".join(messages)
+    for message in messages:
+        verdict = triage_mod.classify_escalation(message, actor_role=actor_role, policy=policy)
+        if verdict["decision"] != triage_mod.DECISION_ESCALATE:
+            break
 
     # Optional redacted audit ledger append.
     audit_log_path: Optional[str] = None

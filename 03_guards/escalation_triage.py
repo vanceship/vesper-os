@@ -31,15 +31,19 @@ import copy
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
+import sys
 import os
 from pathlib import Path
 import re
 import time
+import unicodedata
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 import uuid
 
 
 SCHEMA_VERSION = "1.1.0"
+_CANONICAL_TAGS = frozenset(f"RED-{n}" for n in range(1, 6))
 DECISION_ESCALATE = "ESCALATE_TO_HUMAN"
 DECISION_DELEGATE = "DELEGATE_TO_COORDINATOR"
 
@@ -310,19 +314,23 @@ def validate_policy(policy: Any) -> Dict[str, Any]:
     if not isinstance(default_role, str) or not default_role.strip():
         raise TriagePolicyError("Policy field 'default_actor_role' must be a non-empty string")
 
+    policy_version = policy.get("policy_version", SCHEMA_VERSION)
+    if not isinstance(policy_version, str) or not policy_version.strip():
+        raise TriagePolicyError("Policy field 'policy_version' must be a non-empty string")
+
     raw_tags = policy.get("redline_tags")
     if not isinstance(raw_tags, Mapping) or not raw_tags:
         raise TriagePolicyError("Policy field 'redline_tags' must be a non-empty object")
     norm_tags: Dict[str, Dict[str, str]] = {}
     for tag_k, tag_v in raw_tags.items():
-        if not isinstance(tag_k, str) or not re.match(r"^RED-[1-9][0-9]*$", tag_k.strip()):
+        if not isinstance(tag_k, str) or tag_k.strip() not in _CANONICAL_TAGS:
             raise TriagePolicyError(f"Invalid redline tag key: {tag_k!r}")
         if isinstance(tag_v, Mapping):
-            name = str(tag_v.get("name", "")).strip()
-            summary = str(tag_v.get("summary", "")).strip()
-            if not name or not summary:
-                raise TriagePolicyError(f"Redline tag {tag_k!r} requires non-empty name and summary")
-            norm_tags[tag_k.strip()] = {"name": name, "summary": summary}
+            name = tag_v.get("name")
+            summary = tag_v.get("summary")
+            if not isinstance(name, str) or not name.strip() or not isinstance(summary, str) or not summary.strip():
+                raise TriagePolicyError(f"Redline tag {tag_k!r} requires non-empty string name and summary")
+            norm_tags[tag_k.strip()] = {"name": name.strip(), "summary": summary.strip()}
         elif isinstance(tag_v, str) and tag_v.strip():
             norm_tags[tag_k.strip()] = {"name": tag_k.strip().lower(), "summary": tag_v.strip()}
         else:
@@ -337,6 +345,9 @@ def validate_policy(policy: Any) -> Dict[str, Any]:
 
     routine_signals = _validate_signal_map(policy.get("routine_self_heal_signals"), "routine_self_heal_signals")
     redline_signals = _validate_signal_map(policy.get("redline_action_signals"), "redline_action_signals")
+
+    if redline_signals.keys() != norm_tags.keys():
+        raise TriagePolicyError("redline_action_signals must cover exactly the configured redline_tags")
 
     role_path_patterns: Dict[str, List[str]] = {}
     raw_role_paths = policy.get("role_path_patterns", {})
@@ -354,7 +365,7 @@ def validate_policy(policy: Any) -> Dict[str, Any]:
         raise TriagePolicyError("Policy field 'suggested_delegate_command' must be a non-empty string")
 
     return {
-        "policy_version": str(policy.get("policy_version", "1.1.0")),
+        "policy_version": policy_version.strip(),
         "exempt_roles": exempt_roles,
         "default_actor_role": default_role.strip().lower(),
         "role_path_patterns": role_path_patterns,
@@ -369,6 +380,10 @@ def validate_policy(policy: Any) -> Dict[str, Any]:
 def _merge_policy(base: Mapping[str, Any], override: Mapping[str, Any]) -> Dict[str, Any]:
     merged: Dict[str, Any] = copy.deepcopy(dict(base))
     for key, val in override.items():
+        if key == "description" and isinstance(val, str):
+            continue
+        if key not in DEFAULT_POLICY:
+            raise TriagePolicyError("Unknown or invalid field in escalation triage policy")
         if key in ("routine_self_heal_signals", "redline_action_signals", "role_path_patterns", "redline_tags"):
             if not isinstance(val, Mapping):
                 raise TriagePolicyError(f"Override field {key!r} must be a JSON object")
@@ -413,7 +428,7 @@ def load_policy(policy_path: Optional[Union[str, Path]] = None) -> Dict[str, Any
     if DEFAULT_CONSTITUTION_PATH.is_file():
         try:
             const_data = json.loads(DEFAULT_CONSTITUTION_PATH.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise TriagePolicyError(f"Failed to parse constitution redlines.json: {exc}") from exc
         if isinstance(const_data, Mapping) and "escalation_triage" in const_data:
             triage_section = const_data["escalation_triage"]
@@ -426,13 +441,18 @@ def load_policy(policy_path: Optional[Union[str, Path]] = None) -> Dict[str, Any
             raise TriagePolicyError(f"External triage policy file not found: {eff_path.name}")
         try:
             raw_override = json.loads(eff_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise TriagePolicyError(f"Failed to parse external triage policy: {exc}") from exc
         if not isinstance(raw_override, Mapping):
             raise TriagePolicyError("External triage policy root must be a JSON object")
         # Support either top-level policy dict or wrapped `{"escalation_triage": {...}}`
-        if "escalation_triage" in raw_override and isinstance(raw_override["escalation_triage"], Mapping):
-            raw_override = raw_override["escalation_triage"]
+        if "escalation_triage" in raw_override:
+            section = raw_override["escalation_triage"]
+            if not isinstance(section, Mapping):
+                raise TriagePolicyError("External escalation_triage section must be an object")
+            if len(raw_override) != 1:
+                raise TriagePolicyError("Wrapped external policy must contain only escalation_triage")
+            raw_override = section
         base = _merge_policy(base, raw_override)
 
     validated = validate_policy(base)
@@ -502,11 +522,15 @@ def _extract_valid_tags(text: str, valid_tags: Mapping[str, Any]) -> List[str]:
     return found
 
 
+def _normalize_match_text(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", text).split())
+
+
 def _match_signal_categories(text_lower: str, signal_map: Mapping[str, Sequence[str]]) -> List[str]:
     matched: List[str] = []
     for category, terms in signal_map.items():
         for term in terms:
-            t_low = term.lower()
+            t_low = _normalize_match_text(term).lower()
             if not t_low:
                 continue
             if re.match(r"^[a-z0-9 _-]+$", t_low):
@@ -531,6 +555,8 @@ def classify_escalation(
     norm_role = (actor_role or pol["default_actor_role"]).strip().lower() or "worker"
     suggested_cmd = pol["suggested_delegate_command"]
 
+    cleaned_text = _normalize_match_text(str(text or ""))
+
     # 1. Exempt roles (coordinator / reviewer) pass directly.
     if norm_role in pol["exempt_roles"]:
         return {
@@ -539,7 +565,7 @@ def classify_escalation(
             "allowed_to_human": True,
             "actor_role": norm_role,
             "exempt_role": True,
-            "matched_tags": _extract_valid_tags(text or "", pol["redline_tags"]),
+            "matched_tags": _extract_valid_tags(cleaned_text, pol["redline_tags"]),
             "matched_routine_signals": [],
             "matched_redline_signals": [],
             "reason_code": "EXEMPT_ROLE_BYPASS",
@@ -547,7 +573,6 @@ def classify_escalation(
             "suggested_command": "",
         }
 
-    cleaned_text = str(text or "").strip()
     if not cleaned_text:
         return {
             "schema_version": SCHEMA_VERSION,
@@ -605,10 +630,13 @@ def classify_escalation(
             "suggested_command": suggested_cmd,
         }
 
+    action_tags = {signal.partition(":")[0] for signal in matched_redline}
+    verified_tags = [tag for tag in matched_tags if tag in action_tags]
+
     # 3. Tagged with [RED-1..5]: enforce anti-disguise verification.
     #    If the content is routine self-healing without genuine red-light hard action evidence
     #    (or has no genuine red-light hard action evidence at all), block it.
-    if matched_routine and not matched_redline:
+    if matched_routine and not verified_tags:
         cats = sorted({sig.split(":", 1)[0] for sig in matched_routine})
         return {
             "schema_version": SCHEMA_VERSION,
@@ -627,7 +655,7 @@ def classify_escalation(
             "suggested_command": suggested_cmd,
         }
 
-    if not matched_redline:
+    if not verified_tags:
         return {
             "schema_version": SCHEMA_VERSION,
             "decision": DECISION_DELEGATE,
@@ -657,11 +685,28 @@ def classify_escalation(
         "matched_redline_signals": matched_redline,
         "reason_code": "GENUINE_REDLINE_TAGGED",
         "reason": (
-            f"Verified genuine red-light escalation ({', '.join(matched_tags)}) "
+            f"Verified genuine red-light escalation ({', '.join(verified_tags)}) "
             "approved to interrupt human."
         ),
         "suggested_command": "",
     }
+
+
+_AUDIT_ROLES = frozenset({"worker", "coordinator", "reviewer"})
+_AUDIT_REASONS = frozenset({
+    "EXEMPT_ROLE_BYPASS", "GENUINE_REDLINE_TAGGED", "MISSING_REDLINE_TAG",
+    "ROUTINE_SELF_HEAL_BLOCKED", "DISGUISED_TAG_ROUTINE_BLOCKED", "EMPTY_ESCALATION_TEXT",
+    "POLICY_LOAD_ERROR",
+})
+_AUDIT_SOURCES = frozenset({"escalation_triage", "vesper_cli_triage", "redline_guard_g7"})
+_AUDIT_CATEGORIES = frozenset(_CATEGORY_LABELS_ZH) | {
+    "redline_verified", "exempt_other", *(f"redline_{tag}" for tag in DEFAULT_POLICY["redline_tags"]),
+    *(f"exempt_{role}" for role in _AUDIT_ROLES),
+}
+
+
+def _audit_label(value: Any, allowed: frozenset[str], fallback: str) -> str:
+    return value if isinstance(value, str) and value in allowed else fallback
 
 
 def _derive_redacted_category(triage_result: Mapping[str, Any]) -> str:
@@ -670,9 +715,12 @@ def _derive_redacted_category(triage_result: Mapping[str, Any]) -> str:
     tags = triage_result.get("matched_tags") or []
 
     if reason_code == "EXEMPT_ROLE_BYPASS":
-        return f"exempt_{triage_result.get('actor_role', 'role')}"
+        role = _audit_label(triage_result.get("actor_role"), _AUDIT_ROLES, "other")
+        return f"exempt_{role}"
     if reason_code == "GENUINE_REDLINE_TAGGED":
-        return f"redline_{tags[0]}" if tags else "redline_verified"
+        signals = triage_result.get("matched_redline_signals") or []
+        signal_tags = {str(signal).partition(":")[0] for signal in signals}
+        return next((f"redline_{tag}" for tag in tags if tag in signal_tags), "redline_verified")
     if routine_sigs:
         first_cat = str(routine_sigs[0]).split(":", 1)[0].strip()
         if first_cat:
@@ -706,13 +754,14 @@ def append_audit_event(
         "event_id": f"g7_{int(ts * 1000)}_{uuid.uuid4().hex[:8]}",
         "timestamp": ts,
         "timestamp_iso": _utc_iso(ts),
-        "actor_role": str(triage_result.get("actor_role", "worker")),
-        "decision": str(triage_result.get("decision", DECISION_DELEGATE)),
-        "reason_code": str(triage_result.get("reason_code", "MISSING_REDLINE_TAG")),
-        "matched_tags": list(triage_result.get("matched_tags") or []),
-        "category": _derive_redacted_category(triage_result),
+        "actor_role": _audit_label(triage_result.get("actor_role", "worker"), _AUDIT_ROLES, "other"),
+        "decision": _audit_label(triage_result.get("decision"), frozenset({DECISION_DELEGATE, DECISION_ESCALATE}), DECISION_DELEGATE),
+        "reason_code": _audit_label(triage_result.get("reason_code"), _AUDIT_REASONS, "POLICY_LOAD_ERROR"),
+        "matched_tags": sorted({tag for tag in (triage_result.get("matched_tags") or ())
+                                if isinstance(tag, str) and tag in DEFAULT_POLICY["redline_tags"]}),
+        "category": _audit_label(_derive_redacted_category(triage_result), _AUDIT_CATEGORIES, "other"),
         "summary_sha256": digest,
-        "source": str(source or "escalation_triage"),
+        "source": _audit_label(source, _AUDIT_SOURCES, "escalation_triage"),
     }
 
     target = Path(event_path).expanduser().resolve()
@@ -755,8 +804,10 @@ def summarize_audit_events(
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Aggregate redacted G7 AttentionShieldEvent JSONL records within the trailing window."""
-    if isinstance(since_hours, bool) or not isinstance(since_hours, (int, float)) or since_hours <= 0:
-        raise ValueError("since_hours must be a positive number")
+    if (isinstance(since_hours, bool) or not isinstance(since_hours, (int, float))
+            or since_hours <= 0 or since_hours > sys.float_info.max / 3600
+            or not math.isfinite(since_hours)):
+        raise ValueError("since_hours must be positive with a finite window in seconds")
 
     now_ts = float(time.time() if now is None else now)
     cutoff = now_ts - float(since_hours) * 3600.0
@@ -786,17 +837,19 @@ def summarize_audit_events(
                 malformed_lines += 1
                 continue
             ts = rec.get("timestamp")
-            if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            decision = rec.get("decision")
+            if (isinstance(ts, bool) or not isinstance(ts, (int, float))
+                    or not 0 <= ts <= now_ts
+                    or decision not in (DECISION_DELEGATE, DECISION_ESCALATE)):
                 malformed_lines += 1
                 continue
-            if float(ts) < cutoff:
+            if ts < cutoff:
                 continue
 
             total_events += 1
-            decision = str(rec.get("decision", ""))
-            reason_code = str(rec.get("reason_code", "unknown"))
-            category = str(rec.get("category", "unknown"))
-            role = str(rec.get("actor_role", "worker"))
+            reason_code = _audit_label(rec.get("reason_code"), _AUDIT_REASONS, "unknown")
+            category = _audit_label(rec.get("category"), _AUDIT_CATEGORIES, "other")
+            role = _audit_label(rec.get("actor_role", "worker"), _AUDIT_ROLES, "other")
 
             if decision == DECISION_DELEGATE:
                 blocked_count += 1

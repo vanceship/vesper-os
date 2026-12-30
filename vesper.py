@@ -1581,10 +1581,23 @@ def _run_escalation_triage_selftest(et_mod: ModuleType) -> Dict[str, Any]:
         try:
             schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
             defs = schema_doc.get("$defs") if isinstance(schema_doc, Mapping) else None
+            def object_contract(name: str, required_fields: set[str]) -> bool:
+                definition = defs.get(name) if isinstance(defs, Mapping) else None
+                if not isinstance(definition, Mapping) or definition.get("type") != "object":
+                    return False
+                fields = definition.get("required")
+                properties = definition.get("properties")
+                return (
+                    isinstance(fields, list)
+                    and all(isinstance(field, str) for field in fields)
+                    and required_fields <= set(fields)
+                    and isinstance(properties, Mapping)
+                    and all(isinstance(properties.get(field), Mapping) for field in fields)
+                )
+
             if (
-                isinstance(defs, Mapping)
-                and "EscalationTriageDecision" in defs
-                and "AttentionShieldEvent" in defs
+                object_contract("EscalationTriageDecision", {"decision", "actor_role", "matched_tags"})
+                and object_contract("AttentionShieldEvent", {"event_id", "timestamp", "summary_sha256"})
             ):
                 schema_ok = True
                 passed_cases.append("triage_schema_valid")
@@ -1593,7 +1606,7 @@ def _run_escalation_triage_selftest(et_mod: ModuleType) -> Dict[str, Any]:
                     {
                         "case": "triage_schema_valid",
                         "expected": "EscalationTriageDecision+AttentionShieldEvent",
-                        "actual": "missing_defs",
+                        "actual": "invalid_or_missing_defs",
                     }
                 )
         except Exception as exc:
@@ -1605,7 +1618,18 @@ def _run_escalation_triage_selftest(et_mod: ModuleType) -> Dict[str, Any]:
                 }
             )
 
-    policy = et_mod.load_policy()
+    try:
+        policy = et_mod.load_policy()
+    except et_mod.TriagePolicyError as exc:
+        failures.append({"case": "triage_policy_load", "expected": "valid policy", "actual": str(exc)})
+        return {
+            "ok": False,
+            "schema_path": "01_contracts/triage.schema.json",
+            "schema_ok": schema_ok,
+            "total_cases": 5,
+            "passed_cases": passed_cases,
+            "failures": failures,
+        }
     cases: Tuple[Tuple[str, str, str, str], ...] = (
         (
             "exempt_coordinator_pass",
@@ -2079,6 +2103,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.subcmd in {"status", "init-db", "intent", "undo"}:
             if state_dir.exists() and not state_dir.is_dir():
                 raise NotADirectoryError(f"State path is not a directory: {state_dir}")
+        if args.subcmd == "triage":
+            parent = next(path for path in (state_dir, *state_dir.parents) if path.exists())
+            if not parent.is_dir():
+                raise NotADirectoryError(f"State path is not a directory: {parent}")
         return handler(args, state_dir=state_dir, as_json=as_json)
     except (OSError, sqlite3.Error, ValueError, OverflowError) as exc:
         error = {"ok": False, "error": str(exc), "error_type": type(exc).__name__}

@@ -70,17 +70,28 @@ def format_attention_shield_summary(summary: Union[str, Mapping[str, Any]]) -> s
         if isinstance(summary.get("summary_text"), str) and str(summary["summary_text"]).strip():
             raw = str(summary["summary_text"])
         else:
-            blocked = int(summary.get("blocked_count", 0))
-            escalated = int(summary.get("escalated_count", 0))
+            blocked, escalated = attention_shield_counts(summary)
             cats = summary.get("recent_categories") or []
             cat_str = "、".join(str(c) for c in cats[:3]) if isinstance(cats, Sequence) and not isinstance(cats, str) else ""
             detail = f"（最近类别：{cat_str}）" if cat_str else ""
             raw = f"后台拦截{blocked}件非红灯上报并转交协调器{detail}，放行红灯{escalated}件"
+    elif isinstance(summary, str):
+        raw = summary
     else:
-        raw = str(summary)
+        raise DecisionCardError(f"{CARD_INVALID}: 注意力防火墙摘要必须为字符串或统计对象")
     cleaned = _UNICODE_LINE_SEP_RE.sub(" ", raw)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
+
+
+def attention_shield_counts(summary: Mapping[str, Any]) -> Tuple[int, int]:
+    counts = []
+    for field in ("blocked_count", "escalated_count"):
+        value = summary.get(field, 0)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise DecisionCardError(f"{CARD_INVALID}: 注意力防火墙字段 {field} 必须为非负整数")
+        counts.append(value)
+    return counts[0], counts[1]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -140,6 +151,9 @@ def _validate_raw_fields(fields: Sequence[str]) -> List[str]:
         return errors
 
     for idx, val in enumerate(fields, start=1):
+        if not isinstance(val, str):
+            errors.append(f"第 {idx} 行字段必须为字符串")
+            continue
         if val and val.splitlines() != [val]:
             errors.append(f"第 {idx} 行字段内部严禁包含换行符")
         stripped = val.strip()
@@ -190,14 +204,16 @@ def validate_decision_card(card_or_text: Union[DecisionCard, str]) -> CardValida
         errors.extend(_validate_raw_fields(raw_fields))
         shield_val = getattr(card_or_text, "attention_shield_summary", None)
         if shield_val is not None:
-            cleaned = format_attention_shield_summary(shield_val)
-            if not cleaned:
-                errors.append("注意力防火墙摘要不能为空字符串")
+            try:
+                cleaned = format_attention_shield_summary(shield_val)
+            except DecisionCardError as exc:
+                errors.append(str(exc))
             else:
                 errors.extend(_validate_shield_field(cleaned))
-        total_lines = len(card_or_text.to_lines())  # type: ignore[union-attr]
-        if total_lines > MAX_CARD_LINES:
-            errors.append(f"决策卡总行数超过硬上限 {MAX_CARD_LINES} 行，实际 {total_lines} 行")
+        if not errors:
+            total_lines = len(card_or_text.to_lines())  # type: ignore[union-attr]
+            if total_lines > MAX_CARD_LINES:
+                errors.append(f"决策卡总行数超过硬上限 {MAX_CARD_LINES} 行，实际 {total_lines} 行")
     elif isinstance(card_or_text, str):
         raw_lines = card_or_text.splitlines()
         lines = [ln for ln in raw_lines if ln.strip() != ""]

@@ -279,14 +279,16 @@ def render_cockpit_html(
         effective_shield = getattr(decision_card, "attention_shield_summary", None)
     if effective_shield is not None:
         cleaned_summary = _dc.format_attention_shield_summary(effective_shield)
+        shield_errors = _dc._validate_shield_field(cleaned_summary)
+        if shield_errors:
+            raise _dc.DecisionCardError(f"{_dc.CARD_INVALID}: {' / '.join(shield_errors)}")
         if cleaned_summary:
             shield_meta_html = ""
             if isinstance(effective_shield, Mapping):
-                blocked_cnt = int(effective_shield.get("blocked_count", 0))
-                escalated_cnt = int(effective_shield.get("escalated_count", 0))
+                blocked_cnt, escalated_cnt = _dc.attention_shield_counts(effective_shield)
                 recent_cats = effective_shield.get("recent_categories") or []
                 cats_text = (
-                    "、".join(_esc(c) for c in recent_cats[:5])
+                    "、".join(_esc(_dc.format_attention_shield_summary(str(c))) for c in recent_cats[:5])
                     if isinstance(recent_cats, Sequence) and not isinstance(recent_cats, str) and recent_cats
                     else "无"
                 )
