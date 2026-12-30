@@ -2,13 +2,15 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v1.4.0` · `100% Python Stdlib` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License` · English | [简体中文](README.zh-CN.md)
+`v1.5.0` · `100% Python Stdlib` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
 
-> Add zero-dependency deterministic guardrails to Claude Code or Antigravity in 10 seconds—block `python -c`/heredoc reading `.env`, lock `CLAUDE.md`/`SOUL.md` with offline `ssh-ed25519` keys, stop unapproved `git push` and expensive model drift, and catch lazy "please run this manually" hand-offs.
+> Add zero-dependency deterministic guardrails to Claude Code, Antigravity, or any agent client (`--protocol generic`) in 10 seconds—block `python -c`/heredoc reading `.env`, lock `CLAUDE.md`/`SOUL.md` and user-defined `.vesper/protected_paths.json` with offline `ssh-ed25519` keys, enforce Linux `bwrap` / macOS Seatbelt sandboxes with unattended fail-closed safety, stop unapproved `git push` and expensive model drift, and catch lazy "please run this manually" hand-offs.
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.5.0
 vesper install-hooks --client claude-code --dry-run
+# Or emit the client-neutral JSON hook descriptor for any custom client:
+vesper install-hooks --client generic --dry-run
 ```
 
 ![VesperOS Architecture](docs/architecture-16x9.png)
@@ -46,8 +48,8 @@ vesper install-hooks --client claude-code --dry-run
 
 | Module | Path | Deterministic Capabilities |
 | :--- | :--- | :--- |
-| **`redline_guard`** | `03_guards/redline_guard.py` (`_redline_ast.py`, `_redline_crypto.py`) | G1–G7 + `Stop` anti-hand-off hook guard; lazy-loaded `shlex` + `ast` analyzer closing inline `python -c`, heredoc (`<<`/`<<-`), here-string (`<<<`), input redirection (`<`), and pipe (`printf \| python3`, `curl \| sh`, `base64 -d \| bash`, unverified pipes in unattended mode) blind spots; fail-closed `ssh-ed25519` / `hmac-sha256` cryptographic G6 unlock verification; dual-protocol native support for **Claude Code Hooks** and **Antigravity**; `-B -S` cold start measured at **~18.0 ms** (`read_file`) and **~18.1 ms** (`git status`) vs ~40–45 ms in `v1.3.0`. |
-| **`heal_arbiter`** | `03_guards/heal_arbiter.py` | 4-gate isolated `git worktree` verification (`base must fail -> patch must pass -> regression must pass -> revert must re-fail`) with auto-probed no-network + credential-directory write-deny Seatbelt sandbox (`--sandbox-no-net` enforces strict fail-closed; `--allow-network` opts out). |
+| **`redline_guard`** | `03_guards/redline_guard.py` (`_redline_ast.py`, `_redline_crypto.py`) | G1–G7 + `Stop` anti-hand-off hook guard; lazy-loaded `shlex` + `ast` analyzer closing inline `python -c`, heredoc (`<<`/`<<-`), here-string (`<<<`), input redirection (`<`), and pipe (`printf \| python3`, `curl \| sh`, `base64 -d \| bash`, unverified pipes in unattended mode) blind spots; fail-closed `ssh-ed25519` / `hmac-sha256` cryptographic G6 unlock verification with optional additive user-defined **custom protected paths** (`01_contracts/protected_paths.schema.json`, `.vesper/protected_paths.json`, or `VESPER_PROTECTED_PATHS_FILE`); tri-protocol native support for **Claude Code Hooks**, **Antigravity**, and **client-neutral `--protocol generic`** ([Hook Protocol & Adapter Guide](docs/HOOK_PROTOCOL.md)); `-B -S` cold start kept **`<= 20 ms`** with zero overhead when custom policy is unset. |
+| **`heal_arbiter`** | `03_guards/heal_arbiter.py` | 4-gate isolated `git worktree` verification (`base must fail -> patch must pass -> regression must pass -> revert must re-fail`) with platform-native live-probed no-network + credential-directory read-only/write-deny sandboxing (**macOS Seatbelt `sandbox-exec`** and **Linux `bubblewrap` (`bwrap`)**); fails closed automatically in unattended mode (`--sandbox-fallback auto\|fail-closed\|allow-unsafe`, `--mode auto\|interactive\|unattended`, `--runner auto\|seatbelt\|bwrap\|srt`, `--allow-network`). |
 | **`event_kernel`** | `02_kernel/event_kernel.py` | $0 deterministic sensor/hook tick scheduler with cooldown, deduplication, and batch aggregation; strict zero-LLM-idle guarantee (`should_wake=false` when quiet), `<= 500 B` UTF-8 wake payload, and `vesper emit-timer` for `launchd` / `systemd`. |
 | **`undo_journal`** | `03_guards/undo_journal.py` | macOS APFS `cp -c` (cross-volume/Linux `copy2` fallback) 10-minute TTL instant rollback journal with SHA-256 verification, plus an in-place **30-day same-volume tombstone mode** (6 hard locks: `ephemeral_roots` default-deny, sovereign data & `.vesper-keep` guard, `st_dev` enforcement, symlink refusal, write-ahead `fsync` ledger, and restore collision guard); `GitVcsUndoAdapter` separates read-only `verify_checkpoint()` from explicit worktree `restore_checkpoint(paths=..., force=...)`. |
 | **`evolution_guard`** | `03_guards/evolution_guard.py` | Offline self-evolution guard with 4 hard brakes: host-injected heterogeneous multi-vendor council receipt verification, frozen hot-path lock with single-use signed unlock envelopes & SQLite WAL nonce ledger, canonical-target anti-loop circuit breaker (opens at `>= 2` consecutive failures), and 1-card 3-line morning digest (default `HOLD / NO-AUTO-MERGE`). |
@@ -59,7 +61,7 @@ vesper install-hooks --client claude-code --dry-run
 - `02_kernel/brain_db.py` & `02_kernel/compiler_6op.py`: SQLite WAL single-database ledger and deterministic 6-operator pipeline.
 - `03_guards/privacy_lint.py`: Day-0 zero-privacy scanner blocking personal paths, secrets, and optional plaintext or SHA-256 blocklists.
 - `03_guards/escalation_triage.py`: G7 human-attention firewall that routes routine self-healing away from human interruption.
-- `02_kernel/adapters.py`: `GitVcsUndoAdapter`, `MacOsSandboxExecRunner`, and `SrtSandboxRunnerAdapter`.
+- `02_kernel/adapters.py`: `GitVcsUndoAdapter`, `MacOsSandboxExecRunner`, Linux `BubblewrapSandboxRunner`, `default_sandbox_runner()`, `SrtSandboxRunnerAdapter`, and pure-stdlib cgroup v2/v1 + host memory worker-budget helpers (`recommended_max_workers`).
 - `pyproject.toml`: Pure-stdlib PEP 517/660 build backend with zero build or runtime dependencies.
 
 ---
@@ -78,14 +80,15 @@ The following modules live in the repository as personal-lab prototypes or reser
 
 ### Production Key-Isolation & Sandbox Caveats
 
-- **G6 Unlock Keys**: For G6 protected-path unlocks in production, strongly prefer asymmetric `ssh-ed25519` (human-held offline private key) over shared-environment HMAC secrets.
-- **HealArbiter Sandbox Auto-Probe**: `HealArbiter` auto-probes `sandbox-exec` by default (falling back to network-enabled execution on nested sandboxes returning `rc=71` or on non-macOS hosts). Pass `--sandbox-no-net` (or `sandbox_no_net=True`) for strict fail-closed network denial.
+- **G6 Unlock Keys & Custom Protected Paths**: For G6 protected-path unlocks in production, strongly prefer asymmetric `ssh-ed25519` (human-held offline private key) over shared-environment HMAC secrets. Optional custom rules in `<cwd>/.vesper/protected_paths.json` (or `VESPER_PROTECTED_PATHS_FILE`) are strictly additive, self-protected against unapproved edits/renames/deletes, and fail closed (`[G6:PROTECTED_PATHS_POLICY_INVALID]`) on symlink/oversize/malformed policy files.
+- **HealArbiter Sandbox Auto-Probe & Unattended Fail-Closed**: `HealArbiter` auto-selects `MacOsSandboxExecRunner` (macOS) or `BubblewrapSandboxRunner` (Linux) and performs a cached live probe. In **unattended mode** (`--mode unattended` or `VESPER_RUN_MODE=unattended`), a failed live sandbox probe (nested `sandbox-exec rc=71` or missing Linux `bwrap`/userns) now **fails closed** by default (`--sandbox-fallback auto`). Pass `--sandbox-fallback fail-closed` to require fail-closed everywhere, or `--sandbox-fallback allow-unsafe` / `--allow-network` to explicitly opt out.
+- **Container Memory Awareness**: `02_kernel/adapters.py` reads Linux cgroup v2 (`memory.max`) / v1 (`memory.limit_in_bytes`) and host physical memory (`recommended_max_workers`) so `nightwatch_racer` avoids container OOMs by default and `vesper doctor --json` reports platform sandbox and memory budgets truthfully.
 
 ### Explicit Unverified Boundaries on Release Host (macOS)
 
 The following host configurations are covered by GitHub Actions Linux CI (`ubuntu-latest`) or remain explicitly unverified on the local macOS release host:
 
-- Live Linux `systemd` (`systemd-analyze verify`) runs in GitHub Actions `ubuntu-latest` CI; live `bubblewrap` (`bwrap`) is not yet bundled.
+- Live Linux `systemd` (`systemd-analyze verify`) and Linux `BubblewrapSandboxRunner` detection run in GitHub Actions `ubuntu-latest` CI; live kernel `bwrap --unshare-net` execution requires a Linux host/container that permits unprivileged user namespaces (macOS release host verifies `BubblewrapSandboxRunner` via mocked probes and argv contract tests).
 - Real upstream `anthropics/sandbox-runtime` (`srt`) binary.
 - Restricted nested-sandbox containers where `sandbox-exec` returns `rc=71`.
 - Live Claude Code host session hook mounting.
@@ -97,8 +100,8 @@ The following host configurations are covered by GitHub Actions Linux CI (`ubunt
 Both build (`requires = []`) and runtime (`dependencies = []`) are 100% stdlib-only. The package installs into an isolated `vesper_os/` namespace so `vesper doctor` scans only packaged files rather than `site-packages`.
 
 ```sh
-# Option A: Install directly from GitHub with uv (zero third-party deps)
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git
+# Option A: Install pinned release directly from GitHub with uv (zero third-party deps)
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.5.0
 
 # Option B: Clone locally and install offline with uv or pipx
 git clone https://github.com/vanceship/vesper-os.git
@@ -113,9 +116,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py doctor --json
 
 ---
 
-## 1-Minute Hook Integration (Claude Code & Antigravity)
+## 1-Minute Hook Integration (Claude Code, Antigravity & Generic Protocol)
 
-Adopt `redline_guard` standalone without deploying any other layer. One command generates or safely merges `PreToolUse` / `Stop` / `UserPromptSubmit` hook configs using `-B -S` for sub-20 ms cold starts:
+Adopt `redline_guard` standalone without deploying any other layer. One command generates or safely merges `PreToolUse` / `Stop` / `UserPromptSubmit` / `PreInvocation` hook configs using `-B -S` for sub-20 ms cold starts. See [`docs/HOOK_PROTOCOL.md`](docs/HOOK_PROTOCOL.md) for the client-neutral wire contract and adapter guide:
 
 ```sh
 # 1. Preview generated Claude Code hooks JSON (never edits home directories automatically)
@@ -124,8 +127,23 @@ vesper install-hooks --client claude-code --dry-run
 # 2. Safely merge into a target settings.json (preserves existing plugins via atomic replace)
 vesper install-hooks --client claude-code --output /path/to/settings.json
 
+# 3. Emit the client-neutral generic hook descriptor JSON (for Cursor, Codex, or custom orchestrators)
+vesper install-hooks --client generic --dry-run
+
 # Also supports Antigravity hook format
 vesper install-hooks --client antigravity --dry-run
+```
+
+To lock project-specific files under G6 cryptographic unlock requirements without modifying built-in constitution rules, place a `.vesper/protected_paths.json` file in your workspace (or point `VESPER_PROTECTED_PATHS_FILE` to it; schema in `01_contracts/protected_paths.schema.json`):
+
+```json
+{
+  "schema_version": "1.0",
+  "protected_paths": ["deploy/prod/k8s.yaml"],
+  "protected_basenames": ["billing_rules.py"],
+  "protected_dir_segments": ["migrations"],
+  "protected_globs": ["**/*.tfstate"]
+}
 ```
 
 A reference configuration template is also kept in `03_guards/redline_guard_hooks.json`. To sign an offline G6 protected-path unlock envelope:
@@ -163,8 +181,8 @@ vesper doctor --json
 # 2. End-to-end synthetic 5-layer walkthrough (generates offline cockpit.html)
 vesper --state-dir /path/to/vesper-state nightwatch-demo --out /path/to/demo-output --json
 
-# 3. 4-gate isolated git worktree self-healing arbitration
-vesper arbitrate --repo /path/to/target-repo --finding /path/to/finding.json --json
+# 3. 4-gate isolated git worktree self-healing arbitration (alias: `vesper heal`)
+vesper heal --repo /path/to/target-repo --finding /path/to/finding.json --runner auto --sandbox-fallback auto --mode unattended --json
 
 # 4. 10-minute instant rollback journal
 vesper --state-dir /path/to/vesper-state undo snapshot --target /path/to/draft.md --json
@@ -191,8 +209,8 @@ vesper --state-dir /path/to/vesper-state undo tombstone-list --json
 
 | Layer | Directory | Current Status |
 | :--- | :--- | :--- |
-| **Guards & Arbitration (Core)** | `03_guards/` | `redline_guard` (`_redline_ast`, `_redline_crypto`; dual-protocol + heredoc/pipe + `shlex`/`ast` + cryptographic G6), `heal_arbiter`, `undo_journal` (instant snapshots + 30-day same-volume tombstones), `escalation_triage`, `evolution_guard`, `privacy_lint` |
-| **Contracts & Kernel (Core)** | `01_contracts/`, `02_kernel/` | 7 JSON Schemas (`envelope`, `finding`, `undo`, `triage`, `constitution`, `jit_receipt`, `council`), `adapters` (`GitVcsUndoAdapter`, `MacOsSandboxExecRunner`, `SrtSandboxRunnerAdapter`; `JjVcsUndoAdapter` experimental reserved), `brain_db`, `compiler_6op`, `constitution_compiler`, `fast_scan_cache`, `event_kernel` |
+| **Guards & Arbitration (Core)** | `03_guards/` | `redline_guard` (`_redline_ast`, `_redline_crypto`; tri-protocol `claude-code`/`antigravity`/`generic` + custom G6 `protected_paths.json` + heredoc/pipe + `shlex`/`ast` + cryptographic G6), `heal_arbiter` (Seatbelt/bwrap/srt + unattended fail-closed), `undo_journal` (instant snapshots + 30-day same-volume tombstones), `escalation_triage`, `evolution_guard`, `privacy_lint` |
+| **Contracts & Kernel (Core)** | `01_contracts/`, `02_kernel/` | 9 JSON Schemas (`envelope`, `finding`, `undo`, `triage`, `constitution`, `jit_receipt`, `council`, `hook_protocol`, `protected_paths`), `adapters` (`GitVcsUndoAdapter`, `MacOsSandboxExecRunner`, `BubblewrapSandboxRunner`, `SrtSandboxRunnerAdapter`, container cgroup memory helpers; `JjVcsUndoAdapter` experimental reserved), `brain_db`, `compiler_6op`, `constitution_compiler`, `fast_scan_cache`, `event_kernel` |
 | **Rule Source (Core)** | `00_constitution/` | Dual-layer (software + OS) red-line rule source `redlines.json` protected by local hooks and cryptographic verification |
 | **Cockpit (Experimental)** | `04_cockpit/` | Rule-based routing prototype (`intent_compiler`), 7-line decision card & `/usr/bin/say` briefing (`decision_card`), offline zero-external-link cockpit (`cockpit_ui`) |
 | **Engines & Playbooks (Experimental)** | `05_engines/`, `06_playbooks/` | `jit_crystallizer`, `tournament_arena`, SQLite FTS5 local index & 1-hop recall (`knowledge_graph`), multiprocess 5-lane blind racer (`nightwatch_racer`); `06_playbooks/` template placeholder |
@@ -204,12 +222,14 @@ vesper --state-dir /path/to/vesper-state undo tombstone-list --json
 Continuous integration runs across **`ubuntu-latest` and `macos-latest` × Python `3.9`, `3.11`, `3.12`** (`.github/workflows/ci.yml`), verifying the full unit suite, `privacy_lint`, `vesper doctor`, offline zero-dependency wheel install, English-only doc/CLI lint, and Linux `systemd` unit generation.
 
 ```sh
-# 1. Run full unit & red-team regression suite (219 tests, zero .pyc residue)
+# 1. Run full unit & red-team regression suite (zero .pyc residue)
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 
 # 2. Run Day-0 zero-privacy gate
 PYTHONDONTWRITEBYTECODE=1 python3 -B 03_guards/privacy_lint.py --root . --json
 ```
 
+- Release history: [CHANGELOG.md](CHANGELOG.md).
+- Client-neutral hook wire spec & adapter guide: [docs/HOOK_PROTOCOL.md](docs/HOOK_PROTOCOL.md).
 - Issues, discussions, and Pull Requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - Released under the [MIT License](LICENSE).

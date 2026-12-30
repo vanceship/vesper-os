@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """VesperOS Physical Red-Line Lifecycle Hook Guard (`03_guards/redline_guard.py`).
 
-Pure-stdlib lifecycle hook CLI supporting both Antigravity native protojson (`antigravity`)
-and Claude Code Hooks (`claude-code`) protocols via `--protocol auto|antigravity|claude-code`.
-Engineered for fast cold start (`python3 -B -S`) via minimal top-level imports, lazy
-per-gate regex compilation, and on-demand sibling modules (`_redline_ast.py`,
-`_redline_crypto.py`, `escalation_triage.py`). Always exits 0 with fail-closed deny JSON.
+Pure-stdlib lifecycle hook CLI supporting Antigravity (`antigravity`), Claude Code Hooks
+(`claude-code`), and the client-neutral JSON protocol (`generic`) via
+`--protocol auto|antigravity|claude-code|generic`. Engineered for fast cold start
+(`python3 -B -S`) via minimal top-level imports, lazy per-gate regex compilation, and
+on-demand sibling modules (`_redline_ast.py`, `_redline_crypto.py`, `escalation_triage.py`).
+Always exits 0 with fail-closed deny JSON.
 """
 
 from __future__ import annotations
@@ -56,12 +57,12 @@ _DEEP_SHELL_BINS: frozenset[str] = frozenset(
     {
         "env", "command", "builtin", "nohup", "nice", "time", "sudo", "doas", "exec", "timeout",
         "sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "eval",
-        "rm", "find", "tee", "cp", "mv", "truncate", "install", "ln", "sed",
+        "rm", "unlink", "find", "tee", "cp", "mv", "truncate", "install", "ln", "sed",
     }
 )
 _G1_CRED_HINTS = ("security", "gh", "gcloud", "aws", "env", "export", "declare", "set", "$", "sign-envelope")
 _G3_HINTS = ("rm", "reset", "clean", "stash", "mkfs", "dd", "chmod", ">", "tee")
-_G6_WRITE_HINTS = (">", "tee", "sed", "cp", "mv", "rm", "truncate", "install", "ln")
+_G6_WRITE_HINTS = (">", "tee", "sed", "cp", "mv", "rm", "unlink", "truncate", "install", "ln")
 _G6_INTERP_HINTS = ("node", "perl", "ruby")
 _G2_NON_HTTP_HINTS = ("publish", "upload", "push", "scp", "rsync")
 _G5_HINTS = ("unittest", "pytest", "npm", "cargo", "go", "log", "diff", "grep", "find", "logs")
@@ -69,6 +70,16 @@ _G7_HINTS = ("needs-you", "needs_you", "escalate")
 _CLAUDE_TOOL_MAP = {
     "bash": "run_command", "read": "read_file", "write": "write_file",
     "edit": "edit_file", "multiedit": "edit_file", "grep": "grep_search", "glob": "grep_search",
+}
+_GENERIC_TOOL_MAP = {
+    "shell": "run_command", "bash": "run_command", "exec": "run_command", "run_command": "run_command",
+    "read": "read_file", "read_file": "read_file",
+    "write": "write_file", "write_file": "write_file",
+    "edit": "edit_file", "edit_file": "edit_file",
+    "delete": "delete_file", "delete_file": "delete_file",
+    "search": "grep_search", "grep": "grep_search",
+    "subagent": "invoke_subagent", "spawn_agent": "invoke_subagent",
+    "http_fetch": "web_fetch", "web_fetch": "web_fetch",
 }
 
 _RE_CACHE: dict[str, re.Pattern[str]] = {}
@@ -189,6 +200,10 @@ def _load_crypto():
     return _load_sibling("vesper_redline_crypto", "_redline_crypto.py")
 
 
+def _load_policy():
+    return _load_sibling("vesper_redline_policy", "_redline_policy.py")
+
+
 def _load_triage():
     return _load_sibling("vesper_escalation_triage", "escalation_triage.py")
 
@@ -263,7 +278,8 @@ def _is_protected_constitution_path(raw_path: str) -> bool:
     cleaned = raw_path.strip().strip("'\"")
     if not cleaned:
         return False
-    parts = [p.lower() for p in cleaned.replace("\\", "/").split("/") if p]
+    fwd = cleaned.replace("\\", "/")
+    parts = [p.lower() for p in fwd.split("/") if p]
     if not parts:
         return False
     if parts[-1] in _PROTECTED_BASENAMES or any(seg in _PROTECTED_DIR_SEGMENTS for seg in parts):
@@ -272,7 +288,42 @@ def _is_protected_constitution_path(raw_path: str) -> bool:
         gi = parts.index(".git")
         if gi + 1 < len(parts) and parts[gi + 1] in ("config", "hooks"):
             return True
+    if ".vesper" in parts:
+        vi = parts.index(".vesper")
+        if vi + 1 < len(parts) and parts[vi + 1] == "protected_paths.json":
+            return True
+    if ".." in parts:
+        norm_parts = [p.lower() for p in os.path.normpath(fwd).replace("\\", "/").split("/") if p]
+        if norm_parts:
+            if norm_parts[-1] in _PROTECTED_BASENAMES or any(seg in _PROTECTED_DIR_SEGMENTS for seg in norm_parts):
+                return True
+            if ".vesper" in norm_parts:
+                vi = norm_parts.index(".vesper")
+                if vi + 1 < len(norm_parts) and norm_parts[vi + 1] == "protected_paths.json":
+                    return True
     return ".agents" in parts and "rules" in parts
+
+
+def _has_custom_protected_policy(payload: dict, cwd: str | None) -> bool:
+    if (
+        payload.get("protectedPathsFile") is not None
+        or payload.get("protected_paths_file") is not None
+        or os.environ.get("VESPER_PROTECTED_PATHS_FILE", "").strip()
+    ):
+        return True
+    return bool(cwd and os.path.lexists(os.path.join(cwd, ".vesper", "protected_paths.json")))
+
+
+def _resolve_protected_path_policy(payload: dict, cwd: str | None):
+    if not _has_custom_protected_policy(payload, cwd):
+        return _is_protected_constitution_path, None
+    pol_mod = _load_policy()
+    custom_policy, err = pol_mod.load_custom_protected_policy(payload, cwd)
+    if err is not None:
+        return _is_protected_constitution_path, err
+    if custom_policy is None:
+        return _is_protected_constitution_path, None
+    return pol_mod.make_protected_path_matcher(custom_policy, _is_protected_constitution_path), None
 
 
 def _is_critical_root_target(raw_path: str) -> bool:
@@ -284,16 +335,16 @@ def _is_critical_root_target(raw_path: str) -> bool:
     )
 
 
-def _ast_callbacks() -> dict:
+def _ast_callbacks(is_protected_path=None) -> dict:
     return {
         "is_secret_path": _is_secret_path,
         "is_critical_root": _is_critical_root_target,
-        "is_protected_path": _is_protected_constitution_path,
+        "is_protected_path": _is_protected_constitution_path if is_protected_path is None else is_protected_path,
         "check_g1_raw_cred": _is_g1_raw_cred_or_secret,
     }
 
 
-def _evaluate_shell_semantics(cmd_text: str) -> dict:
+def _evaluate_shell_semantics(cmd_text: str, is_protected_path=None) -> dict:
     """Fast-path simple plain ASCII commands; lazy-load `_redline_ast.py` for complex/stream/Python commands."""
     if cmd_text.isascii() and not any(ch in _SHELL_META_CHARS for ch in cmd_text) and "$" not in cmd_text and "`" not in cmd_text:
         toks = cmd_text.split()
@@ -322,7 +373,7 @@ def _evaluate_shell_semantics(cmd_text: str) -> dict:
                     "g6_write_targets": [],
                     "unverified_pipe_reason": None,
                 }
-    return _load_ast().analyze_shell_command(cmd_text, _ast_callbacks(), 0)
+    return _load_ast().analyze_shell_command(cmd_text, _ast_callbacks(is_protected_path), 0)
 
 
 def _rewrite_g4_cli_model_lock(cmd: str) -> tuple[str, str] | None:
@@ -430,6 +481,8 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
     path_values = [args[pk] for pk in ("Path", "TargetFile", "AbsolutePath", "SearchPath", "SearchDirectory", "path") if isinstance(args.get(pk), str)]
     content_text = next((args[ck] for ck in ("Content", "Replacement", "content") if isinstance(args.get(ck), str)), None)
 
+    is_protected_fn, custom_policy_err = _resolve_protected_path_policy(payload, cwd)
+
     sem_g1: str | None = None
     sem_g3: str | None = None
     sem_g2 = False
@@ -443,7 +496,7 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
             if tool_lower in SHELL_TOOL_NAMES:
                 return {"decision": "deny", "reason": "[FAIL_CLOSED] Shell tool requires a non-empty, lexically valid command"}
         else:
-            sem = _evaluate_shell_semantics(cmd_text)
+            sem = _evaluate_shell_semantics(cmd_text, is_protected_path=is_protected_fn)
             if sem.get("parse_error") and tool_lower in SHELL_TOOL_NAMES:
                 return {"decision": "deny", "reason": "[FAIL_CLOSED] Shell tool requires a non-empty, lexically valid command"}
             sem_g1 = sem.get("g1_reason")
@@ -479,22 +532,25 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
             return {"decision": "deny", "reason": sem_unverified_pipe}
         return {"decision": "force_ask", "reason": sem_unverified_pipe.replace("in unattended mode ", "")}
 
-    # G6: Protected constitution & rule path mutation -> deny unless cryptographically unlocked
+    # G6: Protected constitution & custom rule path mutation -> deny unless cryptographically unlocked
+    if custom_policy_err is not None and (tool_lower in WRITE_TOOL_NAMES or is_shell):
+        return {"decision": "deny", "reason": custom_policy_err}
+
     protected_hits: list[str] = []
     if tool_lower in WRITE_TOOL_NAMES:
         for pval in path_values:
-            if _is_protected_constitution_path(pval):
+            if is_protected_fn(pval):
                 protected_hits.append(pval)
     if sem_g6:
         protected_hits.extend(sem_g6)
     if is_shell:
         if any(h in cmd_text for h in _G6_WRITE_HINTS):
             for m in _rx("g6_shell_write_target").finditer(cmd_text):
-                if _is_protected_constitution_path(m.group(1)):
+                if is_protected_fn(m.group(1)):
                     protected_hits.append(m.group(1))
         if not protected_hits and any(h in cmd_text for h in _G6_INTERP_HINTS) and _rx("g6_inline_interp").search(cmd_text):
             for tok in _rx("g6_token_split").split(cmd_text):
-                if tok and _is_protected_constitution_path(tok):
+                if tok and is_protected_fn(tok):
                     protected_hits.append(tok)
                     break
 
@@ -662,15 +718,34 @@ class HookProtocolAdapter:
 
     @staticmethod
     def detect_protocol(parsed, explicit_protocol: str = "auto") -> str:
-        if explicit_protocol in ("antigravity", "claude-code"):
+        if explicit_protocol in _EXPLICIT_PROTOCOLS:
             return explicit_protocol
         if isinstance(parsed, dict):
+            if parsed.get("protocol") == "generic":
+                return "generic"
+            if (
+                "event" in parsed
+                and any(k in parsed for k in ("tool", "assistant_message", "last_tool"))
+                and "hook_event_name" not in parsed
+                and "hookEventName" not in parsed
+                and "toolCall" not in parsed
+                and "tool_name" not in parsed
+            ):
+                return "generic"
             if any(k in parsed for k in ("hook_event_name", "tool_name", "tool_input", "stop_hook_active", "last_assistant_message")):
                 return "claude-code"
         return "antigravity"
 
     @staticmethod
     def render_fail_closed(protocol: str, reason: str, raw_event: str = "PreToolUse") -> dict:
+        if protocol == "generic":
+            return {
+                "protocol": "generic",
+                "schema_version": "1.0",
+                "event": raw_event or "PreToolUse",
+                "decision": "deny",
+                "reason": reason,
+            }
         if protocol == "claude-code":
             if raw_event == "Stop":
                 return {"decision": "block", "reason": reason}
@@ -698,6 +773,92 @@ class HookProtocolAdapter:
                     return None, "", {}, None
             return raw_ev, raw_ev, parsed, None
 
+        if protocol == "generic":
+            raw_ev = event_override if event_override != "auto" else str(parsed.get("event", "")).strip()
+            if not raw_ev:
+                if "tool" in parsed:
+                    raw_ev = "PreToolUse"
+                elif "assistant_message" in parsed or "stop_hook_active" in parsed:
+                    raw_ev = "Stop"
+                elif "last_tool" in parsed or "last_tool_output" in parsed or "previous_step_external" in parsed:
+                    raw_ev = "PreInvocation"
+                else:
+                    return None, "", {}, None
+
+            can: dict = {}
+            if isinstance(parsed.get("cwd"), str):
+                can["cwd"] = parsed["cwd"]
+            ws = parsed.get("workspace_paths")
+            if isinstance(ws, (list, tuple)):
+                can["workspacePaths"] = list(ws)
+            elif isinstance(parsed.get("cwd"), str):
+                can["workspacePaths"] = [parsed["cwd"]]
+            for src_k, dst_k in (
+                ("unattended", "unattended"), ("run_mode", "runMode"), ("actor_role", "actorRole"),
+                ("unlock_envelope", "unlock_envelope"), ("unlock_envelope_path", "unlock_envelope_path"),
+                ("protected_paths_file", "protected_paths_file"), ("protectedPathsFile", "protectedPathsFile"),
+                ("triage_policy_path", "triagePolicyPath"), ("triage_audit_log", "triageAuditLog"),
+            ):
+                if src_k in parsed:
+                    can[dst_k] = parsed[src_k]
+
+            if raw_ev == "PreToolUse":
+                tn_raw = parsed.get("tool")
+                if not isinstance(tn_raw, str) or not tn_raw.strip():
+                    can["toolCall"] = {"name": "", "args": {}}
+                    return "PreToolUse", "PreToolUse", can, None
+                mapped = _GENERIC_TOOL_MAP.get(tn_raw.strip().lower(), tn_raw.strip())
+                raw_ti = parsed.get("tool_input")
+                if raw_ti is None:
+                    raw_ti = {}
+                if not isinstance(raw_ti, dict):
+                    can["toolCall"] = {"name": mapped, "args": raw_ti}
+                    return "PreToolUse", "PreToolUse", can, None
+                ma = dict(raw_ti)
+                if isinstance(raw_ti.get("command"), str):
+                    ma["CommandLine"] = raw_ti["command"]
+                if isinstance(raw_ti.get("file_path"), str):
+                    ma["Path"] = raw_ti["file_path"]
+                if isinstance(raw_ti.get("path"), str):
+                    ma["SearchPath"] = raw_ti["path"]
+                    if "Path" not in ma:
+                        ma["Path"] = raw_ti["path"]
+                if isinstance(raw_ti.get("content"), str):
+                    ma["Content"] = raw_ti["content"]
+                elif isinstance(raw_ti.get("new_content"), str):
+                    ma["Content"] = raw_ti["new_content"]
+                if isinstance(raw_ti.get("model"), str):
+                    ma["Model"] = raw_ti["model"]
+                can["toolCall"] = {"name": mapped, "args": ma}
+                return "PreToolUse", "PreToolUse", can, raw_ti
+
+            if raw_ev == "Stop":
+                can["stop_hook_active"] = bool(parsed.get("stop_hook_active", False))
+                if isinstance(parsed.get("assistant_message"), str):
+                    can["lastAssistantMessage"] = parsed["assistant_message"]
+                if isinstance(parsed.get("transcript_path"), str):
+                    can["transcriptPath"] = parsed["transcript_path"]
+                if isinstance(parsed.get("termination_reason"), str):
+                    can["terminationReason"] = parsed["termination_reason"]
+                if isinstance(parsed.get("execution_num"), int) and not isinstance(parsed.get("execution_num"), bool):
+                    can["executionNum"] = parsed["execution_num"]
+                if isinstance(parsed.get("continuation_active"), bool):
+                    can["continuationActive"] = parsed["continuation_active"]
+                return "Stop", "Stop", can, None
+
+            if raw_ev == "PreInvocation":
+                if isinstance(parsed.get("last_tool"), str):
+                    can["lastToolName"] = parsed["last_tool"]
+                if isinstance(parsed.get("last_tool_output"), str):
+                    can["lastToolOutput"] = parsed["last_tool_output"]
+                if parsed.get("previous_step_external") is True:
+                    can["previousStepExternal"] = True
+                if isinstance(parsed.get("transcript_path"), str):
+                    can["transcriptPath"] = parsed["transcript_path"]
+                return "PreInvocation", "PreInvocation", can, None
+
+            return raw_ev, raw_ev, can, None
+
         raw_ev = event_override if event_override != "auto" else str(parsed.get("hook_event_name", "")).strip()
         if not raw_ev:
             if "tool_name" in parsed or "tool_input" in parsed:
@@ -709,7 +870,7 @@ class HookProtocolAdapter:
             else:
                 return None, "", {}, None
 
-        can: dict = {}
+        can = {}
         if isinstance(parsed.get("cwd"), str):
             can["cwd"] = parsed["cwd"]
         ws = parsed.get("workspace_paths")
@@ -721,6 +882,7 @@ class HookProtocolAdapter:
             ("unattended", "unattended"), ("run_mode", "runMode"), ("actor_role", "actorRole"),
             ("actorRole", "actorRole"), ("unlockEnvelope", "unlockEnvelope"), ("unlockEnvelopePath", "unlockEnvelopePath"),
             ("unlock_envelope", "unlock_envelope"), ("unlock_envelope_path", "unlock_envelope_path"),
+            ("protectedPathsFile", "protectedPathsFile"), ("protected_paths_file", "protected_paths_file"),
             ("triage_policy_path", "triagePolicyPath"), ("triage_audit_log", "triageAuditLog"),
         ):
             if src_k in parsed:
@@ -781,6 +943,70 @@ class HookProtocolAdapter:
     def render_output(internal: dict, *, protocol: str, raw_event: str, original_tool_input: dict | None) -> dict:
         if protocol == "antigravity":
             return internal
+        if protocol == "generic":
+            if raw_event == "PreToolUse":
+                dec_raw = str(internal.get("decision", "deny"))
+                dec = "allow" if dec_raw == "allow" else ("ask" if dec_raw == "force_ask" else "deny")
+                out: dict = {
+                    "protocol": "generic",
+                    "schema_version": "1.0",
+                    "event": "PreToolUse",
+                    "decision": dec,
+                }
+                if isinstance(internal.get("reason"), str) and internal["reason"]:
+                    out["reason"] = internal["reason"]
+                ow = internal.get("overwrite")
+                if isinstance(ow, dict) and ow:
+                    orig = original_tool_input if isinstance(original_tool_input, dict) else {}
+                    upd = dict(orig)
+                    for k, v in ow.items():
+                        if k == "CommandLine":
+                            upd["command"] = v
+                        elif k == "Model":
+                            upd["model" if ("model" in orig or "Model" not in orig) else "Model"] = v
+                        elif k == "Path":
+                            upd["file_path" if ("file_path" in orig and "path" not in orig) else "path"] = v
+                        elif k == "Content":
+                            upd["new_content" if ("new_content" in orig and "content" not in orig) else "content"] = v
+                        else:
+                            upd[k] = v
+                    out["updated_input"] = upd
+                return out
+            if raw_event == "Stop":
+                dec_raw = str(internal.get("decision", "deny"))
+                dec = "allow" if dec_raw == "allow" else ("continue" if dec_raw == "continue" else "deny")
+                out = {
+                    "protocol": "generic",
+                    "schema_version": "1.0",
+                    "event": "Stop",
+                    "decision": dec,
+                }
+                if isinstance(internal.get("reason"), str) and internal["reason"]:
+                    out["reason"] = internal["reason"]
+                return out
+            if raw_event == "PreInvocation":
+                out = {
+                    "protocol": "generic",
+                    "schema_version": "1.0",
+                    "event": "PreInvocation",
+                    "decision": "allow",
+                }
+                steps = internal.get("injectSteps")
+                if isinstance(steps, list) and steps:
+                    msgs: list[str] = []
+                    for step in steps:
+                        if isinstance(step, dict):
+                            sm = step.get("systemMessage")
+                            if isinstance(sm, dict) and isinstance(sm.get("systemMessage"), str) and sm["systemMessage"]:
+                                msgs.append(sm["systemMessage"])
+                    if msgs:
+                        out["inject_messages"] = msgs
+                return out
+            return HookProtocolAdapter.render_fail_closed(
+                "generic",
+                str(internal.get("reason", "[FAIL_CLOSED] Unsupported event")),
+                raw_event=raw_event or "PreToolUse",
+            )
         if raw_event == "PreToolUse":
             dec = str(internal.get("decision", "deny"))
             hso: dict = {
@@ -819,7 +1045,7 @@ def evaluate_hook_raw(
     now: float | None = None,
 ) -> dict:
     """Evaluate raw JSON hook input and return protocol-specific dict (100% fail-closed)."""
-    eff_proto = protocol if protocol in ("antigravity", "claude-code") else "antigravity"
+    eff_proto = protocol if protocol in _EXPLICIT_PROTOCOLS else "antigravity"
     ev_hint = event_override if event_override != "auto" else "PreToolUse"
     try:
         if not isinstance(raw_stdin, str) or not raw_stdin.strip():
@@ -842,7 +1068,7 @@ def evaluate_hook_raw(
                 eff_mode = "interactive"
             internal = _evaluate_pre_tool_use(can_pay, eff_mode, now)
         elif can_ev == "Stop":
-            internal = {"decision": "allow"} if (eff_proto == "claude-code" and can_pay.get("stop_hook_active") is True) else _evaluate_stop(can_pay)
+            internal = {"decision": "allow"} if (eff_proto in ("claude-code", "generic") and can_pay.get("stop_hook_active") is True) else _evaluate_stop(can_pay)
         elif can_ev == "PreInvocation":
             internal = _evaluate_pre_invocation(can_pay)
         else:
@@ -855,17 +1081,18 @@ def evaluate_hook_raw(
 
 _VALID_EVENTS = frozenset({"auto", "PreToolUse", "Stop", "PreInvocation", "UserPromptSubmit"})
 _VALID_MODES = frozenset({"auto", "interactive", "unattended"})
-_VALID_PROTOCOLS = frozenset({"auto", "antigravity", "claude-code"})
+_EXPLICIT_PROTOCOLS = frozenset({"antigravity", "claude-code", "generic"})
+_VALID_PROTOCOLS = frozenset({"auto", "antigravity", "claude-code", "generic"})
 
 
 def _parse_cli_args_fast(raw_argv: list[str]) -> tuple[str, str, str]:
     if "-h" in raw_argv or "--help" in raw_argv:
         import argparse
 
-        p = argparse.ArgumentParser(description="VesperOS Physical Red-Line Lifecycle Hook CLI (Antigravity & Claude Code, fail-closed).")
+        p = argparse.ArgumentParser(description="VesperOS Physical Red-Line Lifecycle Hook CLI (Antigravity, Claude Code & Generic, fail-closed).")
         p.add_argument("--event", choices=("auto", "PreToolUse", "Stop", "PreInvocation", "UserPromptSubmit"), default="auto")
         p.add_argument("--mode", choices=("auto", "interactive", "unattended"), default="auto")
-        p.add_argument("--protocol", choices=("auto", "antigravity", "claude-code"), default="auto")
+        p.add_argument("--protocol", choices=("auto", "antigravity", "claude-code", "generic"), default="auto")
         ns = p.parse_args(raw_argv)
         return ns.event, ns.mode, ns.protocol
 
@@ -895,9 +1122,9 @@ def main(argv=None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     proto_hint, ev_hint = "antigravity", "PreToolUse"
     for idx, tok in enumerate(raw_argv):
-        if tok == "--protocol" and idx + 1 < len(raw_argv) and raw_argv[idx + 1] in ("antigravity", "claude-code"):
+        if tok == "--protocol" and idx + 1 < len(raw_argv) and raw_argv[idx + 1] in _EXPLICIT_PROTOCOLS:
             proto_hint = raw_argv[idx + 1]
-        elif tok.startswith("--protocol=") and tok.split("=", 1)[1] in ("antigravity", "claude-code"):
+        elif tok.startswith("--protocol=") and tok.split("=", 1)[1] in _EXPLICIT_PROTOCOLS:
             proto_hint = tok.split("=", 1)[1]
         elif tok == "--event" and idx + 1 < len(raw_argv) and raw_argv[idx + 1] != "auto":
             ev_hint = raw_argv[idx + 1]
@@ -912,7 +1139,7 @@ def main(argv=None) -> int:
 
     try:
         event, mode, protocol = _parse_cli_args_fast(raw_argv)
-        if protocol in ("antigravity", "claude-code"):
+        if protocol in _EXPLICIT_PROTOCOLS:
             proto_hint = protocol
         if event != "auto":
             ev_hint = event

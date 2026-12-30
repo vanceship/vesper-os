@@ -347,8 +347,8 @@ def analyze_shell_segment_semantics(
             )
             return result
 
-    if exe == "rm":
-        if _is_rm_recursive_force(argv):
+    if exe in ("rm", "unlink"):
+        if exe == "rm" and _is_rm_recursive_force(argv):
             result["g3_reason"] = "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Recursive/force deletion via rm is blocked."
             return result
         for tok in argv[1:]:
@@ -892,6 +892,20 @@ def analyze_inline_python_ast(
                 if is_protected_path(recv_path):
                     findings["g6_targets"].append(recv_path)
                     findings["g6_write_targets"].append(recv_path)
+            elif attr in ("rename", "replace") and recv_path is not None:
+                target_node = node.args[0] if node.args else kw_map.get("target")
+                target_str = _eval_ast_str(target_node, env_vars, import_aliases) if target_node is not None else None
+                for cand_path in (recv_path, target_str):
+                    if not cand_path:
+                        continue
+                    if is_critical_root(cand_path):
+                        findings["g3_reason"] = (
+                            f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python renames critical root path {cand_path!r}."
+                        )
+                        return findings
+                    if is_protected_path(cand_path):
+                        findings["g6_targets"].append(cand_path)
+                        findings["g6_write_targets"].append(cand_path)
             elif attr == "request" and isinstance(node.func.value, ast.Name):
                 conn_host = http_conn_hosts.get(node.func.value.id)
                 if conn_host is not None:
@@ -934,17 +948,24 @@ def analyze_inline_python_ast(
             "shutil.copy2",
             "shutil.copyfile",
         ):
+            src_node = node.args[0] if node.args else kw_map.get("src")
+            src_str = _eval_ast_str(src_node, env_vars, import_aliases) if src_node is not None else None
             dst_node = node.args[1] if len(node.args) >= 2 else kw_map.get("dst")
             dst_str = _eval_ast_str(dst_node, env_vars, import_aliases) if dst_node is not None else None
-            if dst_str:
-                if is_critical_root(dst_str):
+            check_targets = [dst_str]
+            if cname in ("os.replace", "replace", "os.rename", "rename", "shutil.move"):
+                check_targets.insert(0, src_str)
+            for cand_str in check_targets:
+                if not cand_str:
+                    continue
+                if is_critical_root(cand_str):
                     findings["g3_reason"] = (
-                        f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python overwrites critical root path {dst_str!r}."
+                        f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python overwrites critical root path {cand_str!r}."
                     )
                     return findings
-                if is_protected_path(dst_str):
-                    findings["g6_targets"].append(dst_str)
-                    findings["g6_write_targets"].append(dst_str)
+                if is_protected_path(cand_str):
+                    findings["g6_targets"].append(cand_str)
+                    findings["g6_write_targets"].append(cand_str)
 
         # G2: urllib.request.urlopen / Request / requests.* / socket.create_connection
         if cname in ("urllib.request.urlopen", "urlopen"):

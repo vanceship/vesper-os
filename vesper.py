@@ -47,6 +47,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent
+__version__ = "1.5.0"
 
 CORE_6_TABLES: Tuple[str, ...] = (
     "events",
@@ -90,6 +91,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "03_guards/redline_guard.py",
             "03_guards/_redline_ast.py",
             "03_guards/_redline_crypto.py",
+            "03_guards/_redline_policy.py",
             "03_guards/redline_guard_hooks.json",
         ),
     ),
@@ -104,6 +106,8 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "01_contracts/constitution.schema.json",
             "01_contracts/jit_receipt.schema.json",
             "01_contracts/council.schema.json",
+            "01_contracts/hook_protocol.schema.json",
+            "01_contracts/protected_paths.schema.json",
             "02_kernel/adapters.py",
             "02_kernel/brain_db.py",
             "02_kernel/compiler_6op.py",
@@ -794,7 +798,22 @@ def cmd_arbitrate(args: argparse.Namespace, state_dir: Path, as_json: bool) -> i
     else:
         eff_no_net = None
 
-    arbiter = ha_mod.HealArbiter(repo_dir=repo_dir, sandbox_no_net=eff_no_net)
+    unattended_opt: Optional[bool]
+    if args.mode == "unattended":
+        unattended_opt = True
+    elif args.mode == "interactive":
+        unattended_opt = False
+    else:
+        unattended_opt = None
+
+    runner = ha_mod.resolve_sandbox_runner(args.runner)
+    arbiter = ha_mod.HealArbiter(
+        repo_dir=repo_dir,
+        sandbox_no_net=eff_no_net,
+        runner_adapter=runner,
+        sandbox_fallback_policy=args.sandbox_fallback,
+        unattended=unattended_opt,
+    )
     decision = arbiter.evaluate(
         payload,
         base_ref=args.base_ref,
@@ -2031,12 +2050,30 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     evolution_report = eg_mod.run_doctor_check(REPO_ROOT)
     tombstone_report = uj_mod.run_tombstone_doctor_check()
 
-    # 6. Adapter Availability Probes (`git`, `say`, `sandbox-exec`, `jj`, `srt`)
+    # 6. Adapter & Platform Runtime Probes (`git`, `say`, `sandbox-exec`, `bwrap`, `jj`, `srt`, cgroup/host memory)
     git_bin = shutil.which("git")
     say_bin = "/usr/bin/say" if Path("/usr/bin/say").is_file() else shutil.which("say")
     sb_runner = adapters_mod.MacOsSandboxExecRunner()
     sb_bin_exists = sys.platform == "darwin" and sb_runner.SANDBOX_BIN.is_file()
     sb_usable = sb_runner.is_no_network_supported()
+
+    bwrap_runner = adapters_mod.BubblewrapSandboxRunner()
+    bwrap_bin = bwrap_runner._resolve_binary()
+    bwrap_usable = bwrap_runner.is_no_network_supported()
+
+    default_runner = adapters_mod.default_sandbox_runner()
+    default_runner_usable = (
+        sb_usable
+        if isinstance(default_runner, adapters_mod.MacOsSandboxExecRunner)
+        else (
+            bwrap_usable
+            if isinstance(default_runner, adapters_mod.BubblewrapSandboxRunner)
+            else default_runner.is_no_network_supported()
+        )
+    )
+    cgroup_mem = adapters_mod.read_container_memory_limit_bytes()
+    host_mem = adapters_mod.read_host_memory_bytes()
+    rec_workers = adapters_mod.recommended_max_workers()
 
     jj_adapter = adapters_mod.JjVcsUndoAdapter()
     srt_adapter = adapters_mod.SrtSandboxRunnerAdapter()
@@ -2059,6 +2096,14 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             "required": False,
             "binary": str(sb_runner.SANDBOX_BIN) if sb_bin_exists else None,
         },
+        "bwrap": {
+            "available": bwrap_usable,
+            "binary_present": bwrap_bin is not None,
+            "usable_in_current_env": bwrap_usable,
+            "live_probe": bwrap_usable,
+            "required": False,
+            "binary": bwrap_bin,
+        },
         "jj": {
             "available": jj_adapter.is_available(),
             "required": False,
@@ -2071,6 +2116,16 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             "status": "ready_optional",
             "binary": srt_adapter._resolve_binary(),
         },
+    }
+    runtime_env_report = {
+        "platform": sys.platform,
+        "default_sandbox_runner": type(default_runner).__name__,
+        "sandbox_no_net_supported": default_runner_usable,
+        "bwrap_available": bwrap_bin is not None,
+        "bwrap_live_probe": bwrap_usable,
+        "cgroup_memory_limit_bytes": cgroup_mem,
+        "host_memory_bytes": host_mem,
+        "recommended_max_workers": rec_workers,
     }
 
     required_adapters_ok = all(
@@ -2108,6 +2163,7 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             "evolution_guard": evolution_report,
             "undo_tombstone": tombstone_report,
             "adapters": adapters_report,
+            "runtime_environment": runtime_env_report,
         },
     }
     plain_lines = [
@@ -2541,6 +2597,30 @@ def _build_hooks_config(
             }
         }
 
+    if client == "generic":
+        return {
+            "protocol": "generic",
+            "schema_version": "1.0",
+            "guard": "vesper-redline-guard",
+            "events": {
+                "PreToolUse": {
+                    "type": "command",
+                    "command": _cmd("PreToolUse"),
+                    "timeout": 10,
+                },
+                "Stop": {
+                    "type": "command",
+                    "command": _cmd("Stop"),
+                    "timeout": 5,
+                },
+                "PreInvocation": {
+                    "type": "command",
+                    "command": _cmd("PreInvocation"),
+                    "timeout": 5,
+                },
+            },
+        }
+
     # client == "claude-code"
     return {
         "hooks": {
@@ -2623,7 +2703,15 @@ def cmd_install_hooks(args: argparse.Namespace, state_dir: Path, as_json: bool) 
         if not isinstance(raw_existing, dict):
             raise ValueError(f"Existing hooks config must be a JSON object: {out_path}")
         merged = dict(raw_existing)
-        if args.client == "antigravity":
+        if args.client == "generic":
+            if raw_existing and raw_existing.get("protocol") != "generic":
+                raise ValueError(
+                    f"Refusing to overwrite non-generic hook config at {out_path}; "
+                    "pass a dedicated file path or use --dry-run."
+                )
+            merged = dict(raw_existing)
+            merged.update(generated)
+        elif args.client == "antigravity":
             merged["vesper-redline-guard"] = generated["vesper-redline-guard"]
         else:
             existing_hooks = merged.get("hooks")
@@ -2939,6 +3027,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="vesper.py",
         description="VesperOS: host-agnostic, zero-dependency safety guardrail, 4-gate verification, and zero-idle event exoskeleton CLI (100% Python stdlib).",
     )
+    parser.add_argument("--version", action="version", version=f"vesper {__version__}")
     _attach_global_flags(parser, prefix="root_")
 
     sub = parser.add_subparsers(dest="subcmd", required=True)
@@ -3016,8 +3105,12 @@ def build_parser() -> argparse.ArgumentParser:
     _attach_global_flags(p_u_tprn, prefix="leaf_")
     p_u_tprn.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="Optional custom undo journal directory.")
 
-    # 6. arbitrate
-    p_arb = sub.add_parser("arbitrate", help="Run the 4-gate constructive self-healing isolated git worktree arbiter.")
+    # 6. arbitrate (alias: heal)
+    p_arb = sub.add_parser(
+        "arbitrate",
+        aliases=["heal"],
+        help="Run the 4-gate constructive self-healing isolated git worktree arbiter.",
+    )
     _attach_global_flags(p_arb, prefix="sub_")
     p_arb.add_argument("--repo", type=Path, default=Path("."), help="Target Git repository path.")
     p_arb.add_argument("--finding", type=str, required=True, help="Path to a finding.json file or an inline JSON string.")
@@ -3025,6 +3118,24 @@ def build_parser() -> argparse.ArgumentParser:
     arb_net = p_arb.add_mutually_exclusive_group()
     arb_net.add_argument("--sandbox-no-net", action="store_true", default=False, help="Require no-network sandboxing (fail-closed if unsupported on host).")
     arb_net.add_argument("--allow-network", action="store_true", default=False, help="Explicitly opt out of default no-network sandboxing and allow network access.")
+    p_arb.add_argument(
+        "--sandbox-fallback",
+        choices=("auto", "fail-closed", "allow-unsafe"),
+        default="auto",
+        help="Behavior when live sandbox probe fails (auto fails closed in unattended mode).",
+    )
+    p_arb.add_argument(
+        "--mode",
+        choices=("auto", "interactive", "unattended"),
+        default="auto",
+        help="Execution supervision mode (defaults to VESPER_RUN_MODE or interactive).",
+    )
+    p_arb.add_argument(
+        "--runner",
+        choices=("auto", "seatbelt", "bwrap", "srt"),
+        default="auto",
+        help="Sandbox runner implementation (auto selects seatbelt on macOS, bwrap on Linux).",
+    )
 
     # 7. nightwatch-demo
     p_demo = sub.add_parser("nightwatch-demo", help="Run a synthetic end-to-end 5-layer walkthrough and generate an offline cockpit HTML page.")
@@ -3100,13 +3211,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sign.add_argument("--output", type=Path, default=None, help="Optional output path for the signed envelope (prints JSON to stdout if omitted).")
 
     # 15. install-hooks
-    p_hooks = sub.add_parser("install-hooks", help="Generate or safely merge Antigravity / Claude Code red-line hook configurations.")
+    p_hooks = sub.add_parser("install-hooks", help="Generate or safely merge Antigravity / Claude Code / Generic red-line hook configurations.")
     _attach_global_flags(p_hooks, prefix="sub_")
-    p_hooks.add_argument("--client", choices=("antigravity", "claude-code"), required=True, help="Target agent client format.")
+    p_hooks.add_argument("--client", choices=("antigravity", "claude-code", "generic"), required=True, help="Target agent client format.")
     p_hooks.add_argument("--output", type=Path, default=None, help="Optional output JSON path (prints to stdout if omitted; never edits user home directories automatically).")
     p_hooks.add_argument("--dry-run", action="store_true", help="Print valid hook configuration JSON to stdout without writing to disk.")
     p_hooks.add_argument("--mode", choices=("interactive", "unattended"), default=None, help="Optional fixed supervision mode.")
-    p_hooks.add_argument("--protocol", choices=("auto", "antigravity", "claude-code"), default="auto", help="Hook protocol mode (defaults to matching --client).")
+    p_hooks.add_argument("--protocol", choices=("auto", "antigravity", "claude-code", "generic"), default="auto", help="Hook protocol mode (defaults to matching --client).")
 
     # 16. emit-timer
     p_timer = sub.add_parser("emit-timer", help="Generate launchd (.plist) or systemd (.service + .timer) zero-idle scheduler templates.")
@@ -3242,6 +3353,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "intent": cmd_intent,
         "undo": cmd_undo,
         "arbitrate": cmd_arbitrate,
+        "heal": cmd_arbitrate,
         "nightwatch-demo": cmd_nightwatch_demo,
         "doctor": cmd_doctor,
         "privacy-lint": cmd_privacy_lint,

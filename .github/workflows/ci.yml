@@ -98,6 +98,15 @@ jobs:
           assert "-B -S" in cmd and "redline_guard.py" in cmd, cmd
           print("Installed hook command verified:", cmd)
           PYEOF
+          "$VENV_DIR/bin/vesper" install-hooks --client generic --dry-run > "$RUNNER_TEMP/pkg_hooks_generic.json"
+          "$VENV_DIR/bin/python" -B - << 'PYEOF'
+          import json, os
+          h = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_hooks_generic.json"), encoding="utf-8"))
+          assert h["protocol"] == "generic" and h["schema_version"] == "1.0", h
+          cmd = h["events"]["PreToolUse"]["command"]
+          assert "-B -S" in cmd and "--protocol generic" in cmd, cmd
+          print("Installed generic hook descriptor verified:", cmd)
+          PYEOF
           cd "$REPO_DIR"
           rm -rf "$VENV_DIR"
 
@@ -129,7 +138,7 @@ jobs:
                   violations.append((p.as_posix(), len(hits)))
           subcmds = [
               [], ["status"], ["init-db"], ["index-atoms"], ["intent"], ["undo"],
-              ["arbitrate"], ["nightwatch-demo"], ["doctor"], ["privacy-lint"],
+              ["arbitrate"], ["heal"], ["nightwatch-demo"], ["doctor"], ["privacy-lint"],
               ["triage"], ["compile-rules"], ["scan-cache-bench"], ["event-tick"],
               ["sign-envelope"], ["install-hooks"], ["emit-timer"],
               ["jit"], ["tournament"], ["evolve"],
@@ -167,3 +176,25 @@ jobs:
           if command -v systemd-analyze >/dev/null 2>&1; then
             systemd-analyze verify "$UNIT_DIR/vesper-event-tick.service" "$UNIT_DIR/vesper-event-tick.timer" || true
           fi
+
+      - name: Verify Linux container memory & bwrap live probe reporting
+        if: runner.os == 'Linux'
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B - << 'PYEOF'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "doctor.json"), encoding="utf-8"))
+          assert d["ok"] is True, d
+          rt = d["checks"]["runtime_environment"]
+          assert rt["default_sandbox_runner"] == "BubblewrapSandboxRunner", rt
+          assert isinstance(rt["bwrap_available"], bool), rt
+          assert isinstance(rt["bwrap_live_probe"], bool), rt
+          assert isinstance(rt["recommended_max_workers"], int) and rt["recommended_max_workers"] >= 1, rt
+          print(
+              f"Linux probe OK: runner={rt['default_sandbox_runner']} "
+              f"bwrap_available={rt['bwrap_available']} bwrap_live_probe={rt['bwrap_live_probe']} "
+              f"cgroup_mem={rt['cgroup_memory_limit_bytes']} host_mem={rt['host_memory_bytes']} "
+              f"recommended_max_workers={rt['recommended_max_workers']}"
+          )
+          PYEOF

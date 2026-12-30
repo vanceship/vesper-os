@@ -17,6 +17,7 @@ import dataclasses
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -39,10 +40,31 @@ def _load_kernel_adapters() -> ModuleType:
 
 
 _adapters = _load_kernel_adapters()
+BubblewrapSandboxRunner = _adapters.BubblewrapSandboxRunner
 GitVcsUndoAdapter = _adapters.GitVcsUndoAdapter
 MacOsSandboxExecRunner = _adapters.MacOsSandboxExecRunner
 SandboxRunnerAdapter = _adapters.SandboxRunnerAdapter
+SrtSandboxRunnerAdapter = _adapters.SrtSandboxRunnerAdapter
 VcsUndoAdapter = _adapters.VcsUndoAdapter
+default_sandbox_runner = _adapters.default_sandbox_runner
+
+VALID_SANDBOX_FALLBACK_POLICIES: frozenset[str] = frozenset({"auto", "fail-closed", "allow-unsafe"})
+VALID_RUNNER_NAMES: frozenset[str] = frozenset({"auto", "seatbelt", "bwrap", "srt"})
+
+
+def resolve_sandbox_runner(runner_name: str = "auto") -> SandboxRunnerAdapter:
+    """Resolve a named sandbox runner (`auto | seatbelt | bwrap | srt`)."""
+    if runner_name == "auto":
+        return default_sandbox_runner()
+    if runner_name == "seatbelt":
+        return MacOsSandboxExecRunner()
+    if runner_name == "bwrap":
+        return BubblewrapSandboxRunner()
+    if runner_name == "srt":
+        return SrtSandboxRunnerAdapter()
+    raise ValueError(
+        f"Invalid runner {runner_name!r}; expected one of {sorted(VALID_RUNNER_NAMES)}"
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -181,12 +203,43 @@ class HealArbiter:
         sandbox_no_net: Optional[bool] = None,
         vcs_adapter: Optional[VcsUndoAdapter] = None,
         runner_adapter: Optional[SandboxRunnerAdapter] = None,
+        sandbox_fallback_policy: str = "auto",
+        unattended: Optional[bool] = None,
     ) -> None:
+        if not isinstance(sandbox_fallback_policy, str) or sandbox_fallback_policy not in VALID_SANDBOX_FALLBACK_POLICIES:
+            raise ValueError(
+                f"Invalid sandbox_fallback_policy {sandbox_fallback_policy!r}; "
+                f"expected one of {sorted(VALID_SANDBOX_FALLBACK_POLICIES)}"
+            )
         self.repo_dir = Path(repo_dir).resolve()
-        self.runner: SandboxRunnerAdapter = runner_adapter or MacOsSandboxExecRunner()
+        self.sandbox_fallback_policy = sandbox_fallback_policy
+        self.unattended = (
+            bool(unattended)
+            if unattended is not None
+            else (os.environ.get("VESPER_RUN_MODE", "").strip().lower() == "unattended")
+        )
+        self.runner: SandboxRunnerAdapter = runner_adapter or default_sandbox_runner()
         supported = _runner_supports_no_network(self.runner)
         if sandbox_no_net is None:
-            self.sandbox_no_net = supported
+            if supported:
+                self.sandbox_no_net = True
+            elif sandbox_fallback_policy == "fail-closed" or (
+                sandbox_fallback_policy == "auto" and self.unattended
+            ):
+                runner_name = type(self.runner).__name__
+                reason = (
+                    "sandbox_fallback_policy='fail-closed'"
+                    if sandbox_fallback_policy == "fail-closed"
+                    else "unattended mode with sandbox_fallback_policy='auto'"
+                )
+                raise RuntimeError(
+                    f"HealArbiter fail-closed ({reason}): {runner_name} live sandbox probe failed "
+                    "in this environment (e.g. nested sandbox-exec rc=71 or missing Linux bwrap/userns). "
+                    "Install/enable a working OS sandbox, or explicitly opt in to unsandboxed execution "
+                    "with --sandbox-fallback allow-unsafe or --allow-network."
+                )
+            else:
+                self.sandbox_no_net = False
         elif sandbox_no_net is True:
             if not supported:
                 raise RuntimeError(
@@ -604,6 +657,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Explicitly exempt command execution from default network-denied sandboxing.",
     )
     parser.add_argument(
+        "--sandbox-fallback",
+        choices=("auto", "fail-closed", "allow-unsafe"),
+        default="auto",
+        help="Behavior when live sandbox probe fails (auto fails closed in unattended mode).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "interactive", "unattended"),
+        default="auto",
+        help="Execution supervision mode (defaults to VESPER_RUN_MODE env var or interactive).",
+    )
+    parser.add_argument(
+        "--runner",
+        choices=("auto", "seatbelt", "bwrap", "srt"),
+        default="auto",
+        help="Sandbox runner implementation (auto selects seatbelt on macOS, bwrap on Linux).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -629,9 +700,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         effective_no_net = None
 
+    unattended_opt: Optional[bool]
+    if args.mode == "unattended":
+        unattended_opt = True
+    elif args.mode == "interactive":
+        unattended_opt = False
+    else:
+        unattended_opt = None
+
     try:
-        arbiter = HealArbiter(repo_dir=args.repo, sandbox_no_net=effective_no_net)
-    except RuntimeError as exc:
+        runner = resolve_sandbox_runner(args.runner)
+        arbiter = HealArbiter(
+            repo_dir=args.repo,
+            sandbox_no_net=effective_no_net,
+            runner_adapter=runner,
+            sandbox_fallback_policy=args.sandbox_fallback,
+            unattended=unattended_opt,
+        )
+    except (RuntimeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     decision = arbiter.evaluate(

@@ -1,0 +1,59 @@
+# Changelog
+
+All notable changes to **VesperOS** are documented in this file.
+
+## [1.5.0] - 2026-12-30
+
+### Added
+- **Client-neutral hook protocol (`--protocol generic`)**:
+  - Added `01_contracts/hook_protocol.schema.json` (`schema_version: "1.0"`) specifying canonical stdin requests and uniform stdout responses for `PreToolUse`, `Stop`, and `PreInvocation`.
+  - Extended `03_guards/redline_guard.py` (`HookProtocolAdapter`) with deterministic auto-detection (`"protocol": "generic"` or neutral top-level keys) and neutral tool/input mapping (`shell`/`read`/`write`/`edit`/`delete`/`search`/`subagent`/`http_fetch` and `command`/`path`/`file_path`/`content`/`new_content`/`model`), preserving 100% fail-closed `decision: "deny"` exit-0 guarantees.
+  - Added [`docs/HOOK_PROTOCOL.md`](docs/HOOK_PROTOCOL.md) documenting the wire contract, mapping tables, examples, and a "Write Your Own `HookProtocolAdapter`" guide.
+  - Updated `vesper install-hooks` to support `--client generic --dry-run` (and safe output handling without blind overwriting).
+- **First-class Linux & container support**:
+  - Added `BubblewrapSandboxRunner` in `02_kernel/adapters.py` with cached live probing (`bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc --die-with-parent -- /bin/sh -c true`), read-only root + writable workspace/temp binds, credential directory read-only overlays (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`) placed after writable binds, and process-group `SIGKILL` timeouts.
+  - Added `default_sandbox_runner()` (`MacOsSandboxExecRunner` on macOS, `BubblewrapSandboxRunner` on Linux) and pure-stdlib container memory helpers (`read_container_memory_limit_bytes`, `read_host_memory_bytes`, `recommended_max_workers`) supporting cgroup v2 (`memory.max`) and v1 (`memory.limit_in_bytes`).
+  - Added `sandbox_fallback_policy` (`auto | fail-closed | allow-unsafe`), unattended fail-closed enforcement, and `--sandbox-fallback`, `--mode`, and `--runner {auto,seatbelt,bwrap,srt}` CLI flags to `03_guards/heal_arbiter.py` and `vesper arbitrate` / `vesper heal`.
+  - Updated `05_engines/nightwatch_racer.py` default `max_workers` to clamp safely via `recommended_max_workers(default=5)` while honoring explicit caller values.
+  - Extended `vesper doctor --json` with platform runner, `bwrap` live-probe, cgroup/host memory, and `recommended_max_workers` telemetry without failing hosts lacking `bwrap`.
+- **User-defined custom protected paths policy layer (G6 cryptographic lock)**:
+  - Added `01_contracts/protected_paths.schema.json` (`schema_version: "1.0"`, strict `additionalProperties: false`).
+  - Extended `03_guards/redline_guard.py` and `03_guards/_redline_ast.py` to discover custom policies via `VESPER_PROTECTED_PATHS_FILE`, payload `protectedPathsFile` / `protected_paths_file`, or `<cwd>/.vesper/protected_paths.json` with zero overhead on the default fast path.
+  - Enforced 6 mandatory security invariants: self-protection of policy files, additive union-only semantics, fail-closed validation (`[G6:PROTECTED_PATHS_POLICY_INVALID]`), full G6 cryptographic unlock compatibility (`ssh-ed25519` / `hmac-sha256`), coverage across file tools / shell / inline Python AST / renames / unlinks with call-local isolation, and lazy `fnmatch` loading.
+- **Release hygiene**:
+  - Added `CHANGELOG.md`, `vesper --version`, and pinned production install instructions to `@v1.5.0`.
+
+## [1.4.0] - 2026-12-30
+
+### Added
+- **JIT incremental crystallizer (`05_engines/jit_crystallizer.py`, `vesper jit`)** with SQLite WAL (`0600`) trajectory ledger, automatic promotion after verified successes, fail-closed 0-token `REUSE_RECEIPT` verification, and automatic `DEOPT_FALLBACK` + Immunity Bank recording.
+- **APFS CoW Tournament Arena (`05_engines/tournament_arena.py`, `vesper tournament`)** running offline 2-implementer vs 2-adversarial-oracle + JSONL Immunity Bank machine judging (`cp -cR` with symlink-safe `copytree` fallback).
+- **Self-evolution guard (`03_guards/evolution_guard.py`, `vesper evolve`)** with host-injected heterogeneous multi-vendor council receipt validation, frozen hot-path locks with single-use signed unlock envelopes & SQLite WAL nonce ledger, canonical-target anti-loop circuit breaker (`>= 2` consecutive failures), and 1-card 3-line morning digest (default `HOLD / NO-AUTO-MERGE`).
+- **30-day same-volume tombstone mode** in `03_guards/undo_journal.py` (`vesper undo tombstone-*`) with 6 hard safety locks (`ephemeral_roots` allowlist, sovereign data & `.vesper-keep` protection, `st_dev` check, symlink/traversal refusal, write-ahead `fsync` ledger, and restore collision protection).
+- Added JSON Schemas `01_contracts/jit_receipt.schema.json` and `01_contracts/council.schema.json`.
+
+### Fixed
+- Applied 6 independent red-team QA self-healing patches across `evolution_guard.py`, `undo_journal.py`, `jit_crystallizer.py`, `tournament_arena.py`, and `vesper.py`, backed by permanent regression tests (`tests/test_v14_qa_fixes.py`).
+
+## [1.3.1] - 2026-12-30
+
+### Added
+- Lazy-split `03_guards/redline_guard.py` with on-demand sibling modules `03_guards/_redline_ast.py` and `03_guards/_redline_crypto.py` to cut `-B -S` cold-start latency below 20 ms.
+- Static heredoc (`<<`/`<<-`), here-string (`<<<`), input redirection (`<`), and pipe (`|`) inspection closing `python3 - << EOF`, `printf | python3`, `curl | sh`, and `base64 -d | bash` blind spots.
+- GitHub Actions CI workflows (`.github/workflows/ci.yml` and `.github/workflows/macos-ci.yml`) covering Python `3.9`, `3.11`, `3.12`, zero-privacy lint, offline wheel install, pure-English gate, and Linux `systemd` unit verification.
+- Bilingual `README.zh-CN.md` mirror alongside pure-English `README.md`.
+
+### Fixed
+- Applied 8 independent red-team QA self-healing patches (glued redirections, fd duplication `2>&1`, noclobber `>|`, command-list structure, ANSI-C `$'...'` quoting, command substitution, Python attached option clusters `-W`/`-X`, G7 constitution trigger sync, and case-insensitive `.env` folding) with permanent regression tests (`tests/test_v131_qa_fixes.py`).
+
+## [1.3.0] - 2026-12-30
+
+### Added
+- Offline cryptographic G6 unlock envelope signing and verification (`ssh-ed25519` via host `ssh-keygen -Y` and `hmac-sha256` with nonce binding) plus `vesper sign-envelope`.
+- Dual-protocol hook support (`claude-code` and `antigravity`) and `vesper install-hooks`.
+- Zero-dependency pure-stdlib PEP 517 + PEP 660 build backend (`pyproject.toml`, `_vesper_build.py`) with isolated `vesper_os/` wheel packaging.
+- `vesper emit-timer` rendering `launchd` (`.plist`) and `systemd` (`.service` + `.timer`) templates for zero-idle `event-tick` scheduling.
+- Hardened Seatbelt sandbox probing (`MacOsSandboxExecRunner`), `SrtSandboxRunnerAdapter`, explicit `GitVcsUndoAdapter.verify_checkpoint` / `restore_checkpoint` split, and multiprocess `NightwatchRacer` isolation.
+
+### Fixed
+- Applied 7 independent red-team QA self-healing patches with permanent regression tests (`tests/test_v13_qa_fixes.py`).

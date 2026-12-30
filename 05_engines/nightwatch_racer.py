@@ -158,6 +158,23 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _default_recommended_max_workers(default: int = 5) -> int:
+    alias = "vesper_kernel_adapters"
+    mod = sys.modules.get(alias)
+    if mod is None:
+        adapter_path = Path(__file__).resolve().parents[1] / "02_kernel" / "adapters.py"
+        if adapter_path.is_file():
+            spec = importlib.util.spec_from_file_location(alias, str(adapter_path))
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[alias] = mod
+                spec.loader.exec_module(mod)
+    fn = getattr(mod, "recommended_max_workers", None) if mod is not None else None
+    if callable(fn):
+        return max(1, int(fn(default=default)))
+    return max(1, int(default))
+
+
 def _utc_day_str(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
 
@@ -540,7 +557,7 @@ class NightwatchRacer:
         race_id: Optional[str] = None,
         now: Optional[float] = None,
         parallel: bool = False,
-        max_workers: int = 5,
+        max_workers: Optional[int] = None,
         branch_timeout_sec: float = 30.0,
     ) -> Dict[str, object]:
         """在独立临时影子沙盒中执行 5 路盲赛马并裁决唯一胜出成品（支持真多进程并行隔离）。"""
@@ -699,7 +716,12 @@ class NightwatchRacer:
                     temp_parents.append(parent_p)
                     work_dirs.append(b_dir)
 
-                worker_cap = max(1, min(int(max_workers), len(five_specs)))
+                effective_workers = (
+                    _default_recommended_max_workers(default=5)
+                    if max_workers is None
+                    else int(max_workers)
+                )
+                worker_cap = max(1, min(effective_workers, len(five_specs)))
                 # Each lane gets its own single-worker pool: a crashing lane (BrokenProcessPool)
                 # cannot poison sibling lanes, and a hung lane's worker is SIGKILLed on timeout
                 # instead of blocking pool shutdown forever.

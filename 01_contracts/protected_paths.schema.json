@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vesper-os.local/schemas/protected_paths.schema.json",
+  "title": "VesperOS Custom Protected Paths Policy (G6 Cryptographic Lock)",
+  "description": "Additive user-defined G6 protected paths policy layer. Extends built-in constitution locks without ever weakening them.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "protected_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Exact relative or absolute file or directory paths locked under G6 cryptographic unlock requirements."
+    },
+    "protected_basenames": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Case-insensitive file basenames locked under G6 across all directories."
+    },
+    "protected_dir_segments": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Case-insensitive directory path segments whose files are locked under G6."
+    },
+    "protected_globs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Case-insensitive glob patterns (matched lazily via fnmatch) locked under G6."
+    }
+  }
+}

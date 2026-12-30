@@ -1,9 +1,11 @@
 """VesperOS pluggable kernel adapters for VCS isolation/undo and OS process sandboxing.
 
 Pure-stdlib implementations backed by native `git`, macOS `sandbox-exec` (with cached live
-Seatbelt probing and sensitive-path write denial), and `SrtSandboxRunnerAdapter` for
-`anthropics/sandbox-runtime` (`srt`). `JjVcsUndoAdapter` remains an experimental reserved
-slot not wired into production execution.
+Seatbelt probing and sensitive-path write denial), Linux `bubblewrap` (`bwrap` with cached
+live probing, `--unshare-net`, read-only root + writable workspace/temp, and credential
+read-only overlays), `SrtSandboxRunnerAdapter` for `anthropics/sandbox-runtime` (`srt`),
+and container cgroup/host memory-aware worker budget helpers. `JjVcsUndoAdapter` remains
+an experimental reserved slot not wired into production execution.
 """
 
 from __future__ import annotations
@@ -24,6 +26,107 @@ import uuid
 
 
 _SAFE_GIT_REV_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._/-]{0,127}$")
+_CGROUP_UNLIMITED_SENTINEL = 1 << 60
+_MEMINFO_TOTAL_RE = re.compile(r"^MemTotal:\s+(\d+)\s+kB\s*$", re.MULTILINE)
+_SENSITIVE_HOME_REL_PATHS: tuple[str, ...] = (".ssh", ".aws", ".gnupg", ".kube", ".netrc")
+
+
+def _is_within_any_root(target: Path, roots: Sequence[Path]) -> bool:
+    for root in roots:
+        try:
+            target.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def read_container_memory_limit_bytes(
+    cgroup_v2_path: Union[str, Path] = "/sys/fs/cgroup/memory.max",
+    cgroup_v1_path: Union[str, Path] = "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+) -> Optional[int]:
+    """Read Linux container memory limit in bytes from cgroup v2 (`memory.max`) or v1 fallback.
+
+    Handles cgroup v2 `"max"` and ignores cgroup v1 unlimited sentinels (`>= 1 << 60`).
+    Returns `None` when no finite container memory limit is detected.
+    """
+    try:
+        raw_v2 = Path(cgroup_v2_path).read_text(encoding="utf-8").strip()
+        if raw_v2 and raw_v2.lower() != "max":
+            val_v2 = int(raw_v2)
+            if 0 < val_v2 < _CGROUP_UNLIMITED_SENTINEL:
+                return val_v2
+    except (OSError, ValueError):
+        pass
+
+    try:
+        raw_v1 = Path(cgroup_v1_path).read_text(encoding="utf-8").strip()
+        if raw_v1:
+            val_v1 = int(raw_v1)
+            if 0 < val_v1 < _CGROUP_UNLIMITED_SENTINEL:
+                return val_v1
+    except (OSError, ValueError):
+        pass
+
+    return None
+
+
+def read_host_memory_bytes(meminfo_path: Union[str, Path] = "/proc/meminfo") -> Optional[int]:
+    """Best-effort pure-stdlib read of host physical memory in bytes."""
+    try:
+        raw = Path(meminfo_path).read_text(encoding="utf-8")
+        m = _MEMINFO_TOTAL_RE.search(raw)
+        if m:
+            total = int(m.group(1)) * 1024
+            if total > 0:
+                return total
+    except (OSError, ValueError):
+        pass
+
+    if hasattr(os, "sysconf"):
+        try:
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+            if page_size > 0 and phys_pages > 0:
+                return page_size * phys_pages
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    return None
+
+
+def recommended_max_workers(
+    default: int = 5,
+    per_worker_mb: int = 512,
+    *,
+    cgroup_v2_path: Union[str, Path] = "/sys/fs/cgroup/memory.max",
+    cgroup_v1_path: Union[str, Path] = "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    host_memory_bytes: Optional[int] = None,
+) -> int:
+    """Clamp worker parallelism safely to container cgroup / host memory budget (always >= 1)."""
+    safe_default = max(1, int(default))
+    safe_per_worker_mb = max(1, int(per_worker_mb))
+
+    cgroup_limit = read_container_memory_limit_bytes(
+        cgroup_v2_path=cgroup_v2_path,
+        cgroup_v1_path=cgroup_v1_path,
+    )
+    host_mem = host_memory_bytes if host_memory_bytes is not None else read_host_memory_bytes()
+
+    effective_bytes: Optional[int] = None
+    if cgroup_limit is not None and cgroup_limit > 0 and host_mem is not None and host_mem > 0:
+        effective_bytes = min(cgroup_limit, host_mem)
+    elif cgroup_limit is not None and cgroup_limit > 0:
+        effective_bytes = cgroup_limit
+    elif host_mem is not None and host_mem > 0:
+        effective_bytes = host_mem
+
+    if effective_bytes is None:
+        return safe_default
+
+    per_worker_bytes = safe_per_worker_mb * 1024 * 1024
+    budget_workers = effective_bytes // per_worker_bytes
+    return max(1, min(safe_default, int(budget_workers)))
 
 
 def _escape_seatbelt_string(value: str) -> str:
@@ -213,6 +316,189 @@ class MacOsSandboxExecRunner(SandboxRunnerAdapter):
         )
 
 
+class BubblewrapSandboxRunner(SandboxRunnerAdapter):
+    """Linux pure-stdlib sandbox adapter wrapping `bubblewrap` (`bwrap`).
+
+    Performs a cached live probe (`bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc
+    --die-with-parent -- /bin/sh -c true`) so unprivileged containers, disabled user namespaces,
+    or AppArmor denials are detected truthfully instead of relying on `shutil.which("bwrap")` alone.
+    """
+
+    def __init__(self, bwrap_binary: str = "bwrap") -> None:
+        self.bwrap_binary = bwrap_binary
+        self._no_net_supported_cache: Optional[bool] = None
+
+    def _resolve_binary(self) -> Optional[str]:
+        if not self.bwrap_binary:
+            return None
+        if os.sep in self.bwrap_binary or (os.altsep and os.altsep in self.bwrap_binary):
+            p = Path(self.bwrap_binary)
+            if p.is_file() and os.access(str(p), os.X_OK):
+                return str(p.resolve())
+            return None
+        return shutil.which(self.bwrap_binary)
+
+    def is_no_network_supported(self) -> bool:
+        """Return True iff running on Linux, `bwrap` exists, AND a live probe exits 0 (cached)."""
+        if self._no_net_supported_cache is not None:
+            return self._no_net_supported_cache
+
+        if not sys.platform.startswith("linux"):
+            self._no_net_supported_cache = False
+            return False
+
+        bwrap_bin = self._resolve_binary()
+        if bwrap_bin is None:
+            self._no_net_supported_cache = False
+            return False
+
+        try:
+            proc = subprocess.run(
+                [
+                    bwrap_bin,
+                    "--unshare-net",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                    "--die-with-parent",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "true",
+                ],
+                capture_output=True,
+                timeout=3.0,
+                check=False,
+            )
+            self._no_net_supported_cache = proc.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            self._no_net_supported_cache = False
+
+        return self._no_net_supported_cache
+
+    def is_available(self) -> bool:
+        """Alias for `is_no_network_supported()`."""
+        return self.is_no_network_supported()
+
+    def build_bwrap_argv(
+        self,
+        bwrap_bin: str,
+        base_argv: Sequence[str],
+        cwd: Path,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> list[str]:
+        """Construct deterministic `bwrap` argv with read-only root, writable cwd/tmp, and credential overlays."""
+        cwd_resolved = Path(cwd).resolve()
+        argv: list[str] = [
+            bwrap_bin,
+            "--unshare-net",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--die-with-parent",
+        ]
+
+        writable_roots: list[Path] = []
+        seen_binds: set[str] = set()
+
+        def _add_writable_bind(path_obj: Path) -> None:
+            resolved = path_obj.resolve()
+            if str(resolved) == "/":
+                return
+            key = str(resolved)
+            if key in seen_binds:
+                return
+            seen_binds.add(key)
+            argv.extend(["--bind", key, key])
+            writable_roots.append(resolved)
+
+        # Writable temporary directories (so tests/tools writing temp files work under `--ro-bind / /`)
+        tmp_candidates: list[str] = ["/tmp"]
+        env_tmpdir = (env.get("TMPDIR") if env else None) or os.environ.get("TMPDIR")
+        if env_tmpdir:
+            tmp_candidates.append(str(env_tmpdir))
+        for raw_tmp in tmp_candidates:
+            p_tmp = Path(raw_tmp)
+            if p_tmp.is_dir():
+                _add_writable_bind(p_tmp)
+
+        # Writable workspace directory
+        _add_writable_bind(cwd_resolved)
+
+        # Overlay sensitive credential paths read-only AFTER all writable binds if they exist
+        # and fall inside any writable bind so writes remain strictly denied.
+        home_resolved = Path.home().resolve()
+        for rel_cred in _SENSITIVE_HOME_REL_PATHS:
+            cred_path = home_resolved / rel_cred
+            if cred_path.exists():
+                cred_resolved = cred_path.resolve()
+                if _is_within_any_root(cred_resolved, writable_roots) or _is_within_any_root(
+                    cred_path, writable_roots
+                ):
+                    target_str = str(cred_resolved)
+                    argv.extend(["--ro-bind", target_str, target_str])
+
+        argv.append("--")
+        argv.extend(base_argv)
+        return argv
+
+    def run(
+        self,
+        cmd: Union[str, Sequence[str]],
+        cwd: Path,
+        timeout_sec: float = 30.0,
+        no_network: bool = False,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> CommandResult:
+        if timeout_sec <= 0:
+            raise ValueError("timeout_sec must be > 0")
+
+        if isinstance(cmd, str):
+            base_argv = ["/bin/sh", "-c", cmd]
+        else:
+            base_argv = [str(part) for part in cmd]
+            if not base_argv:
+                raise ValueError("cmd sequence must not be empty")
+
+        if no_network:
+            if not self.is_no_network_supported():
+                raise RuntimeError(
+                    "Network sandbox requested (no_network=True), "
+                    "but Linux bubblewrap (bwrap) is unavailable or blocked in this environment "
+                    "(verify bwrap installation, unprivileged user namespaces, or AppArmor policy)."
+                )
+            bwrap_bin = self._resolve_binary()
+            if bwrap_bin is None:
+                raise RuntimeError("Linux bubblewrap (bwrap) binary disappeared after probe.")
+            exec_argv = self.build_bwrap_argv(bwrap_bin, base_argv, Path(cwd), env=env)
+        else:
+            exec_argv = base_argv
+
+        return _run_subprocess_with_killpg(
+            exec_argv,
+            cwd=Path(cwd),
+            timeout_sec=timeout_sec,
+            env=env,
+        )
+
+
+def default_sandbox_runner() -> SandboxRunnerAdapter:
+    """Return the platform-native sandbox runner (`MacOsSandboxExecRunner` on macOS, `BubblewrapSandboxRunner` on Linux)."""
+    if sys.platform == "darwin":
+        return MacOsSandboxExecRunner()
+    if sys.platform.startswith("linux"):
+        return BubblewrapSandboxRunner()
+    return MacOsSandboxExecRunner()
+
+
 class SrtSandboxRunnerAdapter(SandboxRunnerAdapter):
     """Concrete process sandbox adapter backed by `anthropics/sandbox-runtime` (`srt`).
 
@@ -371,7 +657,7 @@ class GitVcsUndoAdapter(VcsUndoAdapter):
     """Default pure-stdlib VCS adapter backed by native `git` worktrees."""
 
     def __init__(self, runner: Optional[SandboxRunnerAdapter] = None) -> None:
-        self._runner = runner or MacOsSandboxExecRunner()
+        self._runner = runner or default_sandbox_runner()
 
     def _git(self, cwd: Path, args: Sequence[str], timeout_sec: float = 30.0) -> CommandResult:
         return self._runner.run(["git", *args], cwd=cwd, timeout_sec=timeout_sec, no_network=False)

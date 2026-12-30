@@ -2,13 +2,15 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v1.4.0` · `100% Python 标准库` · `运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可` · [English](README.md) | 简体中文
+`v1.5.0` · `100% Python 标准库` · `运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
 
-> 10 秒为 Claude Code 或 Antigravity 装上零依赖确定性物理护栏——拦截 `python -c` / heredoc 偷读 `.env`，用离线 `ssh-ed25519` 密钥锁死 `CLAUDE.md` / `SOUL.md`，阻断未授权 `git push` 与高价模型漂移，并在回复推锅“请手动打开终端运行”时自动打回重做。
+> 10 秒为 Claude Code、Antigravity 或任意智能体客户端（`--protocol generic`）装上零依赖确定性物理护栏——拦截 `python -c` / heredoc 偷读 `.env`，用离线 `ssh-ed25519` 密钥锁死 `CLAUDE.md` / `SOUL.md` 及自定义 `.vesper/protected_paths.json`，启用 Linux `bwrap` / macOS Seatbelt 断网沙盒与无人值守 fail-closed 保护，阻断未授权 `git push` 与高价模型漂移，并在回复推锅“请手动打开终端运行”时自动打回重做。
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.5.0
 vesper install-hooks --client claude-code --dry-run
+# 或输出客户端无关的通用钩子描述 JSON（供任意自定义客户端接入）：
+vesper install-hooks --client generic --dry-run
 ```
 
 ![VesperOS 架构图](docs/architecture-16x9.png)
@@ -46,8 +48,8 @@ vesper install-hooks --client claude-code --dry-run
 
 | 模块 | 路径 | 确定性硬能力 |
 | :--- | :--- | :--- |
-| **`redline_guard`** | `03_guards/redline_guard.py`（`_redline_ast.py`、`_redline_crypto.py`） | G1–G7 + `Stop` 反推锅生命周期门禁；按需惰性加载 `shlex` + `ast` 静态分析器，封堵内联 `python -c`、Heredoc（`<<`/`<<-`）、Here-String（`<<<`）、输入重定向（`<`）及管道喂解释器（`printf \| python3`、`curl \| sh`、`base64 -d \| bash`、无人值守模式未知脚本管道）盲区；G6 强制 `ssh-ed25519` / `hmac-sha256` 加密信封验签；原生双协议兼容 **Claude Code Hooks** 与 **Antigravity**；`-B -S` 冷启动实测 **`~18.0 ms`**（`read_file`）与 **`~18.1 ms`**（`git status`），较 `v1.3.0`（~40–45 ms）提速逾 2 倍。 |
-| **`heal_arbiter`** | `03_guards/heal_arbiter.py` | 独立临时 `git worktree` 四关建设性自愈裁决（`基线必败 -> 补丁转绿 -> 回归全绿 -> 回退重现`），默认自动探测无网 + 凭证目录禁写 Seatbelt 沙盒（`--sandbox-no-net` 强制 fail-closed，`--allow-network` 显式放行）。 |
+| **`redline_guard`** | `03_guards/redline_guard.py`（`_redline_ast.py`、`_redline_crypto.py`） | G1–G7 + `Stop` 反推锅生命周期门禁；按需惰性加载 `shlex` + `ast` 静态分析器，封堵内联 `python -c`、Heredoc（`<<`/`<<-`）、Here-String（`<<<`）、输入重定向（`<`）及管道喂解释器盲区；G6 强制 `ssh-ed25519` / `hmac-sha256` 加密信封验签，并支持可叠加的**用户自定义受保护路径策略层**（`01_contracts/protected_paths.schema.json`、`.vesper/protected_paths.json` 或 `VESPER_PROTECTED_PATHS_FILE`）；原生三协议兼容 **Claude Code Hooks**、**Antigravity** 与**客户端无关 `--protocol generic`**（详见 [钩子协议与适配器指南](docs/HOOK_PROTOCOL.md)）；默认未配置自定义策略时 `-B -S` 冷启动保持 **`<= 20 ms`**。 |
+| **`heal_arbiter`** | `03_guards/heal_arbiter.py` | 独立临时 `git worktree` 四关建设性自愈裁决（`基线必败 -> 补丁转绿 -> 回归全绿 -> 回退重现`），默认自动选择并实测探测平台原生无网 + 凭证目录禁写沙盒（**macOS Seatbelt `sandbox-exec`** 与 **Linux `bubblewrap` (`bwrap`)**）；无人值守模式下沙盒探测失败默认 **fail-closed**（`--sandbox-fallback auto\|fail-closed\|allow-unsafe`、`--mode auto\|interactive\|unattended`、`--runner auto\|seatbelt\|bwrap\|srt`、`--allow-network`）。 |
 | **`event_kernel`** | `02_kernel/event_kernel.py` | $0 确定性传感器/钩子滴答调度器，内置冷却、指纹去重与批量聚合；静默期严格 `should_wake=false`（零闲置 LLM 消耗），唤醒载荷硬压 `<= 500 B` UTF-8，配套 `vesper emit-timer` 生成 `launchd` / `systemd` 模板。 |
 | **`undo_journal`** | `03_guards/undo_journal.py` | macOS APFS `cp -c`（跨卷/Linux 自动降级 `copy2`）10 分钟 TTL 瞬时撤回日志与 SHA-256 校验恢复，内置 **30 天同卷墓碑删除模式**（6 道硬锁：`ephemeral_roots` 默认拒绝、主权数据与 `.vesper-keep` 硬阻断、同卷 `st_dev` 强校验、软链与路径穿越拦截、先 `fsync` 写前账本再原子改名、恢复碰撞拒绝覆盖）；`GitVcsUndoAdapter` 严格分离只读 `verify_checkpoint()` 与显式 `restore_checkpoint(paths=..., force=...)`。 |
 | **`evolution_guard`** | `03_guards/evolution_guard.py` | 离线确定性自进化护栏 4 道硬刹车：宿主注入异构多厂商会诊回执校验、核心热路径冻结锁（单次签名解锁信封 + SQLite WAL 一次性 Nonce 账本防重放）、规范目标指纹 SQLite 防死循环熔断器（连败 2 次强制熔断）以及 1 卡 3 行晨报摘要（默认 `HOLD / NO-AUTO-MERGE`）。 |
@@ -59,7 +61,7 @@ vesper install-hooks --client claude-code --dry-run
 - `02_kernel/brain_db.py` 与 `02_kernel/compiler_6op.py`：SQLite WAL 单库账本与 6 算子确定性编译管线。
 - `03_guards/privacy_lint.py`：第 0 天零隐私扫描门禁，拦截个人路径、密钥特征及可选外置明文 / SHA-256 黑名单。
 - `03_guards/escalation_triage.py`：G7 人类注意力防火墙，将例行自愈与伪装红灯上报挡回给协调者。
-- `02_kernel/adapters.py`：`GitVcsUndoAdapter`、`MacOsSandboxExecRunner` 与 `SrtSandboxRunnerAdapter`。
+- `02_kernel/adapters.py`：`GitVcsUndoAdapter`、`MacOsSandboxExecRunner`、Linux `BubblewrapSandboxRunner`、`default_sandbox_runner()`、`SrtSandboxRunnerAdapter` 以及纯标准库容器 cgroup v2/v1 与宿主机内存并发预算器（`recommended_max_workers`）。
 - `pyproject.toml`：100% 纯标准库 PEP 517/660 构建后端，零构建依赖、零运行时依赖。
 
 ---
@@ -78,14 +80,15 @@ vesper install-hooks --client claude-code --dry-run
 
 ### 生产密钥隔离与沙盒边界提示
 
-- **G6 解锁密钥**：生产环境强烈建议优先采用非对称 `ssh-ed25519`（人工离线私钥签发），避免在共享环境中仅依赖 HMAC 对称密钥。
-- **HealArbiter 沙盒自动探测**：`HealArbiter` 默认自动探测 `sandbox-exec`（在返回 `rc=71` 的嵌套沙盒或非 macOS 宿主机上会回退为联网执行）。如需严格 fail-closed 断网，请显式传入 `--sandbox-no-net`（或 `sandbox_no_net=True`）。
+- **G6 解锁密钥与自定义受保护路径**：生产环境强烈建议优先采用非对称 `ssh-ed25519`（人工离线私钥签发），避免在共享环境中仅依赖 HMAC 对称密钥。工作区 `<cwd>/.vesper/protected_paths.json`（或 `VESPER_PROTECTED_PATHS_FILE`）严格遵循**仅叠加不削弱、策略文件自身受保护、损坏/软链/超限即 fail-closed（`[G6:PROTECTED_PATHS_POLICY_INVALID]`）** 铁律。
+- **HealArbiter 沙盒实测探测与无人值守 Fail-Closed**：`HealArbiter` 自动选择 `MacOsSandboxExecRunner`（macOS）或 `BubblewrapSandboxRunner`（Linux）并做缓存实测探测。在**无人值守模式**（`--mode unattended` 或 `VESPER_RUN_MODE=unattended`）下，若实测探测失败（如嵌套 `sandbox-exec rc=71` 或缺少 Linux `bwrap`/userns），`--sandbox-fallback auto` 会直接 **fail-closed** 拒跑；显式传 `--sandbox-fallback fail-closed` 可全模式强制拒跑，或传 `--sandbox-fallback allow-unsafe` / `--allow-network` 显式放行。
+- **容器内存感知防 OOM**：`02_kernel/adapters.py` 读取 Linux cgroup v2（`memory.max`）/ v1（`memory.limit_in_bytes`）与宿主机物理内存，`nightwatch_racer` 默认按 `recommended_max_workers` 安全限流，`vesper doctor --json` 如实汇报平台沙盒与并发预算。
 
 ### 发布宿主机（macOS）显式未实测边界
 
 以下宿主配置已由 GitHub Actions Linux CI（`ubuntu-latest`）覆盖或在本地 macOS 发布宿主机上保持显式未实测声明：
 
-- Linux `systemd`（`systemd-analyze verify`）在 GitHub Actions `ubuntu-latest` CI 中验证；`bubblewrap`（`bwrap`）暂未内置封装。
+- Linux `systemd`（`systemd-analyze verify`）与 `BubblewrapSandboxRunner` 探测在 GitHub Actions `ubuntu-latest` CI 中运行；真实 Linux 内核 `bwrap --unshare-net` 执行需宿主机/容器允许非特权用户命名空间（本地 macOS 发布机通过 mock 探测与 argv 契约单测验证 `BubblewrapSandboxRunner`）。
 - 上游真实 `anthropics/sandbox-runtime`（`srt`）二进制联动。
 - 返回 `rc=71` 的受限嵌套沙盒容器实机环境。
 - 真实 Claude Code 宿主会话实时挂载联调。
@@ -97,8 +100,8 @@ vesper install-hooks --client claude-code --dry-run
 构建（`requires = []`）与运行（`dependencies = []`）均为 100% 标准库。安装后文件严格隔离在独立命名空间 `vesper_os/` 下，确保 `vesper doctor` 仅扫描包内文件而非整个 `site-packages`。
 
 ```sh
-# 方式 A：使用 uv 直接从 GitHub 安装（零第三方依赖）
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git
+# 方式 A：使用 uv 从 GitHub 安装锁定版本（零第三方依赖）
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.5.0
 
 # 方式 B：克隆后离线使用 uv 或 pipx 安装
 git clone https://github.com/vanceship/vesper-os.git
@@ -113,9 +116,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py doctor --json
 
 ---
 
-## 1 分钟挂载护栏（Claude Code 与 Antigravity）
+## 1 分钟挂载护栏（Claude Code、Antigravity 与通用协议）
 
-无需部署任何其他层级，即可独立启用 `redline_guard`。一条命令即可生成或安全合并 `PreToolUse` / `Stop` / `UserPromptSubmit` 钩子配置（默认附带 `-B -S` 旗标实现 20 ms 内冷启动）：
+无需部署任何其他层级，即可独立启用 `redline_guard`。一条命令即可生成或安全合并 `PreToolUse` / `Stop` / `UserPromptSubmit` / `PreInvocation` 钩子配置（默认附带 `-B -S` 旗标实现 20 ms 内冷启动）。客户端无关协议与自定义适配器指南详见 [`docs/HOOK_PROTOCOL.md`](docs/HOOK_PROTOCOL.md)：
 
 ```sh
 # 1. 预览生成的 Claude Code 钩子配置（绝不自动改写用户家目录）
@@ -124,8 +127,23 @@ vesper install-hooks --client claude-code --dry-run
 # 2. 安全合并至目标 settings.json（原子替换并保留原有其他插件）
 vesper install-hooks --client claude-code --output /path/to/settings.json
 
+# 3. 输出客户端无关通用钩子描述 JSON（供 Cursor、Codex 或自定义编排器接入）
+vesper install-hooks --client generic --dry-run
+
 # 同样支持 Antigravity 钩子格式
 vesper install-hooks --client antigravity --dry-run
+```
+
+如需在不改动内置宪法的前提下把项目敏感文件纳入 G6 加密锁保护，可在工作区放置 `.vesper/protected_paths.json`（或通过 `VESPER_PROTECTED_PATHS_FILE` 指定，契约见 `01_contracts/protected_paths.schema.json`）：
+
+```json
+{
+  "schema_version": "1.0",
+  "protected_paths": ["deploy/prod/k8s.yaml"],
+  "protected_basenames": ["billing_rules.py"],
+  "protected_dir_segments": ["migrations"],
+  "protected_globs": ["**/*.tfstate"]
+}
 ```
 
 仓库内 `03_guards/redline_guard_hooks.json` 亦保留参考模板。离线签发 G6 受保护路径解锁信封示例：
@@ -163,8 +181,8 @@ vesper doctor --json
 # 2. 五层端到端合成演练（生成零外链离线 cockpit.html）
 vesper --state-dir /path/to/vesper-state nightwatch-demo --out /path/to/demo-output --json
 
-# 3. 隔离 git worktree 四关建设性自愈裁决
-vesper arbitrate --repo /path/to/target-repo --finding /path/to/finding.json --json
+# 3. 隔离 git worktree 四关建设性自愈裁决（别名 `vesper heal`）
+vesper heal --repo /path/to/target-repo --finding /path/to/finding.json --runner auto --sandbox-fallback auto --mode unattended --json
 
 # 4. 10 分钟瞬时撤回日志
 vesper --state-dir /path/to/vesper-state undo snapshot --target /path/to/draft.md --json
@@ -191,8 +209,8 @@ vesper --state-dir /path/to/vesper-state undo tombstone-list --json
 
 | 层级 | 目录 | 当前状态 |
 | :--- | :--- | :--- |
-| **护栏与仲裁（核心）** | `03_guards/` | `redline_guard`（`_redline_ast`、`_redline_crypto`；双协议 + Heredoc/Pipe + `shlex`/`ast` + G6 加密验签）、`heal_arbiter`、`undo_journal`（瞬时快照 + 30 天同卷墓碑）、`escalation_triage`、`evolution_guard`、`privacy_lint` |
-| **契约与内核（核心）** | `01_contracts/`、`02_kernel/` | 7 份 JSON Schema（含 `jit_receipt`、`council`）、`adapters`（`GitVcsUndoAdapter`、`MacOsSandboxExecRunner`、`SrtSandboxRunnerAdapter`；`JjVcsUndoAdapter` 为实验预留）、`brain_db`、`compiler_6op`、`constitution_compiler`、`fast_scan_cache`、`event_kernel` |
+| **护栏与仲裁（核心）** | `03_guards/` | `redline_guard`（`_redline_ast`、`_redline_crypto`；三协议 `claude-code`/`antigravity`/`generic` + 自定义 G6 `protected_paths.json` + Heredoc/Pipe + `shlex`/`ast` + G6 加密验签）、`heal_arbiter`（Seatbelt/bwrap/srt + 无人值守 fail-closed）、`undo_journal`（瞬时快照 + 30 天同卷墓碑）、`escalation_triage`、`evolution_guard`、`privacy_lint` |
+| **契约与内核（核心）** | `01_contracts/`、`02_kernel/` | 9 份 JSON Schema（含 `hook_protocol`、`protected_paths`、`jit_receipt`、`council`）、`adapters`（`GitVcsUndoAdapter`、`MacOsSandboxExecRunner`、`BubblewrapSandboxRunner`、`SrtSandboxRunnerAdapter`、容器 cgroup 内存预算器；`JjVcsUndoAdapter` 为实验预留）、`brain_db`、`compiler_6op`、`constitution_compiler`、`fast_scan_cache`、`event_kernel` |
 | **规则事实源（核心）** | `00_constitution/` | 软件 + OS 双层红线事实源 `redlines.json`，受本地钩子与加密信封验签保护 |
 | **驾驶舱（实验）** | `04_cockpit/` | 规则路由原型（`intent_compiler`）、7 行唯一决策卡与 `/usr/bin/say` 语音播报（`decision_card`）、零外链离线驾驶舱（`cockpit_ui`） |
 | **引擎与剧本（实验）** | `05_engines/`、`06_playbooks/` | `jit_crystallizer`、`tournament_arena`、SQLite FTS5 本地索引与 1 跳召回（`knowledge_graph`）、多进程 5 路盲赛马（`nightwatch_racer`）；`06_playbooks/` 模板占位 |
@@ -204,12 +222,14 @@ vesper --state-dir /path/to/vesper-state undo tombstone-list --json
 GitHub Actions 持续集成覆盖 **`ubuntu-latest` 与 `macos-latest` × Python `3.9`、`3.11`、`3.12`**（`.github/workflows/ci.yml`），自动验证全量单测、`privacy_lint`、`vesper doctor`、离线零依赖 wheel 安装、英文文档/CLI 门禁以及 Linux `systemd` 单元生成。
 
 ```sh
-# 1. 运行全量单元与红队回归测试（219 项测试，零 .pyc 残留）
+# 1. 运行全量单元与红队回归测试（零 .pyc 残留）
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 
 # 2. 运行第 0 天零隐私扫描门禁
 PYTHONDONTWRITEBYTECODE=1 python3 -B 03_guards/privacy_lint.py --root . --json
 ```
 
+- 版本变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+- 客户端无关钩子协议与适配器指南见 [docs/HOOK_PROTOCOL.md](docs/HOOK_PROTOCOL.md)。
 - 欢迎提交 Issue、讨论与 Pull Request，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 - 基于 [MIT License](LICENSE) 开源发布。

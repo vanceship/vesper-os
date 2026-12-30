@@ -1,0 +1,196 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vesper-os.local/schemas/hook_protocol.schema.json",
+  "title": "VesperOS Client-Neutral Hook Protocol (v1.0)",
+  "description": "Client-neutral stdin request and stdout response JSON wire contract for `03_guards/redline_guard.py --protocol generic`.",
+  "oneOf": [
+    { "$ref": "#/$defs/GenericHookRequest" },
+    { "$ref": "#/$defs/GenericHookResponse" }
+  ],
+  "$defs": {
+    "HookEvent": {
+      "type": "string",
+      "enum": [
+        "PreToolUse",
+        "Stop",
+        "PreInvocation"
+      ]
+    },
+    "RunMode": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "interactive",
+        "unattended"
+      ]
+    },
+    "Decision": {
+      "type": "string",
+      "enum": [
+        "allow",
+        "deny",
+        "ask",
+        "continue"
+      ]
+    },
+    "GenericHookRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event"
+      ],
+      "properties": {
+        "protocol": {
+          "type": "string",
+          "const": "generic",
+          "description": "Optional explicit protocol marker; triggers deterministic generic detection when --protocol auto is used."
+        },
+        "schema_version": {
+          "type": "string",
+          "const": "1.0",
+          "default": "1.0"
+        },
+        "event": {
+          "$ref": "#/$defs/HookEvent"
+        },
+        "tool": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Neutral or client tool name (e.g. shell, read, write, edit, delete, search, subagent, http_fetch)."
+        },
+        "tool_input": {
+          "type": "object",
+          "description": "Tool argument map using neutral keys such as command, path, file_path, content, new_content, model."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Working directory for relative path normalization and .vesper/protected_paths.json auto-discovery."
+        },
+        "workspace_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unattended": {
+          "type": "boolean"
+        },
+        "run_mode": {
+          "$ref": "#/$defs/RunMode"
+        },
+        "actor_role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "unlock_envelope": {
+          "type": "object",
+          "description": "Inline cryptographically signed G6 unlock envelope object."
+        },
+        "unlock_envelope_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to a signed G6 unlock envelope JSON file."
+        },
+        "protected_paths_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional path to a user-defined G6 custom protected paths JSON policy file."
+        },
+        "triage_policy_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "triage_audit_log": {
+          "type": "string",
+          "minLength": 1
+        },
+        "assistant_message": {
+          "type": "string",
+          "description": "Latest assistant reply inspected by the Stop anti-hand-off guard."
+        },
+        "stop_hook_active": {
+          "type": "boolean",
+          "default": false,
+          "description": "Loop-prevention flag; when true on Stop events, returns allow."
+        },
+        "termination_reason": {
+          "type": "string"
+        },
+        "execution_num": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "continuation_active": {
+          "type": "boolean"
+        },
+        "last_tool": {
+          "type": "string",
+          "description": "Previous tool name inspected by PreInvocation anti-injection guard."
+        },
+        "last_tool_output": {
+          "type": "string",
+          "description": "Previous tool output snippet inspected for untrusted external content markers."
+        },
+        "previous_step_external": {
+          "type": "boolean",
+          "default": false
+        },
+        "transcript_path": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "GenericHookResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "schema_version",
+        "event",
+        "decision"
+      ],
+      "properties": {
+        "protocol": {
+          "type": "string",
+          "const": "generic"
+        },
+        "schema_version": {
+          "type": "string",
+          "const": "1.0"
+        },
+        "event": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Hook event name (PreToolUse, Stop, PreInvocation, or echoed unknown event on fail-closed error)."
+        },
+        "decision": {
+          "$ref": "#/$defs/Decision"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_input": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Safe parameter rewrite map for PreToolUse (G4 model lock or G5 auto-spill)."
+        },
+        "inject_messages": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "System warning messages injected by PreInvocation when untrusted external content was observed."
+        }
+      }
+    }
+  }
+}
