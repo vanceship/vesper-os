@@ -77,6 +77,15 @@ _SHELL_RESERVED_PREFIXES: frozenset[str] = frozenset(
 )
 
 
+def _is_command_lookup(args: Sequence[str]) -> bool:
+    for arg in args:
+        if arg.startswith("--") or not arg.startswith("-") or arg == "-":
+            break
+        if "v" in arg[1:] or "V" in arg[1:]:
+            return True
+    return False
+
+
 def strip_shell_wrappers(tokens: Sequence[str]) -> List[str]:
     """Strip common leading wrappers (`KEY=VAL`, `env`, `command`, `builtin`, `nohup`, `nice`, `time`, `sudo`, `timeout`, `exec`)."""
     argv = list(tokens)
@@ -108,20 +117,7 @@ def strip_shell_wrappers(tokens: Sequence[str]) -> List[str]:
         if base == "command":
             # `command -v` / `command -V` (including combined `-pv`/`-pV`) only query
             # command resolution and never execute their operand.
-            is_lookup = False
-            j = 1
-            while j < len(argv):
-                t = argv[j]
-                if t == "--":
-                    break
-                if t.startswith("-") and not t.startswith("--") and len(t) > 1:
-                    if "v" in t[1:] or "V" in t[1:]:
-                        is_lookup = True
-                        break
-                    j += 1
-                    continue
-                break
-            if is_lookup:
+            if _is_command_lookup(argv[1:]):
                 break
             argv.pop(0)
             while argv and (
@@ -323,7 +319,7 @@ _NODE_VAL_OPTS: frozenset[str] = frozenset(
 )
 _NODE_INLINE_OPTS: frozenset[str] = frozenset({"-e", "--eval", "-p", "--print"})
 _RUBY_VAL_OPTS: frozenset[str] = frozenset(
-    {"-I", "-r", "-C", "-F", "-E", "-K", "--encoding", "--external-encoding", "--internal-encoding"}
+    {"-I", "-r", "-C", "-F", "-E", "--encoding", "--external-encoding", "--internal-encoding"}
 )
 
 
@@ -467,11 +463,14 @@ def extract_executed_script_candidate(argv: Sequence[str]) -> Optional[str]:
                 continue
             if tok.startswith("-") and len(tok) > 1:
                 step = 1
-                for pos in range(1, len(tok)):
-                    ch = tok[pos]
+                flags = iter(enumerate(tok[1:], start=1))
+                for pos, ch in flags:
                     if ch == "e":
                         return None
-                    if ch in ("I", "r", "C", "F", "E", "K"):
+                    if ch == "K":
+                        # This compatibility switch takes at most one attached character.
+                        next(flags, None)
+                    if ch in ("I", "r", "C", "F", "E"):
                         if pos + 1 >= len(tok):
                             step = 2
                         break
@@ -479,6 +478,9 @@ def extract_executed_script_candidate(argv: Sequence[str]) -> Optional[str]:
                 continue
             break
         return argv[i] if (i < n and argv[i] != "-") else None
+
+    if exe == "command" and _is_command_lookup(argv[1:]):
+        return None
 
     # Direct executable (`./promote.py`, `/path/promote.py`, or PATH-resolved script name)
     return cmd0

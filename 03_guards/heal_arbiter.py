@@ -153,6 +153,7 @@ def match_immutable_path(
     pattern: str,
     *,
     case_insensitive: Optional[bool] = None,
+    literal_only: bool = False,
 ) -> bool:
     """Return True if `rel_posix_path` matches an immutable exact path, dir prefix, or glob pattern."""
     norm_path = _normalize_repo_posix(rel_posix_path)
@@ -178,6 +179,8 @@ def match_immutable_path(
     # Always honor exact literal path match first (protects filenames containing `[`, `]`, `*`, or `?`).
     if cand == pat_norm:
         return True
+    if literal_only:
+        return False
 
     has_glob = any(ch in pat_cmp for ch in ("*", "?", "["))
     if not has_glob:
@@ -306,16 +309,17 @@ def _collect_post_apply_paths(wt_dir: Path) -> List[str]:
 def _find_immutable_violations(
     touched_paths: Sequence[str],
     immutable_patterns: Sequence[str],
+    immutable_file_paths: Sequence[str],
 ) -> List[str]:
-    if not immutable_patterns or not touched_paths:
-        return []
     violations: List[str] = []
     seen: set[str] = set()
     for raw_p in touched_paths:
         norm = _normalize_repo_posix(raw_p)
         if not norm or norm in seen:
             continue
-        if any(match_immutable_path(norm, pat) for pat in immutable_patterns):
+        if any(match_immutable_path(norm, path, literal_only=True) for path in immutable_file_paths) or any(
+            match_immutable_path(norm, pattern) for pattern in immutable_patterns
+        ):
             seen.add(norm)
             violations.append(norm)
     return sorted(violations)
@@ -485,6 +489,7 @@ class HealArbiter:
         sandbox_fallback_policy: str = "auto",
         unattended: Optional[bool] = None,
         immutable_paths: Optional[Sequence[str]] = None,
+        immutable_file_paths: Optional[Sequence[str]] = None,
     ) -> None:
         if not isinstance(sandbox_fallback_policy, str) or sandbox_fallback_policy not in VALID_SANDBOX_FALLBACK_POLICIES:
             raise ValueError(
@@ -495,6 +500,10 @@ class HealArbiter:
             immutable_paths,
             strict_list=False,
             field_name="immutable_paths",
+        )
+        self.immutable_file_paths = _validate_immutable_paths(
+            immutable_file_paths,
+            field_name="immutable_file_paths",
         )
         self.repo_dir = Path(repo_dir).resolve()
         self.sandbox_fallback_policy = sandbox_fallback_policy
@@ -705,9 +714,11 @@ class HealArbiter:
                 )
 
             pre_touched: List[str] = []
-            if effective_immutable:
+            if effective_immutable or self.immutable_file_paths:
                 pre_touched = _collect_pre_apply_paths(wt_dir, patch_path)
-                pre_violations = _find_immutable_violations(pre_touched, effective_immutable)
+                pre_violations = _find_immutable_violations(
+                    pre_touched, effective_immutable, self.immutable_file_paths
+                )
                 if pre_violations:
                     gates["gate2_patch_verify_green"] = GateEvidence(
                         gate="gate2_patch_verify_green",
@@ -750,10 +761,10 @@ class HealArbiter:
                     gates=gates,
                 )
 
-            if effective_immutable:
+            if effective_immutable or self.immutable_file_paths:
                 post_touched = _collect_post_apply_paths(wt_dir)
                 post_violations = _find_immutable_violations(
-                    [*pre_touched, *post_touched], effective_immutable
+                    [*pre_touched, *post_touched], effective_immutable, self.immutable_file_paths
                 )
                 if post_violations:
                     gates["gate2_patch_verify_green"] = GateEvidence(

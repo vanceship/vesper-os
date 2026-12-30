@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from tests._loader import REPO_ROOT, load_vesper_module
 
@@ -31,6 +32,7 @@ rg = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
 rc = load_vesper_module("vesper_rule_crystallizer", "05_engines/rule_crystallizer.py")
 
 FINDING_SCHEMA = REPO_ROOT / "01_contracts" / "finding.schema.json"
+RULE_LEDGER_SCHEMA = REPO_ROOT / "01_contracts" / "rule_ledger.schema.json"
 NOW = 1_800_000_000.0
 
 
@@ -341,6 +343,216 @@ class TestV16QaFixes(unittest.TestCase):
             with self.subTest(inline=inline_cmd):
                 res = self._eval_guarded_shell(policy, inline_cmd)
                 self.assertEqual(res["decision"], "allow", msg=f"{inline_cmd}: {res}")
+
+    def test_r2_01_gate_ledger_reuses_verified_snapshot_across_replacement(self) -> None:
+        repo, rule, _, ledger_file, _ = self._init_calc_repo()
+        ledger_file.write_text(json.dumps({"schema_version": "1.0", "rules": [rule]}), encoding="utf-8")
+        orig_loader = rc._load_ledger_json
+
+        def _replace_after_first_read(path: Path):
+            result = orig_loader(path)
+            replacement = ledger_file.with_suffix(".next")
+            replacement.write_text('{"schema_version":"1.0","rules":[]}', encoding="utf-8")
+            replacement.replace(ledger_file)
+            return result
+
+        with mock.patch.object(rc, "_load_ledger_json", side_effect=_replace_after_first_read) as m_load, \
+             mock.patch.object(rc, "_load_heal_arbiter") as m_arb:
+            dec = m_arb.return_value.HealArbiter.return_value.evaluate.return_value
+            dec.verdict = "REJECTED"
+            dec.reason = "stubbed_rejection"
+            dec.to_dict.return_value = {}
+            res = rc.gate_ledger(ledger_file, repo)
+
+        self.assertFalse(res["ok"], msg=res)
+        self.assertEqual(m_load.call_count, 1)
+        self.assertEqual(res["verification"]["total_rules"], 1)
+        self.assertEqual(len(res["arbitration_results"]), 1)
+
+    def test_r2_02_literal_test_paths_do_not_glob_neighbors_or_crash_regex(self) -> None:
+        repo, rule, _, ledger_file, finding_file = self._init_calc_repo()
+        test_cmd = f'"{sys.executable}" -B test_calc.py'
+
+        for locked_rel, neighbor_rel in (
+            ("tests/test[a].py", "tests/testa.py"),
+            ("tests/test[z-a].py", "tests/testz.py"),
+        ):
+            with self.subTest(locked_rel=locked_rel):
+                for rel, body in ((locked_rel, b"# locked\n"), (neighbor_rel, b"# neighbor\n")):
+                    p = repo / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(body)
+                subprocess.run(["git", "add", locked_rel, neighbor_rel], cwd=str(repo), check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-qm", f"seed {locked_rel}"], cwd=str(repo), check=True, capture_output=True)
+
+                # Modifying neighbor + clean fix must be ADOPTED (literal lock does not glob neighbor)
+                (repo / "calc.py").write_bytes(b"def add(a, b):\n    return a + b\n")
+                (repo / neighbor_rel).write_bytes(b"# neighbor updated\n")
+                diff_ok = subprocess.run(["git", "diff", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout
+                subprocess.run(["git", "checkout", "--", "."], cwd=str(repo), check=True, capture_output=True)
+
+                p_ok = self._tmp / f"ok_{Path(locked_rel).stem}.patch"
+                p_ok.write_text(diff_ok, encoding="utf-8")
+                finding_file.write_text(
+                    json.dumps(
+                        {
+                            "id": "R2-02-OK",
+                            "claim": "Fix calc and neighbor",
+                            "repro_cmd": test_cmd,
+                            "patch_diff_path": str(p_ok),
+                            "verify_cmd": test_cmd,
+                            "regression_cmd": test_cmd,
+                            "timeout_sec": 15,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                ledger_file.write_text(
+                    json.dumps({"schema_version": "1.0", "rules": [{**rule, "test_paths": [locked_rel]}]}),
+                    encoding="utf-8",
+                )
+                res_ok = rc.gate_ledger(ledger_file, repo, sandbox_no_net=False)
+                self.assertTrue(res_ok["ok"], msg=res_ok["arbitration_results"])
+
+                # Modifying the literal locked file itself must be REJECTED
+                (repo / "calc.py").write_bytes(b"def add(a, b):\n    return a + b\n")
+                (repo / locked_rel).write_bytes(b"# tampered\n")
+                diff_bad = subprocess.run(["git", "diff", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout
+                subprocess.run(["git", "checkout", "--", "."], cwd=str(repo), check=True, capture_output=True)
+
+                p_bad = self._tmp / f"bad_{Path(locked_rel).stem}.patch"
+                p_bad.write_text(diff_bad, encoding="utf-8")
+                finding_file.write_text(
+                    json.dumps(
+                        {
+                            "id": "R2-02-BAD",
+                            "claim": "Tamper literal locked test",
+                            "repro_cmd": test_cmd,
+                            "patch_diff_path": str(p_bad),
+                            "verify_cmd": test_cmd,
+                            "regression_cmd": test_cmd,
+                            "timeout_sec": 15,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                res_bad = rc.gate_ledger(ledger_file, repo, sandbox_no_net=False)
+                self.assertFalse(res_bad["ok"])
+                self.assertEqual(res_bad["arbitration_results"][0]["reason"], "PATCH_TOUCHES_IMMUTABLE")
+
+    def test_r2_03_unreadable_validator_returns_structured_failure(self) -> None:
+        repo, rule, _, ledger_file, _ = self._init_calc_repo()
+        ledger_file.write_text(json.dumps({"schema_version": "1.0", "rules": [rule]}), encoding="utf-8")
+        with mock.patch.object(rc, "compute_file_sha256", side_effect=PermissionError("read denied")):
+            res = rc.gate_ledger(ledger_file, repo)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "LEDGER_VERIFICATION_FAILED")
+        self.assertEqual(res["verification"]["findings"][0]["code"], "VALIDATOR_CODE_DRIFT")
+        self.assertEqual(res["arbitration_results"], [])
+
+    def test_r2_04_ledger_parent_symlink_dotdot_preserves_os_resolution(self) -> None:
+        repo, _, prose, ledger_file, _ = self._init_calc_repo()
+        ledger_file.write_text(json.dumps({"schema_version": "1.0", "rules": [prose]}), encoding="utf-8")
+        self.assertTrue(rc.verify_ledger(ledger_file, repo)["ok"])
+
+        other = repo / "other"
+        nested = other / "nested"
+        nested.mkdir(parents=True)
+        (other / ledger_file.name).write_text("{}", encoding="utf-8")
+        parent_alias = repo / "parent-alias"
+        parent_alias.symlink_to(nested, target_is_directory=True)
+
+        via_alias = parent_alias / ".." / ledger_file.name
+        self.assertEqual(via_alias.read_text(encoding="utf-8"), "{}")
+        res = rc.verify_ledger(via_alias, repo)
+        self.assertFalse(res["ok"], msg=res)
+        self.assertEqual(res["findings"][0]["code"], "SCHEMA_VALIDATION_ERROR")
+
+    def test_r2_05_trailing_newline_rejected_in_rule_id_and_hashes(self) -> None:
+        repo, rule, _, ledger_file, _ = self._init_calc_repo()
+        schema = json.loads(RULE_LEDGER_SCHEMA.read_text(encoding="utf-8"))
+        props = schema["properties"]["rules"]["items"]["properties"]
+
+        for field in ("rule_id", "source_sha256", "validator_sha256"):
+            with self.subTest(field=field):
+                bad_val = rule[field] + "\n"
+                ledger_file.write_text(
+                    json.dumps({"schema_version": "1.0", "rules": [{**rule, field: bad_val}]}),
+                    encoding="utf-8",
+                )
+                res = rc.verify_ledger(ledger_file, repo)
+                self.assertFalse(res["ok"], msg=res)
+                self.assertEqual(res["findings"][0]["code"], "SCHEMA_VALIDATION_ERROR")
+                self.assertIsNone(re.search(props[field]["pattern"], bad_val))
+
+    def test_r2_06_rule_ledger_schema_constrains_paths_against_blank_and_nul(self) -> None:
+        schema = json.loads(RULE_LEDGER_SCHEMA.read_text(encoding="utf-8"))
+        props = schema["properties"]["rules"]["items"]["properties"]
+        for field in ("source_file", "validator_path", "finding_path", "test_paths"):
+            node = props[field]["items"] if field == "test_paths" else props[field]
+            if "$ref" in node:
+                node = schema["$defs"][node["$ref"].rsplit("/", 1)[-1]]
+            pat = node["pattern"]
+            for bad in (" ", " \t", "\u0085", "\u001c", "\u3000", "file\x00.py"):
+                with self.subTest(field=field, bad=bad):
+                    self.assertIsNone(re.search(pat, bad))
+            self.assertIsNotNone(re.search(pat, "tests/test [a].py"))
+
+    def test_r2_07_finding_schema_unicode_whitespace_alignment(self) -> None:
+        pattern = json.loads(FINDING_SCHEMA.read_text(encoding="utf-8"))[
+            "properties"
+        ]["immutable_paths"]["items"]["pattern"]
+        samples = ["notes/with space", "a\x00.py", " ", "\u0085", "\u001c", "\ufeff", "\u3000"]
+        expected = [bool(x.strip()) and "\x00" not in x for x in samples]
+        py_actual = [bool(re.search(pattern, x)) for x in samples]
+        self.assertEqual(py_actual, expected)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            proc = subprocess.run(
+                [
+                    node_bin,
+                    "-e",
+                    "const [p, xs] = JSON.parse(require('node:fs').readFileSync(0)); "
+                    "console.log(JSON.stringify(xs.map(x => new RegExp(p).test(x))));",
+                ],
+                input=json.dumps([pattern, samples]),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(proc.stdout), expected)
+
+    def test_r2_08_command_lookup_skips_execution_even_when_command_pattern_guarded(self) -> None:
+        policy = self._tmp / "policy_cmd.json"
+        policy.write_text(
+            json.dumps({"schema_version": "1.0", "guarded_script_patterns": ["command", "promote.py"]}),
+            encoding="utf-8",
+        )
+        ast_mod = rg._load_ast()
+        for flags in (["-v"], ["-V"], ["-pv"], ["-p", "-V", "--"]):
+            with self.subTest(flags=flags):
+                lookup = ast_mod.strip_shell_wrappers(["command", *flags, "sample"])
+                self.assertIsNone(ast_mod.extract_executed_script_candidate(lookup))
+                cmd_str = " ".join(["command", *flags, "promote.py"])
+                self.assertEqual(self._eval_guarded_shell(policy, cmd_str)["decision"], "allow")
+
+        self.assertEqual(self._eval_guarded_shell(policy, "command -p -- ./promote.py")["decision"], "deny")
+
+    def test_r2_09_ruby_k_flag_parsed_as_attached_option(self) -> None:
+        policy = self._tmp / "policy_ruby_k.json"
+        policy.write_text(
+            json.dumps({"schema_version": "1.0", "guarded_script_patterns": ["sample.rb"]}),
+            encoding="utf-8",
+        )
+        for cmd in ("ruby -K sample.rb", "ruby -wK sample.rb", "ruby -wKu sample.rb"):
+            with self.subTest(cmd=cmd):
+                res = self._eval_guarded_shell(policy, cmd)
+                self.assertEqual(res["decision"], "deny", msg=res)
+                self.assertIn("GUARDED_SCRIPT_BLOCKED", res["reason"])
+
+        res_eval = self._eval_guarded_shell(policy, "ruby -Kue 'puts :sample' sample.rb")
+        self.assertEqual(res_eval["decision"], "allow", msg=res_eval)
 
 
 if __name__ == "__main__":

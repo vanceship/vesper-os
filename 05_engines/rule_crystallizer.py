@@ -264,19 +264,27 @@ def _load_ledger_json(ledger_path: Path) -> Tuple[Optional[Dict[str, Any]], Opti
 
 def _lexical_abs_path(raw_path: Union[str, Path]) -> Path:
     """Return an absolute Path without dereferencing symlinks at the leaf."""
-    return Path(os.path.abspath(os.path.expanduser(str(raw_path))))
+    return Path(raw_path).expanduser().absolute()
 
 
 def verify_ledger(
     ledger_path: Union[str, Path],
     repo_dir: Union[str, Path],
 ) -> Dict[str, Any]:
-    """Strictly validate `rule_ledger.json`, check containment, and detect 1-byte source/validator drift."""
+    """Strictly validate the rule ledger, check containment, and detect source/validator drift."""
+    verification, _, _ = _read_verified_ledger(ledger_path, repo_dir)
+    return verification
+
+
+def _read_verified_ledger(
+    ledger_path: Union[str, Path],
+    repo_dir: Union[str, Path],
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], Path]:
     lp = _lexical_abs_path(ledger_path)
     repo_root = Path(repo_dir).expanduser().resolve()
 
-    def _fail_root(code: str, detail: str) -> Dict[str, Any]:
-        return {
+    def _fail_root(code: str, detail: str) -> Tuple[Dict[str, Any], None, Path]:
+        verification = {
             "schema_version": SCHEMA_VERSION,
             "ok": False,
             "ledger_path": str(lp),
@@ -289,6 +297,7 @@ def verify_ledger(
             "findings": [{"rule_id": "<ledger>", "code": code, "detail": detail, "path": str(lp)}],
             "non_codifiable_report": [],
         }
+        return verification, None, repo_root
 
     if not repo_root.is_dir():
         return _fail_root("REPO_DIR_INVALID", f"Repository directory does not exist: {repo_root}")
@@ -347,7 +356,7 @@ def verify_ledger(
                 }
             )
 
-        if not isinstance(raw_id, str) or not _RULE_ID_RE.match(raw_id):
+        if not isinstance(raw_id, str) or not _RULE_ID_RE.fullmatch(raw_id):
             rule_findings.append(
                 {
                     "rule_id": rule_id_label,
@@ -401,7 +410,7 @@ def verify_ledger(
             )
 
         src_sha = rule.get("source_sha256")
-        valid_src_sha = isinstance(src_sha, str) and bool(_HEX64_RE.match(src_sha))
+        valid_src_sha = isinstance(src_sha, str) and bool(_HEX64_RE.fullmatch(src_sha))
         if not valid_src_sha:
             rule_findings.append(
                 {
@@ -489,7 +498,7 @@ def verify_ledger(
 
         if "validator_sha256" in rule:
             raw_vsha = rule["validator_sha256"]
-            if not isinstance(raw_vsha, str) or not _HEX64_RE.match(raw_vsha):
+            if not isinstance(raw_vsha, str) or not _HEX64_RE.fullmatch(raw_vsha):
                 rule_findings.append(
                     {
                         "rule_id": rule_id_label,
@@ -516,17 +525,24 @@ def verify_ledger(
                         "path": str(val_path_raw),
                     }
                 )
-            elif isinstance(rule.get("validator_sha256"), str) and _HEX64_RE.match(rule["validator_sha256"]):
-                actual_val_sha = compute_file_sha256(val_resolved)
-                if actual_val_sha != rule["validator_sha256"]:
+            elif isinstance(rule.get("validator_sha256"), str) and _HEX64_RE.fullmatch(rule["validator_sha256"]):
+                try:
+                    actual_val_sha = compute_file_sha256(val_resolved)
+                except OSError as exc:
+                    detail = f"Unable to hash validator {val_path_raw!r}: {exc}"
+                else:
+                    detail = (
+                        f"Validator {val_path_raw} drifted "
+                        f"(expected={rule['validator_sha256']}, actual={actual_val_sha})"
+                        if actual_val_sha != rule["validator_sha256"]
+                        else None
+                    )
+                if detail is not None:
                     rule_findings.append(
                         {
                             "rule_id": rule_id_label,
                             "code": "VALIDATOR_CODE_DRIFT",
-                            "detail": (
-                                f"Validator {val_path_raw} drifted "
-                                f"(expected={rule['validator_sha256']}, actual={actual_val_sha})"
-                            ),
+                            "detail": detail,
                             "path": str(val_path_raw),
                         }
                     )
@@ -619,7 +635,7 @@ def verify_ledger(
         else:
             clean_rules += 1
 
-    return {
+    verification = {
         "schema_version": SCHEMA_VERSION,
         "ok": len(findings) == 0,
         "ledger_path": str(lp),
@@ -632,6 +648,7 @@ def verify_ledger(
         "findings": findings,
         "non_codifiable_report": non_codifiable_report,
     }
+    return verification, data, repo_root
 
 
 def gate_ledger(
@@ -645,8 +662,8 @@ def gate_ledger(
     runner_adapter: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Verify the rule ledger fail-closed, arbitrate codifiable findings with immutable test_paths, and emit a HOLD morning digest."""
-    verification = verify_ledger(ledger_path, repo_dir)
-    if not verification["ok"]:
+    verification, data, repo_root = _read_verified_ledger(ledger_path, repo_dir)
+    if not verification["ok"] or data is None:
         digest = _build_morning_digest(verification=verification, arbitration_results=[])
         return {
             "schema_version": SCHEMA_VERSION,
@@ -658,10 +675,6 @@ def gate_ledger(
             "digest": digest,
         }
 
-    lp = _lexical_abs_path(ledger_path)
-    repo_root = Path(repo_dir).expanduser().resolve()
-    data, _ = _load_ledger_json(lp)
-    assert data is not None
     ha_mod = _load_heal_arbiter()
 
     arbitration_results: List[Dict[str, Any]] = []
@@ -716,7 +729,7 @@ def gate_ledger(
             runner_adapter=runner_adapter,
             sandbox_fallback_policy=sandbox_fallback_policy,
             unattended=unattended,
-            immutable_paths=enforced_immutable,
+            immutable_file_paths=enforced_immutable,
         )
         decision = arbiter.evaluate(
             finding_payload,
