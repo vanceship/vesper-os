@@ -105,12 +105,37 @@ def strip_shell_wrappers(tokens: Sequence[str]) -> List[str]:
                 else:
                     break
             continue
-        if base in ("command", "builtin"):
+        if base == "command":
+            # `command -v` / `command -V` (including combined `-pv`/`-pV`) only query
+            # command resolution and never execute their operand.
+            is_lookup = False
+            j = 1
+            while j < len(argv):
+                t = argv[j]
+                if t == "--":
+                    break
+                if t.startswith("-") and not t.startswith("--") and len(t) > 1:
+                    if "v" in t[1:] or "V" in t[1:]:
+                        is_lookup = True
+                        break
+                    j += 1
+                    continue
+                break
+            if is_lookup:
+                break
             argv.pop(0)
-            while argv and argv[0] in ("-p", "-v", "-V", "--"):
+            while argv and (
+                argv[0] == "--"
+                or (argv[0].startswith("-") and not argv[0].startswith("--") and set(argv[0][1:]) <= {"p"})
+            ):
                 flag = argv.pop(0)
                 if flag == "--":
                     break
+            continue
+        if base == "builtin":
+            argv.pop(0)
+            if argv and argv[0] == "--":
+                argv.pop(0)
             continue
         if base in ("nohup", "time"):
             argv.pop(0)
@@ -172,9 +197,10 @@ def extract_nested_shell_script(argv: Sequence[str]) -> Optional[str]:
             i += 1
             continue
         if (tok.startswith("-") or tok.startswith("+")) and len(tok) > 1:
-            if "c" in tok[1:]:
+            flags = tok[1:]
+            if "c" in flags:
                 seen_c = True
-            i += 1
+            i += 2 if flags.endswith(("o", "O")) else 1
             continue
         break
     if seen_c and i < n:
@@ -373,8 +399,20 @@ def extract_executed_script_candidate(argv: Sequence[str]) -> Optional[str]:
             if tok in _NODE_VAL_OPTS:
                 i += 2
                 continue
-            if tok.startswith("-"):
+            if tok.startswith("--"):
                 i += 1
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                step = 1
+                for pos in range(1, len(tok)):
+                    ch = tok[pos]
+                    if ch in ("e", "p"):
+                        return None
+                    if ch in ("r", "C"):
+                        if pos + 1 >= len(tok):
+                            step = 2
+                        break
+                i += step
                 continue
             break
         return argv[i] if (i < n and argv[i] != "-") else None
@@ -428,9 +466,16 @@ def extract_executed_script_candidate(argv: Sequence[str]) -> Optional[str]:
                 i += 1
                 continue
             if tok.startswith("-") and len(tok) > 1:
-                if "e" in tok[1:]:
-                    return None
-                i += 1
+                step = 1
+                for pos in range(1, len(tok)):
+                    ch = tok[pos]
+                    if ch == "e":
+                        return None
+                    if ch in ("I", "r", "C", "F", "E", "K"):
+                        if pos + 1 >= len(tok):
+                            step = 2
+                        break
+                i += step
                 continue
             break
         return argv[i] if (i < n and argv[i] != "-") else None

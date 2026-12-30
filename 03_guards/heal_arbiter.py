@@ -173,11 +173,18 @@ def match_immutable_path(
 
     cand = norm_path.casefold() if case_insensitive else norm_path
     pat_cmp = pat_core.casefold() if case_insensitive else pat_core
+    pat_norm = posixpath.normpath(pat_cmp)
+
+    # Always honor exact literal path match first (protects filenames containing `[`, `]`, `*`, or `?`).
+    if cand == pat_norm:
+        return True
 
     has_glob = any(ch in pat_cmp for ch in ("*", "?", "["))
     if not has_glob:
-        pat_norm = posixpath.normpath(pat_cmp)
-        return cand == pat_norm or cand.startswith(pat_norm + "/")
+        return cand.startswith(pat_norm + "/")
+
+    if trailing_slash and cand.startswith(pat_norm + "/"):
+        return True
 
     if trailing_slash:
         pat_cmp = pat_cmp + "/**"

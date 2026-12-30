@@ -238,8 +238,23 @@ def _load_ledger_json(ledger_path: Path) -> Tuple[Optional[Dict[str, Any]], Opti
         return None, f"Ledger file must not be a symlink: {ledger_path}"
     if not stat.S_ISREG(lst.st_mode):
         return None, f"Ledger file must be a regular file: {ledger_path}"
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        data = json.loads(ledger_path.read_text(encoding="utf-8"))
+        fd = os.open(str(ledger_path), open_flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                return None, f"Ledger file must be a regular file: {ledger_path}"
+            chunks: List[bytes] = []
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            raw_bytes = b"".join(chunks)
+        finally:
+            os.close(fd)
+        data = json.loads(raw_bytes.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return None, f"Invalid ledger JSON: {exc}"
     if not isinstance(data, dict):
@@ -247,12 +262,17 @@ def _load_ledger_json(ledger_path: Path) -> Tuple[Optional[Dict[str, Any]], Opti
     return data, None
 
 
+def _lexical_abs_path(raw_path: Union[str, Path]) -> Path:
+    """Return an absolute Path without dereferencing symlinks at the leaf."""
+    return Path(os.path.abspath(os.path.expanduser(str(raw_path))))
+
+
 def verify_ledger(
     ledger_path: Union[str, Path],
     repo_dir: Union[str, Path],
 ) -> Dict[str, Any]:
     """Strictly validate `rule_ledger.json`, check containment, and detect 1-byte source/validator drift."""
-    lp = Path(ledger_path).expanduser().resolve()
+    lp = _lexical_abs_path(ledger_path)
     repo_root = Path(repo_dir).expanduser().resolve()
 
     def _fail_root(code: str, detail: str) -> Dict[str, Any]:
@@ -442,59 +462,52 @@ def verify_ledger(
                         }
                     )
 
-        if codifiable is False:
-            prose_only_rules += 1
-            reason = rule.get("non_codifiable_reason")
-            if not isinstance(reason, str) or not reason.strip():
+        # Validate optional fields strictly whenever present, regardless of `codifiable`.
+        if "non_codifiable_reason" in rule:
+            raw_ncr = rule["non_codifiable_reason"]
+            if not isinstance(raw_ncr, str) or not raw_ncr.strip():
                 rule_findings.append(
                     {
                         "rule_id": rule_id_label,
                         "code": "SCHEMA_VALIDATION_ERROR",
-                        "detail": "Field 'non_codifiable_reason' is required when codifiable is false",
+                        "detail": "Field 'non_codifiable_reason' must be a non-empty string when present",
                         "path": str(source_file_raw),
                     }
                 )
-            else:
-                non_codifiable_report.append(
-                    {
-                        "rule_id": rule_id_label,
-                        "title": str(title).strip() if isinstance(title, str) else "",
-                        "source_file": str(source_file_raw),
-                        "line_start": line_start,
-                        "line_end": line_end,
-                        "non_codifiable_reason": reason.strip(),
-                    }
-                )
-        elif codifiable is True:
-            codifiable_rules += 1
 
-            status_val = rule.get("status")
-            if not isinstance(status_val, str) or status_val not in _VALID_STATUSES:
+        if "status" in rule:
+            raw_st = rule["status"]
+            if not isinstance(raw_st, str) or raw_st not in _VALID_STATUSES:
                 rule_findings.append(
                     {
                         "rule_id": rule_id_label,
                         "code": "SCHEMA_VALIDATION_ERROR",
-                        "detail": f"Field 'status' must be one of {sorted(_VALID_STATUSES)}, got {status_val!r}",
+                        "detail": f"Field 'status' must be one of {sorted(_VALID_STATUSES)}, got {raw_st!r}",
                         "path": str(lp),
                     }
                 )
 
-            val_path_raw = rule.get("validator_path")
-            val_sha = rule.get("validator_sha256")
-            valid_val_sha = isinstance(val_sha, str) and bool(_HEX64_RE.match(val_sha))
-            if not valid_val_sha:
+        if "validator_sha256" in rule:
+            raw_vsha = rule["validator_sha256"]
+            if not isinstance(raw_vsha, str) or not _HEX64_RE.match(raw_vsha):
                 rule_findings.append(
                     {
                         "rule_id": rule_id_label,
                         "code": "SCHEMA_VALIDATION_ERROR",
                         "detail": "Field 'validator_sha256' must be 64 lowercase hex characters",
-                        "path": str(val_path_raw),
+                        "path": str(rule.get("validator_path", "")),
                     }
                 )
 
+        if "validator_path" in rule:
+            val_path_raw = rule["validator_path"]
             val_resolved, val_err_code, val_err_detail = _resolve_repo_file(repo_root, val_path_raw)
             if val_err_code is not None or val_resolved is None:
-                mapped_val_code = "MISSING_VALIDATOR_PATH" if val_err_code == "MISSING_FILE" else (val_err_code or "MISSING_VALIDATOR_PATH")
+                mapped_val_code = (
+                    "MISSING_VALIDATOR_PATH"
+                    if val_err_code == "MISSING_FILE"
+                    else (val_err_code or "MISSING_VALIDATOR_PATH")
+                )
                 rule_findings.append(
                     {
                         "rule_id": rule_id_label,
@@ -503,23 +516,24 @@ def verify_ledger(
                         "path": str(val_path_raw),
                     }
                 )
-            elif valid_val_sha:
+            elif isinstance(rule.get("validator_sha256"), str) and _HEX64_RE.match(rule["validator_sha256"]):
                 actual_val_sha = compute_file_sha256(val_resolved)
-                if actual_val_sha != val_sha:
+                if actual_val_sha != rule["validator_sha256"]:
                     rule_findings.append(
                         {
                             "rule_id": rule_id_label,
                             "code": "VALIDATOR_CODE_DRIFT",
                             "detail": (
                                 f"Validator {val_path_raw} drifted "
-                                f"(expected={val_sha}, actual={actual_val_sha})"
+                                f"(expected={rule['validator_sha256']}, actual={actual_val_sha})"
                             ),
                             "path": str(val_path_raw),
                         }
                     )
 
-            test_paths = rule.get("test_paths")
-            if not isinstance(test_paths, list) or not test_paths:
+        if "test_paths" in rule:
+            raw_tp_list = rule["test_paths"]
+            if not isinstance(raw_tp_list, list) or not raw_tp_list:
                 rule_findings.append(
                     {
                         "rule_id": rule_id_label,
@@ -529,10 +543,14 @@ def verify_ledger(
                     }
                 )
             else:
-                for tp in test_paths:
+                for tp in raw_tp_list:
                     tp_res, tp_err_code, tp_err_detail = _resolve_repo_file(repo_root, tp)
                     if tp_err_code is not None or tp_res is None:
-                        mapped_tp = "MISSING_TEST_PATH" if tp_err_code == "MISSING_FILE" else (tp_err_code or "MISSING_TEST_PATH")
+                        mapped_tp = (
+                            "MISSING_TEST_PATH"
+                            if tp_err_code == "MISSING_FILE"
+                            else (tp_err_code or "MISSING_TEST_PATH")
+                        )
                         rule_findings.append(
                             {
                                 "rule_id": rule_id_label,
@@ -542,17 +560,56 @@ def verify_ledger(
                             }
                         )
 
-            if "finding_path" in rule and rule["finding_path"] is not None:
-                fp_raw = rule["finding_path"]
-                fp_res, fp_err_code, fp_err_detail = _resolve_repo_file(repo_root, fp_raw)
-                if fp_err_code is not None or fp_res is None:
-                    mapped_fp = "MISSING_FINDING_PATH" if fp_err_code == "MISSING_FILE" else (fp_err_code or "MISSING_FINDING_PATH")
+        if "finding_path" in rule:
+            fp_raw = rule["finding_path"]
+            fp_res, fp_err_code, fp_err_detail = _resolve_repo_file(repo_root, fp_raw)
+            if fp_err_code is not None or fp_res is None:
+                mapped_fp = (
+                    "MISSING_FINDING_PATH"
+                    if fp_err_code == "MISSING_FILE"
+                    else (fp_err_code or "MISSING_FINDING_PATH")
+                )
+                rule_findings.append(
+                    {
+                        "rule_id": rule_id_label,
+                        "code": mapped_fp,
+                        "detail": fp_err_detail or "Finding file invalid or missing",
+                        "path": str(fp_raw),
+                    }
+                )
+
+        if codifiable is False:
+            prose_only_rules += 1
+            if "non_codifiable_reason" not in rule:
+                rule_findings.append(
+                    {
+                        "rule_id": rule_id_label,
+                        "code": "SCHEMA_VALIDATION_ERROR",
+                        "detail": "Field 'non_codifiable_reason' is required when codifiable is false",
+                        "path": str(source_file_raw),
+                    }
+                )
+            elif isinstance(rule["non_codifiable_reason"], str) and rule["non_codifiable_reason"].strip():
+                non_codifiable_report.append(
+                    {
+                        "rule_id": rule_id_label,
+                        "title": str(title).strip() if isinstance(title, str) else "",
+                        "source_file": str(source_file_raw),
+                        "line_start": line_start,
+                        "line_end": line_end,
+                        "non_codifiable_reason": rule["non_codifiable_reason"].strip(),
+                    }
+                )
+        elif codifiable is True:
+            codifiable_rules += 1
+            for req_key in ("validator_path", "validator_sha256", "test_paths", "status"):
+                if req_key not in rule:
                     rule_findings.append(
                         {
                             "rule_id": rule_id_label,
-                            "code": mapped_fp,
-                            "detail": fp_err_detail or "Finding file invalid or missing",
-                            "path": str(fp_raw),
+                            "code": "SCHEMA_VALIDATION_ERROR",
+                            "detail": f"Field {req_key!r} is required when codifiable is true",
+                            "path": str(lp),
                         }
                     )
 
@@ -601,7 +658,7 @@ def gate_ledger(
             "digest": digest,
         }
 
-    lp = Path(ledger_path).expanduser().resolve()
+    lp = _lexical_abs_path(ledger_path)
     repo_root = Path(repo_dir).expanduser().resolve()
     data, _ = _load_ledger_json(lp)
     assert data is not None
@@ -613,13 +670,29 @@ def gate_ledger(
     for rule in data.get("rules", []):
         if not rule.get("codifiable"):
             continue
-        finding_rel = rule.get("finding_path")
+        if "finding_path" not in rule:
+            continue
+        finding_rel = str(rule["finding_path"]).strip()
         if not finding_rel:
             continue
 
-        finding_file = (repo_root / finding_rel).resolve()
+        finding_file, fp_err_code, fp_err_detail = _resolve_repo_file(repo_root, finding_rel)
         rule_id = str(rule["rule_id"])
-        enforced_immutable = list(rule["test_paths"])
+        enforced_immutable = [str(tp).strip() for tp in rule["test_paths"]]
+
+        if fp_err_code is not None or finding_file is None:
+            all_adopted = False
+            arbitration_results.append(
+                {
+                    "rule_id": rule_id,
+                    "finding_path": finding_rel,
+                    "immutable_paths": enforced_immutable,
+                    "verdict": "REJECTED",
+                    "reason": f"invalid_finding_path: {fp_err_detail or fp_err_code}",
+                    "decision": None,
+                }
+            )
+            continue
 
         try:
             finding_payload = json.loads(finding_file.read_text(encoding="utf-8"))
@@ -628,7 +701,7 @@ def gate_ledger(
             arbitration_results.append(
                 {
                     "rule_id": rule_id,
-                    "finding_path": str(finding_rel),
+                    "finding_path": finding_rel,
                     "immutable_paths": enforced_immutable,
                     "verdict": "REJECTED",
                     "reason": f"invalid_finding_json: {exc}",
@@ -655,7 +728,7 @@ def gate_ledger(
         arbitration_results.append(
             {
                 "rule_id": rule_id,
-                "finding_path": str(finding_rel),
+                "finding_path": finding_rel,
                 "immutable_paths": enforced_immutable,
                 "verdict": decision.verdict,
                 "reason": decision.reason,

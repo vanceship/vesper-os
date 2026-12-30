@@ -56,7 +56,8 @@
       "type": "array",
       "items": {
         "type": "string",
-        "minLength": 1
+        "minLength": 1,
+        "pattern": "^[^\\x00]*[^\\s\\x00][^\\x00]*$"
       },
       "description": "Optional repo-relative paths or glob patterns (supporting *, ?, **, and trailing / directory prefixes) that the patch must not modify, delete, rename, copy, or create."
     }
