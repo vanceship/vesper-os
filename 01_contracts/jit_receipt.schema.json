@@ -1,0 +1,193 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vesper-os.local/schemas/jit_receipt.schema.json",
+  "title": "VesperOS JIT Incremental Crystallizer Contracts",
+  "description": "Formal JSON Schema for trajectory observations, crystallized tool receipts, incremental cache lookups, and deopt fallback records.",
+  "oneOf": [
+    { "$ref": "#/$defs/JitReceipt" },
+    { "$ref": "#/$defs/JitCheckResult" },
+    { "$ref": "#/$defs/JitDeoptRecord" }
+  ],
+  "$defs": {
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "ReceiptStatus": {
+      "type": "string",
+      "enum": ["observed", "crystallized", "deopted"],
+      "description": "Lifecycle state of a task crystallization entry."
+    },
+    "JitReceipt": {
+      "title": "JitReceipt",
+      "description": "Persisted observation or crystallized execution receipt stored in the SQLite WAL ledger.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "task_key",
+        "input_hash",
+        "operator_version",
+        "rule_version",
+        "tool_path",
+        "tool_sha256",
+        "output_sha256",
+        "success_count",
+        "status",
+        "expires_at",
+        "created_at"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "1.4.0"
+        },
+        "task_key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "input_hash": {
+          "$ref": "#/$defs/Sha256Hex"
+        },
+        "operator_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rule_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tool_path": {
+          "type": ["string", "null"]
+        },
+        "tool_sha256": {
+          "oneOf": [
+            { "$ref": "#/$defs/Sha256Hex" },
+            { "type": "null" }
+          ]
+        },
+        "output_path": {
+          "type": ["string", "null"]
+        },
+        "output_sha256": {
+          "oneOf": [
+            { "$ref": "#/$defs/Sha256Hex" },
+            { "type": "null" }
+          ]
+        },
+        "success_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/ReceiptStatus"
+        },
+        "expires_at": {
+          "type": "number",
+          "minimum": 0
+        },
+        "created_at": {
+          "type": "number",
+          "minimum": 0
+        },
+        "updated_at": {
+          "type": "number",
+          "minimum": 0
+        },
+        "last_reason_code": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "JitCheckResult": {
+      "title": "JitCheckResult",
+      "description": "Deterministic incremental receipt verification outcome (REUSE_RECEIPT or MISS_RECOMPUTE).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "decision",
+        "task_key",
+        "reason_code",
+        "reason",
+        "receipt"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "1.4.0"
+        },
+        "decision": {
+          "type": "string",
+          "enum": ["REUSE_RECEIPT", "MISS_RECOMPUTE"]
+        },
+        "task_key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason_code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "receipt": {
+          "oneOf": [
+            { "$ref": "#/$defs/JitReceipt" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "JitDeoptRecord": {
+      "title": "JitDeoptRecord",
+      "description": "Fallback signal emitted when a crystallized tool fails validation or execution.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "decision",
+        "task_key",
+        "status",
+        "reason_code",
+        "reason",
+        "deopted_at"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "1.4.0"
+        },
+        "decision": {
+          "type": "string",
+          "const": "DEOPT_FALLBACK"
+        },
+        "task_key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "const": "deopted"
+        },
+        "reason_code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "deopted_at": {
+          "type": "number",
+          "minimum": 0
+        },
+        "immunity_seed_id": {
+          "type": ["string", "null"]
+        }
+      }
+    }
+  }
+}

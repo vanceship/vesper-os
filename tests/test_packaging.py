@@ -5,9 +5,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib.util
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+import venv
 import zipfile
 
 from tests._loader import REPO_ROOT
@@ -28,7 +33,7 @@ class TestStdlibPackaging(unittest.TestCase):
         self.assertIn('build-backend = "_vesper_build"', pyproject)
         self.assertIn('backend-path = ["."]', pyproject)
         self.assertIn('name = "vesper-os"', pyproject)
-        self.assertIn('version = "1.3.1"', pyproject)
+        self.assertIn('version = "1.4.0"', pyproject)
         self.assertIn("dependencies = []", pyproject)
         self.assertIn('vesper = "vesper_os.vesper:main"', pyproject)
 
@@ -51,7 +56,12 @@ class TestStdlibPackaging(unittest.TestCase):
                 self.assertIn("vesper_os/03_guards/_redline_ast.py", names)
                 self.assertIn("vesper_os/03_guards/_redline_crypto.py", names)
                 self.assertIn("vesper_os/03_guards/privacy_lint.py", names)
+                self.assertIn("vesper_os/03_guards/evolution_guard.py", names)
                 self.assertIn("vesper_os/02_kernel/event_kernel.py", names)
+                self.assertIn("vesper_os/05_engines/jit_crystallizer.py", names)
+                self.assertIn("vesper_os/05_engines/tournament_arena.py", names)
+                self.assertIn("vesper_os/01_contracts/jit_receipt.schema.json", names)
+                self.assertIn("vesper_os/01_contracts/council.schema.json", names)
 
                 # All packaged files outside dist-info must stay isolated under vesper_os/ and bounded
                 pkg_files = [n for n in names if not n.startswith(f"{backend.DIST_INFO_DIR}/")]
@@ -99,6 +109,73 @@ class TestStdlibPackaging(unittest.TestCase):
         # Zero .egg-info in repository root
         egg_infos = list(REPO_ROOT.glob("*.egg-info"))
         self.assertEqual(egg_infos, [])
+
+    def test_isolated_venv_wheel_install_and_doctor(self) -> None:
+        backend = _load_build_backend()
+        with tempfile.TemporaryDirectory(prefix="vesper_venv_gate5_") as tmp:
+            tmp_path = Path(tmp).resolve()
+            whl_dir = tmp_path / "wheelhouse"
+            whl_dir.mkdir()
+            whl_name = backend.build_wheel(str(whl_dir))
+            whl_path = whl_dir / whl_name
+            self.assertTrue(whl_path.is_file())
+
+            venv_dir = tmp_path / "venv"
+            venv.create(str(venv_dir), with_pip=True)
+            bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+            py_bin = bin_dir / ("python.exe" if os.name == "nt" else "python")
+            vesper_bin = bin_dir / ("vesper.exe" if os.name == "nt" else "vesper")
+
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+            install_proc = subprocess.run(
+                [
+                    str(py_bin),
+                    "-B",
+                    "-m",
+                    "pip",
+                    "install",
+                    "--no-build-isolation",
+                    "--no-deps",
+                    "--no-compile",
+                    str(whl_path),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(
+                install_proc.returncode,
+                0,
+                msg=f"pip install failed: {install_proc.stdout}\n{install_proc.stderr}",
+            )
+            self.assertTrue(vesper_bin.is_file())
+
+            doc_proc = subprocess.run(
+                [str(vesper_bin), "doctor", "--json"],
+                cwd=str(tmp_path),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(
+                doc_proc.returncode,
+                0,
+                msg=f"installed vesper doctor failed: {doc_proc.stdout}\n{doc_proc.stderr}",
+            )
+            doc = json.loads(doc_proc.stdout)
+            self.assertTrue(doc["ok"], msg=doc)
+            scanned = doc["checks"]["privacy_lint"]["scanned_files"]
+            self.assertGreaterEqual(scanned, 10)
+            self.assertLess(scanned, 60)
+            for check_key in ("jit_crystallizer", "tournament_arena", "evolution_guard", "undo_tombstone"):
+                self.assertTrue(doc["checks"][check_key]["ok"], msg=doc["checks"][check_key])
+
+        # Verify zero build/dist/*.egg-info residue in repository root
+        for artifact_dir in ("build", "dist"):
+            self.assertFalse((REPO_ROOT / artifact_dir).exists())
+        self.assertEqual(list(REPO_ROOT.glob("*.egg-info")), [])
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v1.3.1` · `100% Python Stdlib` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License` · English | [简体中文](README.zh-CN.md)
+`v1.4.0` · `100% Python Stdlib` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License` · English | [简体中文](README.zh-CN.md)
 
 > Add zero-dependency deterministic guardrails to Claude Code or Antigravity in 10 seconds—block `python -c`/heredoc reading `.env`, lock `CLAUDE.md`/`SOUL.md` with offline `ssh-ed25519` keys, stop unapproved `git push` and expensive model drift, and catch lazy "please run this manually" hand-offs.
 
@@ -49,7 +49,8 @@ vesper install-hooks --client claude-code --dry-run
 | **`redline_guard`** | `03_guards/redline_guard.py` (`_redline_ast.py`, `_redline_crypto.py`) | G1–G7 + `Stop` anti-hand-off hook guard; lazy-loaded `shlex` + `ast` analyzer closing inline `python -c`, heredoc (`<<`/`<<-`), here-string (`<<<`), input redirection (`<`), and pipe (`printf \| python3`, `curl \| sh`, `base64 -d \| bash`, unverified pipes in unattended mode) blind spots; fail-closed `ssh-ed25519` / `hmac-sha256` cryptographic G6 unlock verification; dual-protocol native support for **Claude Code Hooks** and **Antigravity**; `-B -S` cold start measured at **~18.0 ms** (`read_file`) and **~18.1 ms** (`git status`) vs ~40–45 ms in `v1.3.0`. |
 | **`heal_arbiter`** | `03_guards/heal_arbiter.py` | 4-gate isolated `git worktree` verification (`base must fail -> patch must pass -> regression must pass -> revert must re-fail`) with auto-probed no-network + credential-directory write-deny Seatbelt sandbox (`--sandbox-no-net` enforces strict fail-closed; `--allow-network` opts out). |
 | **`event_kernel`** | `02_kernel/event_kernel.py` | $0 deterministic sensor/hook tick scheduler with cooldown, deduplication, and batch aggregation; strict zero-LLM-idle guarantee (`should_wake=false` when quiet), `<= 500 B` UTF-8 wake payload, and `vesper emit-timer` for `launchd` / `systemd`. |
-| **`undo_journal`** | `03_guards/undo_journal.py` | macOS APFS `cp -c` (cross-volume/Linux `copy2` fallback) 10-minute TTL instant rollback journal with SHA-256 verification; `GitVcsUndoAdapter` separates read-only `verify_checkpoint()` from explicit worktree `restore_checkpoint(paths=..., force=...)`. |
+| **`undo_journal`** | `03_guards/undo_journal.py` | macOS APFS `cp -c` (cross-volume/Linux `copy2` fallback) 10-minute TTL instant rollback journal with SHA-256 verification, plus an in-place **30-day same-volume tombstone mode** (6 hard locks: `ephemeral_roots` default-deny, sovereign data & `.vesper-keep` guard, `st_dev` enforcement, symlink refusal, write-ahead `fsync` ledger, and restore collision guard); `GitVcsUndoAdapter` separates read-only `verify_checkpoint()` from explicit worktree `restore_checkpoint(paths=..., force=...)`. |
+| **`evolution_guard`** | `03_guards/evolution_guard.py` | Offline self-evolution guard with 4 hard brakes: host-injected heterogeneous multi-vendor council receipt verification, frozen hot-path lock with single-use signed unlock envelopes & SQLite WAL nonce ledger, canonical-target anti-loop circuit breaker (opens at `>= 2` consecutive failures), and 1-card 3-line morning digest (default `HOLD / NO-AUTO-MERGE`). |
 
 ### Also Included in `02_kernel/` & `03_guards/`
 
@@ -67,6 +68,8 @@ vesper install-hooks --client claude-code --dry-run
 
 The following modules live in the repository as personal-lab prototypes or reserved slots and are intentionally separated from the core flagship quartet:
 
+- **`05_engines/jit_crystallizer.py`**: Standalone SQLite WAL (`0600`) JIT incremental crystallizer (`vesper jit {observe,promote,check,deopt,run,status}`) with fail-closed zero-token `REUSE_RECEIPT` verification and automatic `DEOPT_FALLBACK` + Immunity Bank recording.
+- **`05_engines/tournament_arena.py`**: Standalone offline APFS CoW (`cp -cR` / symlink-safe `copytree` fallback) 2-implementer vs 2-adversarial-oracle + JSONL Immunity Bank machine judge (`vesper tournament {run,immunity-list,immunity-add}`).
 - **`04_cockpit/intent_compiler.py`**: Deterministic rule-based routing prototype (currently Chinese-keyword/rule oriented, not a general multilingual NLU model).
 - **`05_engines/knowledge_graph.py`**: Lightweight SQLite FTS5 local Markdown index & 1-hop recall (no vector embeddings or graph DB).
 - **`05_engines/nightwatch_racer.py`**: 5-lane blind-race runner with real `ProcessPoolExecutor` isolation for subprocess `command` lanes and per-lane `SIGKILL` timeout/crash isolation (legacy unpicklable closures fall back to `inprocess_fallback`).
@@ -174,6 +177,12 @@ vesper triage --role worker --text "Completed routine schema backfill and offlin
 vesper compile-rules --sample --dry-run --json
 vesper scan-cache-bench --json
 vesper --state-dir /path/to/vesper-state event-tick --json
+
+# 7. v1.4.0 standalone engines & evolution brakes (JIT, Tournament Arena, Evolution Guard, Tombstone)
+vesper --state-dir /path/to/vesper-state jit status --json
+vesper --state-dir /path/to/vesper-state tournament immunity-list --json
+vesper --state-dir /path/to/vesper-state evolve digest --crystallized 2 --wins 1 --silenced 3 --json
+vesper --state-dir /path/to/vesper-state undo tombstone-list --json
 ```
 
 ---
@@ -182,11 +191,11 @@ vesper --state-dir /path/to/vesper-state event-tick --json
 
 | Layer | Directory | Current Status |
 | :--- | :--- | :--- |
-| **Guards & Arbitration (Core)** | `03_guards/` | `redline_guard` (`_redline_ast`, `_redline_crypto`; dual-protocol + heredoc/pipe + `shlex`/`ast` + cryptographic G6), `heal_arbiter`, `undo_journal`, `escalation_triage`, `privacy_lint` |
-| **Contracts & Kernel (Core)** | `01_contracts/`, `02_kernel/` | 5 JSON Schemas, `adapters` (`GitVcsUndoAdapter`, `MacOsSandboxExecRunner`, `SrtSandboxRunnerAdapter`; `JjVcsUndoAdapter` experimental reserved), `brain_db`, `compiler_6op`, `constitution_compiler`, `fast_scan_cache`, `event_kernel` |
+| **Guards & Arbitration (Core)** | `03_guards/` | `redline_guard` (`_redline_ast`, `_redline_crypto`; dual-protocol + heredoc/pipe + `shlex`/`ast` + cryptographic G6), `heal_arbiter`, `undo_journal` (instant snapshots + 30-day same-volume tombstones), `escalation_triage`, `evolution_guard`, `privacy_lint` |
+| **Contracts & Kernel (Core)** | `01_contracts/`, `02_kernel/` | 7 JSON Schemas (`envelope`, `finding`, `undo`, `triage`, `constitution`, `jit_receipt`, `council`), `adapters` (`GitVcsUndoAdapter`, `MacOsSandboxExecRunner`, `SrtSandboxRunnerAdapter`; `JjVcsUndoAdapter` experimental reserved), `brain_db`, `compiler_6op`, `constitution_compiler`, `fast_scan_cache`, `event_kernel` |
 | **Rule Source (Core)** | `00_constitution/` | Dual-layer (software + OS) red-line rule source `redlines.json` protected by local hooks and cryptographic verification |
 | **Cockpit (Experimental)** | `04_cockpit/` | Rule-based routing prototype (`intent_compiler`), 7-line decision card & `/usr/bin/say` briefing (`decision_card`), offline zero-external-link cockpit (`cockpit_ui`) |
-| **Engines & Playbooks (Experimental)** | `05_engines/`, `06_playbooks/` | SQLite FTS5 local index & 1-hop recall (`knowledge_graph`), multiprocess 5-lane blind racer (`nightwatch_racer`); `06_playbooks/` template placeholder |
+| **Engines & Playbooks (Experimental)** | `05_engines/`, `06_playbooks/` | `jit_crystallizer`, `tournament_arena`, SQLite FTS5 local index & 1-hop recall (`knowledge_graph`), multiprocess 5-lane blind racer (`nightwatch_racer`); `06_playbooks/` template placeholder |
 
 ---
 
@@ -195,7 +204,7 @@ vesper --state-dir /path/to/vesper-state event-tick --json
 Continuous integration runs across **`ubuntu-latest` and `macos-latest` × Python `3.9`, `3.11`, `3.12`** (`.github/workflows/ci.yml`), verifying the full unit suite, `privacy_lint`, `vesper doctor`, offline zero-dependency wheel install, English-only doc/CLI lint, and Linux `systemd` unit generation.
 
 ```sh
-# 1. Run full unit & red-team regression suite (197 tests, zero .pyc residue)
+# 1. Run full unit & red-team regression suite (219 tests, zero .pyc residue)
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 
 # 2. Run Day-0 zero-privacy gate

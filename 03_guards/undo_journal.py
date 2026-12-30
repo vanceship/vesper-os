@@ -28,12 +28,13 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from types import ModuleType
-from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 import uuid
 
 
@@ -120,6 +121,49 @@ ALLOWED_ENVELOPE_TOP_KEYS: frozenset[str] = frozenset(
 
 SUPPORTED_SIG_ALGS: frozenset[str] = frozenset({"hmac-sha256", "ssh-ed25519"})
 
+MIN_TOMBSTONE_TTL_DAYS: float = 30.0
+DEFAULT_TOMBSTONE_TTL_DAYS: float = 30.0
+TOMBSTONE_KEEP_MARKER: str = ".vesper-keep"
+
+SOVEREIGN_DENY_EXTENSIONS: Tuple[str, ...] = (
+    ".duckdb",
+    ".duckdb.wal",
+    ".duckdb.tmp",
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".sqlite",
+    ".sqlite3",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".env",
+    ".key",
+    ".pem",
+    ".p12",
+    ".pfx",
+    ".kdbx",
+)
+
+SOVEREIGN_DENY_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        "raw",
+        "raw_data",
+        "raw-data",
+        "rawdata",
+        "sovereign",
+        "sovereign_data",
+        "prod",
+        "prod_data",
+        "production",
+        "00_constitution",
+        "03_guards",
+        ".git",
+        "ledger",
+        "secrets",
+        "credentials",
+    }
+)
+
 _SHA256_RE_CHARS = frozenset("0123456789abcdef")
 
 
@@ -177,6 +221,45 @@ class UndoSecurityViolationError(UndoJournalError):
     """Raised when path confinement invariants are violated."""
 
 
+class TombstoneError(UndoJournalError):
+    """Deterministic fail-closed error for 30-day same-volume tombstone operations."""
+
+    def __init__(
+        self,
+        error_code: str,
+        message: str,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(f"{error_code}: {message}")
+        self.error_code = error_code
+        self.details: Dict[str, Any] = dict(details or {})
+
+
+class TombstoneCollisionError(TombstoneError):
+    """Raised when restoring a tombstone would overwrite a different live file."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        expected_sha256: str,
+        live_sha256: str,
+        target_path: str,
+    ) -> None:
+        super().__init__(
+            "RESTORE_COLLISION",
+            message,
+            details={
+                "target_path": target_path,
+                "expected_sha256": expected_sha256,
+                "live_sha256": live_sha256,
+            },
+        )
+        self.expected_sha256 = expected_sha256
+        self.live_sha256 = live_sha256
+        self.target_path = target_path
+
+
 # =============================================================================
 # Part 1: UndoJournal (APFS `cp -c` 10-Minute Instant Undo Log)
 # =============================================================================
@@ -192,12 +275,18 @@ class UndoJournal:
         journal_dir: Union[str, Path],
         vcs_adapter: Optional[VcsUndoAdapter] = None,
         repo_dir: Optional[Union[str, Path]] = None,
+        ephemeral_roots: Optional[Sequence[Union[str, Path]]] = None,
     ) -> None:
         self.journal_dir = Path(journal_dir).resolve()
         self.clones_dir = self.journal_dir / "clones"
+        self.tombstones_dir = self.journal_dir / "tombstones"
+        self.tombstone_ledger_path = self.journal_dir / "tombstones_ledger.jsonl"
         self.manifest_path = (self.journal_dir / "manifest.json").resolve()
         self.vcs_adapter = vcs_adapter
         self.repo_dir = Path(repo_dir).resolve() if repo_dir is not None else None
+        self.ephemeral_roots: Tuple[Path, ...] = tuple(
+            Path(r).expanduser().resolve() for r in (ephemeral_roots or ())
+        )
 
         self._verify_clones_root()
         self.clones_dir.mkdir(parents=True, exist_ok=True)
@@ -467,6 +556,453 @@ class UndoJournal:
             "expired_count": len(expired_ids),
             "expired_ids": expired_ids,
             "remaining_count": len(kept),
+        }
+
+    # -------------------------------------------------------------------------
+    # Part 1b: 30-Day Same-Volume Tombstone Mode (6 Hard Safety Locks)
+    # -------------------------------------------------------------------------
+
+    def _device_id_for_path(self, path: Path) -> int:
+        """Return filesystem device ID (`st_dev`) via `os.lstat`."""
+        return int(os.lstat(path).st_dev)
+
+    def _ensure_tombstone_vault(self) -> None:
+        if os.path.lexists(self.tombstones_dir) and os.path.islink(self.tombstones_dir):
+            raise TombstoneError(
+                "SYMLINK_REFUSED",
+                f"Tombstones vault directory must not be a symlink: {self.tombstones_dir}",
+            )
+        if os.path.lexists(self.tombstone_ledger_path) and os.path.islink(self.tombstone_ledger_path):
+            raise TombstoneError(
+                "SYMLINK_REFUSED",
+                f"Tombstone ledger file must not be a symlink: {self.tombstone_ledger_path}",
+            )
+        self.tombstones_dir.mkdir(parents=True, exist_ok=True)
+
+    def _append_tombstone_ledger_fsync(self, record: Mapping[str, Any]) -> None:
+        """Append a single JSONL record to `tombstones_ledger.jsonl` and `fsync` durably."""
+        self._ensure_tombstone_vault()
+        encoded = (json.dumps(dict(record), ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(self.tombstone_ledger_path), flags, 0o600)
+        try:
+            os.write(fd, encoded)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _read_tombstone_state(self) -> Dict[str, Dict[str, Any]]:
+        """Replay write-ahead JSONL tombstone ledger into latest record per `tombstone_id`."""
+        if os.path.lexists(self.tombstone_ledger_path) and os.path.islink(self.tombstone_ledger_path):
+            raise TombstoneError("SYMLINK_REFUSED", "Tombstone ledger file is a symlink")
+        if not self.tombstone_ledger_path.is_file():
+            return {}
+        state: Dict[str, Dict[str, Any]] = {}
+        for raw_line in self.tombstone_ledger_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise TombstoneError("TOMBSTONE_INTEGRITY_ERROR", f"Corrupted tombstone ledger JSON: {exc}") from exc
+            if not isinstance(rec, Mapping) or not isinstance(rec.get("tombstone_id"), str):
+                raise TombstoneError("TOMBSTONE_INTEGRITY_ERROR", "Malformed tombstone ledger entry")
+            tid = str(rec["tombstone_id"])
+            merged = dict(state.get(tid, {}))
+            merged.update(rec)
+            state[tid] = merged
+        return state
+
+    @staticmethod
+    def _validate_no_symlink_chain(root_resolved: Path, target_raw: Path) -> Path:
+        """Verify neither `target_raw` nor any intermediate segment under `root_resolved` is a symlink."""
+        raw_str = str(target_raw)
+        if not raw_str or "\x00" in raw_str:
+            raise TombstoneError("PATH_ESCAPE", "Target path is empty or contains NUL byte")
+        if ".." in target_raw.parts:
+            raise TombstoneError("PATH_ESCAPE", f"Parent traversal ('..') refused: {target_raw}")
+
+        try:
+            target_lstat = os.lstat(target_raw)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"Tombstone target does not exist: {target_raw}") from exc
+        if stat.S_ISLNK(target_lstat.st_mode):
+            raise TombstoneError("SYMLINK_REFUSED", f"Refusing symlink target: {target_raw}")
+
+        resolved_target = target_raw.resolve()
+        try:
+            rel = resolved_target.relative_to(root_resolved)
+        except ValueError as exc:
+            raise TombstoneError(
+                "OUTSIDE_EPHEMERAL_ROOT",
+                f"Target {resolved_target} is outside allowlisted root {root_resolved}",
+            ) from exc
+        if resolved_target == root_resolved:
+            raise TombstoneError("OUTSIDE_EPHEMERAL_ROOT", "Refusing to tombstone ephemeral root directory itself")
+
+        # Walk every path component under root_resolved with lstat to catch symlinked parent dirs.
+        cur = root_resolved
+        for part in rel.parts:
+            cur = cur / part
+            lst = os.lstat(cur)
+            if stat.S_ISLNK(lst.st_mode):
+                raise TombstoneError("SYMLINK_REFUSED", f"Refusing symlink component in target path: {cur}")
+
+        # Walk lexical ancestor directories from target up until reaching matched root
+        # (stops at root_resolved so OS symlinks above root like /var -> /private/var are unaffected).
+        cur_lex = Path(os.path.abspath(str(target_raw))).parent
+        while True:
+            if cur_lex.resolve() == root_resolved:
+                break
+            if stat.S_ISLNK(os.lstat(cur_lex).st_mode):
+                raise TombstoneError(
+                    "SYMLINK_REFUSED",
+                    f"Refusing symlinked directory component: {cur_lex}",
+                )
+            if cur_lex.parent == cur_lex:
+                break
+            cur_lex = cur_lex.parent
+        return resolved_target
+
+    @staticmethod
+    def _assert_not_sovereign_data(target_abs: Path, matched_root: Path) -> None:
+        """Enforce Hard-Deny Sovereign Data Guard even inside an allowlisted ephemeral root."""
+        # 1. Check `.vesper-keep` marker in target directory and all ancestors up to matched_root.
+        cur_dir = target_abs.parent
+        while True:
+            marker = cur_dir / TOMBSTONE_KEEP_MARKER
+            if os.path.lexists(marker):
+                raise TombstoneError(
+                    "SOVEREIGN_DATA_DENIED",
+                    f"Directory protected by {TOMBSTONE_KEEP_MARKER}: {cur_dir}",
+                    details={"marker_path": str(marker)},
+                )
+            if cur_dir == matched_root or cur_dir.parent == cur_dir:
+                break
+            cur_dir = cur_dir.parent
+
+        # 2. Check sensitive DB/ledger/secret file extensions and `.env*` names.
+        lname = target_abs.name.lower()
+        if lname == ".env" or lname.startswith(".env.") or any(lname.endswith(ext) for ext in SOVEREIGN_DENY_EXTENSIONS):
+            raise TombstoneError(
+                "SOVEREIGN_DATA_DENIED",
+                f"Sensitive database/ledger/secret extension denied: {target_abs.name}",
+                details={"filename": target_abs.name},
+            )
+
+        # 3. Check protected raw-data path component names inside the ephemeral root.
+        rel_parts = target_abs.relative_to(matched_root).parts
+        for part in rel_parts[:-1]:
+            if part.lower() in SOVEREIGN_DENY_DIR_NAMES:
+                raise TombstoneError(
+                    "SOVEREIGN_DATA_DENIED",
+                    f"Protected sovereign/raw-data directory segment denied: {part!r}",
+                    details={"segment": part},
+                )
+        stem_lower = target_abs.stem.lower()
+        if stem_lower in {"raw_data", "raw-data", "sovereign", "redlines"}:
+            raise TombstoneError(
+                "SOVEREIGN_DATA_DENIED",
+                f"Protected sovereign filename denied: {target_abs.name!r}",
+                details={"filename": target_abs.name},
+            )
+
+    def tombstone_remove(
+        self,
+        target_path: Union[str, Path],
+        *,
+        ephemeral_roots: Optional[Sequence[Union[str, Path]]] = None,
+        reason: str = "ephemeral_cleanup",
+        ttl_days: float = DEFAULT_TOMBSTONE_TTL_DAYS,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Safely move a derived-layer file into a 30-day same-volume tombstone vault."""
+        # Lock 5 precondition: enforce minimum 30-day TTL.
+        if (
+            isinstance(ttl_days, bool)
+            or not isinstance(ttl_days, (int, float))
+            or not math.isfinite(float(ttl_days))
+            or float(ttl_days) < MIN_TOMBSTONE_TTL_DAYS
+        ):
+            raise TombstoneError(
+                "TTL_BELOW_MINIMUM",
+                f"Tombstone ttl_days must be >= {MIN_TOMBSTONE_TTL_DAYS} (got {ttl_days!r})",
+            )
+
+        # Lock 1: Default-Deny Allowlist (`ephemeral_roots` must be explicitly provided and non-empty).
+        eff_roots_raw = list(ephemeral_roots) if ephemeral_roots is not None else list(self.ephemeral_roots)
+        if not eff_roots_raw:
+            raise TombstoneError(
+                "OUTSIDE_EPHEMERAL_ROOT",
+                "Default-deny: no ephemeral_roots allowlist configured for tombstone removal",
+            )
+
+        raw_target = Path(target_path)
+        if "\x00" in str(raw_target) or ".." in raw_target.parts:
+            raise TombstoneError("PATH_ESCAPE", f"Unsafe target path refused: {target_path!r}")
+
+        # Early lstat symlink check on raw path before resolving.
+        try:
+            raw_lst = os.lstat(raw_target)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"Tombstone target does not exist: {raw_target}") from exc
+        if stat.S_ISLNK(raw_lst.st_mode):
+            raise TombstoneError("SYMLINK_REFUSED", f"Refusing symlink target: {raw_target}")
+        if not stat.S_ISREG(raw_lst.st_mode):
+            raise TombstoneError("NOT_REGULAR_FILE", f"Tombstone target must be a regular file: {raw_target}")
+
+        # Check raw path lexical parent symlinks too (resolve parent vs lexical parent under allowlisted root).
+        resolved_roots: List[Path] = []
+        for r in eff_roots_raw:
+            rp = Path(r).expanduser()
+            if os.path.lexists(rp) and os.path.islink(rp):
+                raise TombstoneError("SYMLINK_REFUSED", f"Allowlisted ephemeral_root must not be a symlink: {rp}")
+            resolved_roots.append(rp.resolve())
+
+        target_resolved = raw_target.resolve()
+        matched_root: Optional[Path] = None
+        for root_res in resolved_roots:
+            if _is_strictly_inside(target_resolved, root_res):
+                matched_root = root_res
+                break
+        if matched_root is None:
+            raise TombstoneError(
+                "OUTSIDE_EPHEMERAL_ROOT",
+                f"Target {target_resolved} is outside allowlisted ephemeral_roots",
+                details={"target_path": str(target_resolved)},
+            )
+
+        # Lock 4: Full symlink chain & containment check.
+        target_abs = self._validate_no_symlink_chain(matched_root, raw_target)
+        if target_abs == self.journal_dir or _is_strictly_inside(target_abs, self.journal_dir):
+            raise TombstoneError("OUTSIDE_EPHEMERAL_ROOT", "Refusing to tombstone files inside UndoJournal")
+
+        # Lock 2: Hard-Deny Sovereign Data Guard.
+        self._assert_not_sovereign_data(target_abs, matched_root)
+
+        # Lock 3: Same-Volume Enforcement (`st_dev`).
+        self._ensure_tombstone_vault()
+        src_dev = self._device_id_for_path(target_abs)
+        vault_dev = self._device_id_for_path(self.tombstones_dir)
+        if src_dev != vault_dev:
+            raise TombstoneError(
+                "CROSS_VOLUME_DENIED",
+                f"Source device ({src_dev}) differs from tombstone vault device ({vault_dev}); cross-volume move refused",
+                details={"source_st_dev": src_dev, "vault_st_dev": vault_dev},
+            )
+
+        # Lock 5: Write-Ahead Ledger + SHA-256 + `fsync` BEFORE atomic rename.
+        ts = float(time.time() if now is None else now)
+        expires_at = ts + float(ttl_days) * 86400.0
+        file_sha = _file_sha256(target_abs)
+        size_bytes = int(os.lstat(target_abs).st_size)
+
+        tombstone_id = f"tmb_{int(ts * 1000)}_{uuid.uuid4().hex[:10]}"
+        vault_rel = f"tombstones/{tombstone_id}.tmb"
+        vault_abs = (self.journal_dir / vault_rel).resolve()
+        if not _is_strictly_inside(vault_abs, self.tombstones_dir):
+            raise TombstoneError("PATH_ESCAPE", "Computed tombstone vault path escaped tombstones directory")
+
+        base_entry: Dict[str, Any] = {
+            "tombstone_id": tombstone_id,
+            "original_path": str(target_abs),
+            "vault_rel": vault_rel,
+            "sha256": file_sha,
+            "size_bytes": size_bytes,
+            "ttl_days": float(ttl_days),
+            "created_at": ts,
+            "expires_at": expires_at,
+            "reason": str(reason).strip() or "ephemeral_cleanup",
+            "status": "PENDING_MOVE",
+        }
+        self._append_tombstone_ledger_fsync(base_entry)
+
+        try:
+            os.replace(str(target_abs), str(vault_abs))
+        except Exception as exc:
+            self._append_tombstone_ledger_fsync(
+                {**base_entry, "status": "MOVE_FAILED", "error": str(exc), "updated_at": ts}
+            )
+            raise
+
+        committed = {**base_entry, "status": "TOMBSTONED", "updated_at": ts}
+        self._append_tombstone_ledger_fsync(committed)
+        return committed
+
+    def tombstone_restore(
+        self,
+        tombstone_id: str,
+        *,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Restore a tombstoned file with SHA-256 verification and Restore Collision Guard."""
+        self._ensure_tombstone_vault()
+        state = self._read_tombstone_state()
+        rec = state.get(str(tombstone_id))
+        if rec is None:
+            raise TombstoneError("TOMBSTONE_NOT_FOUND", f"Unknown tombstone_id: {tombstone_id!r}")
+        if rec.get("status") != "TOMBSTONED":
+            raise TombstoneError(
+                "ALREADY_RESTORED_OR_PRUNED",
+                f"Tombstone {tombstone_id!r} is in state {rec.get('status')!r}",
+            )
+
+        expected_sha = str(rec["sha256"])
+        raw_vault = self.journal_dir / str(rec["vault_rel"])
+        if os.path.lexists(raw_vault) and os.path.islink(raw_vault):
+            raise TombstoneError("SYMLINK_REFUSED", "Vault tombstone file is an unexpected symlink")
+        vault_abs = raw_vault.resolve()
+        if not _is_strictly_inside(vault_abs, self.tombstones_dir) or not vault_abs.is_file():
+            raise TombstoneError("TOMBSTONE_INTEGRITY_ERROR", f"Vault file missing or out of bounds: {vault_abs}")
+
+        actual_vault_sha = _file_sha256(vault_abs)
+        if actual_vault_sha != expected_sha:
+            raise TombstoneError(
+                "TOMBSTONE_INTEGRITY_ERROR",
+                f"Vault tombstone SHA-256 mismatch: expected {expected_sha}, got {actual_vault_sha}",
+                details={"expected_sha256": expected_sha, "actual_vault_sha256": actual_vault_sha},
+            )
+
+        orig_path = Path(str(rec["original_path"]))
+        if not orig_path.is_absolute() or ".." in orig_path.parts or "\x00" in str(orig_path):
+            raise TombstoneError("PATH_ESCAPE", f"Invalid recorded original_path: {orig_path}")
+        if orig_path == self.journal_dir or _is_strictly_inside(orig_path, self.journal_dir):
+            raise TombstoneError("PATH_ESCAPE", "Refusing to restore tombstone inside UndoJournal")
+
+        ts = float(time.time() if now is None else now)
+
+        # Lock 6: Restore Collision Guard
+        if os.path.lexists(orig_path):
+            lst = os.lstat(orig_path)
+            if stat.S_ISLNK(lst.st_mode):
+                raise TombstoneError("SYMLINK_REFUSED", f"Live destination is a symlink: {orig_path}")
+            if not stat.S_ISREG(lst.st_mode):
+                raise TombstoneCollisionError(
+                    f"Destination path exists as non-regular file: {orig_path}",
+                    expected_sha256=expected_sha,
+                    live_sha256="NON_REGULAR_FILE",
+                    target_path=str(orig_path),
+                )
+            live_sha = _file_sha256(orig_path)
+            if live_sha == expected_sha:
+                return {
+                    "tombstone_id": tombstone_id,
+                    "original_path": str(orig_path),
+                    "status": "ALREADY_PRESENT_IDENTICAL",
+                    "restored": False,
+                    "idempotent": True,
+                    "expected_sha256": expected_sha,
+                    "live_sha256": live_sha,
+                }
+            raise TombstoneCollisionError(
+                f"Refusing to overwrite newer live file at {orig_path}",
+                expected_sha256=expected_sha,
+                live_sha256=live_sha,
+                target_path=str(orig_path),
+            )
+
+        orig_path.parent.mkdir(parents=True, exist_ok=True)
+        parent_dev = self._device_id_for_path(orig_path.parent)
+        vault_dev = self._device_id_for_path(vault_abs)
+        if parent_dev != vault_dev:
+            raise TombstoneError(
+                "CROSS_VOLUME_DENIED",
+                f"Cannot atomic-restore across volumes (parent={parent_dev}, vault={vault_dev})",
+            )
+
+        os.replace(str(vault_abs), str(orig_path))
+        restored_sha = _file_sha256(orig_path)
+        if restored_sha != expected_sha:
+            raise TombstoneError(
+                "TOMBSTONE_INTEGRITY_ERROR",
+                f"Post-restore SHA-256 mismatch: expected {expected_sha}, got {restored_sha}",
+            )
+
+        self._append_tombstone_ledger_fsync(
+            {
+                **rec,
+                "status": "RESTORED",
+                "restored_at": ts,
+                "updated_at": ts,
+            }
+        )
+        return {
+            "tombstone_id": tombstone_id,
+            "original_path": str(orig_path),
+            "status": "RESTORED",
+            "restored": True,
+            "idempotent": False,
+            "restored_sha256": restored_sha,
+        }
+
+    def tombstone_list(
+        self,
+        *,
+        now: Optional[float] = None,
+        include_inactive: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """List tombstoned files from the write-ahead ledger."""
+        ts = float(time.time() if now is None else now)
+        state = self._read_tombstone_state()
+        out: List[Dict[str, Any]] = []
+        for tid in sorted(state.keys()):
+            rec = state[tid]
+            if not include_inactive and rec.get("status") != "TOMBSTONED":
+                continue
+            rem_sec = float(rec.get("expires_at", 0.0)) - ts
+            out.append(
+                {
+                    **rec,
+                    "remaining_days": round(max(0.0, rem_sec) / 86400.0, 3),
+                    "expired": rem_sec < 0.0,
+                }
+            )
+        return out
+
+    def tombstone_prune(self, *, now: Optional[float] = None) -> Dict[str, Any]:
+        """Purge expired tombstone vault files strictly inside `journal_dir/tombstones`."""
+        self._ensure_tombstone_vault()
+        ts = float(time.time() if now is None else now)
+        state = self._read_tombstone_state()
+        pruned_ids: List[str] = []
+        remaining_count = 0
+
+        for tid, rec in sorted(state.items()):
+            if rec.get("status") != "TOMBSTONED":
+                continue
+            expires_at = float(rec["expires_at"])
+            if ts <= expires_at:
+                remaining_count += 1
+                continue
+
+            raw_vault = self.journal_dir / str(rec["vault_rel"])
+            if os.path.lexists(raw_vault) and os.path.islink(raw_vault):
+                raise TombstoneError("SYMLINK_REFUSED", f"Expired tombstone entry is a symlink: {raw_vault}")
+            vault_abs = raw_vault.resolve()
+            if not _is_strictly_inside(vault_abs, self.tombstones_dir):
+                raise TombstoneError("PATH_ESCAPE", f"Expired tombstone path escapes vault: {vault_abs}")
+            if str(vault_abs) == str(rec.get("original_path")):
+                raise TombstoneError("PATH_ESCAPE", "Refusing to prune path matching original_path")
+
+            if vault_abs.exists():
+                vault_abs.unlink()
+            self._append_tombstone_ledger_fsync(
+                {
+                    **rec,
+                    "status": "PRUNED",
+                    "pruned_at": ts,
+                    "updated_at": ts,
+                }
+            )
+            pruned_ids.append(tid)
+
+        return {
+            "pruned_count": len(pruned_ids),
+            "pruned_ids": pruned_ids,
+            "remaining_count": remaining_count,
         }
 
 
@@ -842,6 +1378,92 @@ class MandateEnvelope:
         )
 
 
+def tombstone_remove(
+    journal_dir: Union[str, Path],
+    target_path: Union[str, Path],
+    *,
+    ephemeral_roots: Sequence[Union[str, Path]],
+    reason: str = "ephemeral_cleanup",
+    ttl_days: float = DEFAULT_TOMBSTONE_TTL_DAYS,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Module-level convenience wrapper for `UndoJournal.tombstone_remove`."""
+    return UndoJournal(journal_dir, ephemeral_roots=ephemeral_roots).tombstone_remove(
+        target_path,
+        ephemeral_roots=ephemeral_roots,
+        reason=reason,
+        ttl_days=ttl_days,
+        now=now,
+    )
+
+
+def tombstone_restore(
+    journal_dir: Union[str, Path],
+    tombstone_id: str,
+    *,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Module-level convenience wrapper for `UndoJournal.tombstone_restore`."""
+    return UndoJournal(journal_dir).tombstone_restore(tombstone_id, now=now)
+
+
+def tombstone_list(
+    journal_dir: Union[str, Path],
+    *,
+    now: Optional[float] = None,
+    include_inactive: bool = False,
+) -> List[Dict[str, Any]]:
+    """Module-level convenience wrapper for `UndoJournal.tombstone_list`."""
+    return UndoJournal(journal_dir).tombstone_list(now=now, include_inactive=include_inactive)
+
+
+def tombstone_prune(
+    journal_dir: Union[str, Path],
+    *,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Module-level convenience wrapper for `UndoJournal.tombstone_prune`."""
+    return UndoJournal(journal_dir).tombstone_prune(now=now)
+
+
+def run_tombstone_doctor_check() -> Dict[str, Any]:
+    """Compact self-check for 30-day same-volume tombstone mode invoked by `vesper doctor`."""
+    passed: List[str] = []
+    failures: List[Dict[str, str]] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="vesper_doc_tmb_") as tmp_tmb:
+            troot = Path(tmp_tmb).resolve()
+            ephem = troot / "derived"
+            ephem.mkdir()
+            outside = troot / "outside.txt"
+            outside.write_bytes(b"keep")
+            j_probe = UndoJournal(troot / "journal", ephemeral_roots=[ephem])
+            try:
+                j_probe.tombstone_remove(outside)
+                failures.append({"case": "default_deny_outside", "expected": "OUTSIDE_EPHEMERAL_ROOT", "actual": "allowed"})
+            except TombstoneError as exc:
+                if exc.error_code == "OUTSIDE_EPHEMERAL_ROOT":
+                    passed.append("default_deny_outside")
+                else:
+                    failures.append({"case": "default_deny_outside", "expected": "OUTSIDE_EPHEMERAL_ROOT", "actual": exc.error_code})
+            temp_f = ephem / "cache.tmp"
+            temp_f.write_bytes(b"derived-v1")
+            trec = j_probe.tombstone_remove(temp_f, ttl_days=30.0, now=1000.0)
+            trest = j_probe.tombstone_restore(trec["tombstone_id"], now=1001.0)
+            if trest["restored"] and temp_f.read_bytes() == b"derived-v1":
+                passed.append("same_volume_roundtrip")
+            else:
+                failures.append({"case": "same_volume_roundtrip", "expected": "restored", "actual": str(trest)})
+    except Exception as exc:
+        failures.append({"case": "tombstone_runtime", "expected": "ok", "actual": str(exc)})
+    return {
+        "ok": len(failures) == 0,
+        "total_cases": 2,
+        "passed_cases": passed,
+        "failures": failures,
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="VesperOS UndoJournal & MandateEnvelope CLI utility."
@@ -861,15 +1483,56 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_exp = sub.add_parser("expire", help="Purge expired clone backups inside journal.")
     p_exp.add_argument("--journal", type=Path, required=True)
 
+    p_trm = sub.add_parser("tombstone-remove", help="Move an allowlisted ephemeral file to the 30-day tombstone vault.")
+    p_trm.add_argument("--journal", type=Path, required=True)
+    p_trm.add_argument("--target", type=Path, required=True)
+    p_trm.add_argument("--ephemeral-root", type=Path, action="append", required=True)
+    p_trm.add_argument("--reason", type=str, default="ephemeral_cleanup")
+    p_trm.add_argument("--ttl-days", type=float, default=DEFAULT_TOMBSTONE_TTL_DAYS)
+
+    p_trst = sub.add_parser("tombstone-restore", help="Restore a tombstoned file with collision guard.")
+    p_trst.add_argument("--journal", type=Path, required=True)
+    p_trst.add_argument("--tombstone-id", type=str, required=True)
+
+    p_tlst = sub.add_parser("tombstone-list", help="List tombstoned files.")
+    p_tlst.add_argument("--journal", type=Path, required=True)
+    p_tlst.add_argument("--all", action="store_true", dest="include_inactive")
+
+    p_tprn = sub.add_parser("tombstone-prune", help="Prune expired tombstones strictly inside the vault.")
+    p_tprn.add_argument("--journal", type=Path, required=True)
+
     args = parser.parse_args(argv)
     journal = UndoJournal(args.journal)
 
-    if args.subcmd == "snapshot":
-        res = journal.snapshot(args.target, ttl_seconds=args.ttl)
-    elif args.subcmd == "restore":
-        res = journal.restore(args.action_id, force=args.force)
-    else:
-        res = journal.expire()
+    try:
+        if args.subcmd == "snapshot":
+            res: Any = journal.snapshot(args.target, ttl_seconds=args.ttl)
+        elif args.subcmd == "restore":
+            res = journal.restore(args.action_id, force=args.force)
+        elif args.subcmd == "expire":
+            res = journal.expire()
+        elif args.subcmd == "tombstone-remove":
+            res = journal.tombstone_remove(
+                args.target,
+                ephemeral_roots=args.ephemeral_root,
+                reason=args.reason,
+                ttl_days=args.ttl_days,
+            )
+        elif args.subcmd == "tombstone-restore":
+            res = journal.tombstone_restore(args.tombstone_id)
+        elif args.subcmd == "tombstone-list":
+            res = {"entries": journal.tombstone_list(include_inactive=args.include_inactive)}
+        else:
+            res = journal.tombstone_prune()
+    except TombstoneError as exc:
+        print(
+            json.dumps(
+                {"ok": False, "error_code": exc.error_code, "error": str(exc), **exc.details},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 1
 
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0

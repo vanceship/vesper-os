@@ -132,6 +132,7 @@ jobs:
               ["arbitrate"], ["nightwatch-demo"], ["doctor"], ["privacy-lint"],
               ["triage"], ["compile-rules"], ["scan-cache-bench"], ["event-tick"],
               ["sign-envelope"], ["install-hooks"], ["emit-timer"],
+              ["jit"], ["tournament"], ["evolve"],
           ]
           for sub in subcmds:
               proc = subprocess.run(

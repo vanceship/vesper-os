@@ -7,3 +7,5 @@ This directory contains the static JSON Schema (Draft 2020-12) contracts shared 
 - `undo.schema.json`: Schema for `UndoJournal` snapshot records in `manifest.json` (`clone_mode`, `before_sha256`, and TTL expiry timestamp).
 - `triage.schema.json`: Contracts for G7 human-attention firewall decisions (`EscalationTriageDecision`) and sanitized audit events (`AttentionShieldEvent`).
 - `constitution.schema.json`: Single-source JSON constitution (`ConstitutionSource`) and deterministic SHA-256 manifest (`ConstitutionManifest`) schemas used by `02_kernel/constitution_compiler.py` for thin multi-client rule generation and 1-byte drift detection.
+- `jit_receipt.schema.json`: Contracts for JIT incremental crystallizer trajectory observations, crystallized receipts, zero-token check verdicts, and deopt fallback records (`05_engines/jit_crystallizer.py`).
+- `council.schema.json`: Contracts for offline heterogeneous multi-vendor council receipts, evolution gate verdicts, tournament arena verdicts, and 1-card 3-line morning digests (`03_guards/evolution_guard.py`, `05_engines/tournament_arena.py`).

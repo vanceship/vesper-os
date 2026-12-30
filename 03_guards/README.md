@@ -11,9 +11,11 @@ This directory contains the 5 pure-stdlib guardrail and verification modules tha
    - Runs 4-gate constructive verification inside a disposable `git worktree`: **Gate 1 (base must fail) -> Gate 2 (patch must pass) -> Gate 3 (regression must pass) -> Gate 4 (revert must re-fail)**.
    - Auto-probes macOS Seatbelt no-network + credential-directory write-deny sandboxing by default (`--sandbox-no-net` enforces strict fail-closed denial; `--allow-network` explicitly opts out).
 3. **`undo_journal.py`**
-   - **`UndoJournal`**: Takes 10-minute TTL instant snapshots via macOS APFS `cp -c` (`clonefile`, with cross-volume `copy2` fallback) and performs SHA-256-verified atomic restores; `expire()` strictly removes snapshots without touching original target files.
+   - **`UndoJournal`**: Takes 10-minute TTL instant snapshots via macOS APFS `cp -c` (`clonefile`, with cross-volume `copy2` fallback) and performs SHA-256-verified atomic restores; `expire()` strictly removes snapshots without touching original target files. Includes an in-place **30-day same-volume tombstone mode** (`tombstone_remove`, `tombstone_restore`, `tombstone_list`, `tombstone_prune`) with 6 hard safety locks: default-deny `ephemeral_roots` allowlist, sovereign data guard (`.vesper-keep`, DB/ledger/secret extensions, raw-data paths), same-volume `st_dev` enforcement, symlink/traversal refusal, write-ahead `fsync` ledger before atomic `os.replace`, and restore collision protection.
    - **`MandateEnvelope`**: Hardcodes the 5 red-light blocklist boundaries and protected-target rules, supporting `kill_all` emergency stops and byte-exact `(action, target, content_sha256)` verification.
 4. **`escalation_triage.py`**
    - Implements the G7 human-attention firewall: intercepts routine self-healing escalations from worker agents, routes them to coordinator handling, and logs sanitized JSONL audit trails while passing genuine tagged red-light escalations.
-5. **`privacy_lint.py`**
+5. **`evolution_guard.py`**
+   - Offline deterministic self-evolution guard with 4 hard brakes: host-injected heterogeneous multi-vendor receipt gate, frozen hot-path lock with single-use signed unlock envelopes and SQLite WAL nonce consumption, canonical-target SQLite anti-loop circuit breaker (opens at `>= 2` consecutive failures), and 1-card 3-line morning digest generator (default `HOLD / NO-AUTO-MERGE`).
+6. **`privacy_lint.py`**
    - Day-0 zero-privacy scan gate blocking personal absolute path patterns (`/Users/<name>/`, `/Volumes/<vol>/`, `/home/<name>/`, `C:\Users\<name>\`), common API key/token/private-key headers, and optional external plaintext (`--blocklist-file`) or SHA-256 (`--blocklist-sha256`) blocklists.

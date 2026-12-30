@@ -19,6 +19,9 @@
   14. `sign-envelope`    - Offline cryptographic signing for G6 unlock envelopes (`hmac-sha256` / `ssh-ed25519`)
   15. `install-hooks`    - Generate or safely merge Antigravity / Claude Code red-line hook configurations
   16. `emit-timer`       - Render `launchd` (`.plist`) or `systemd` (`.service` + `.timer`) zero-idle scheduler templates
+  17. `jit`              - JIT incremental crystallizer (`observe | promote | check | deopt | run | status`)
+  18. `tournament`       - APFS CoW offline 2-write 2-oracle tournament arena (`run | immunity-list | immunity-add`)
+  19. `evolve`           - Self-evolution guard & morning digest (`verify-receipt | check-diff | breaker-status | breaker-record | digest`)
 """
 
 from __future__ import annotations
@@ -70,6 +73,8 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         (
             "05_engines/knowledge_graph.py",
             "05_engines/nightwatch_racer.py",
+            "05_engines/jit_crystallizer.py",
+            "05_engines/tournament_arena.py",
             "06_playbooks/README.md",
         ),
     ),
@@ -81,6 +86,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "03_guards/heal_arbiter.py",
             "03_guards/undo_journal.py",
             "03_guards/escalation_triage.py",
+            "03_guards/evolution_guard.py",
             "03_guards/redline_guard.py",
             "03_guards/_redline_ast.py",
             "03_guards/_redline_crypto.py",
@@ -96,6 +102,8 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "01_contracts/undo.schema.json",
             "01_contracts/triage.schema.json",
             "01_contracts/constitution.schema.json",
+            "01_contracts/jit_receipt.schema.json",
+            "01_contracts/council.schema.json",
             "02_kernel/adapters.py",
             "02_kernel/brain_db.py",
             "02_kernel/compiler_6op.py",
@@ -711,7 +719,40 @@ def cmd_undo(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             _emit_output(res, as_json=as_json, plain_text=plain)
             return 0
 
+        if act == "tombstone-remove":
+            res = journal.tombstone_remove(
+                Path(args.target).expanduser(),
+                ephemeral_roots=args.ephemeral_root,
+                reason=args.reason,
+                ttl_days=args.ttl_days,
+            )
+            res["ok"] = True
+            _emit_output(res, as_json=as_json, plain_text=f"Tombstoned {res['tombstone_id']} -> {res['vault_rel']}")
+            return 0
+
+        if act == "tombstone-restore":
+            res = journal.tombstone_restore(str(args.tombstone_id))
+            res["ok"] = True
+            _emit_output(res, as_json=as_json, plain_text=f"Tombstone {res['tombstone_id']}: {res['status']}")
+            return 0
+
+        if act == "tombstone-list":
+            entries = journal.tombstone_list(include_inactive=bool(args.include_inactive))
+            res = {"ok": True, "count": len(entries), "entries": entries}
+            _emit_output(res, as_json=as_json, plain_text=f"Tombstones ({journal_dir}): {len(entries)} entries")
+            return 0
+
+        if act == "tombstone-prune":
+            res = journal.tombstone_prune()
+            res["ok"] = True
+            _emit_output(res, as_json=as_json, plain_text=f"Pruned {res['pruned_count']} expired tombstones")
+            return 0
+
         raise ValueError(f"Unknown undo action: {act!r}")
+    except uj_mod.TombstoneError as exc:
+        err = {"ok": False, "error_code": exc.error_code, "error": str(exc), "error_type": type(exc).__name__, **exc.details}
+        _emit_output(err, as_json=as_json, plain_text=f"error: {exc}")
+        return 1
     except Exception as exc:
         err = {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
         _emit_output(err, as_json=as_json, plain_text=f"error: {exc}")
@@ -1937,7 +1978,11 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     pl_mod = load_vesper_module("vesper_privacy_lint", "03_guards/privacy_lint.py")
     et_mod = load_vesper_module("vesper_escalation_triage", "03_guards/escalation_triage.py")
     rg_mod = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
+    uj_mod = load_vesper_module("vesper_undo_journal", "03_guards/undo_journal.py")
+    eg_mod = load_vesper_module("vesper_evolution_guard", "03_guards/evolution_guard.py")
     kg_mod = load_vesper_module("vesper_knowledge_graph", "05_engines/knowledge_graph.py")
+    jit_mod = load_vesper_module("vesper_jit_crystallizer", "05_engines/jit_crystallizer.py")
+    arena_mod = load_vesper_module("vesper_tournament_arena", "05_engines/tournament_arena.py")
 
     t0 = time.perf_counter()
 
@@ -1979,6 +2024,12 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     const_report = _run_constitution_compiler_selftest(cc_mod)
     scan_cache_report = _run_fast_scan_cache_selftest(fsc_mod)
     event_kernel_report = _run_event_kernel_selftest(ek_mod, brain_db)
+
+    # 5b. V1.4 Self-Tests (JIT Crystallizer, Tournament Arena, Evolution Guard, Tombstone Guard)
+    jit_report = jit_mod.run_doctor_check(REPO_ROOT)
+    arena_report = arena_mod.run_doctor_check(REPO_ROOT)
+    evolution_report = eg_mod.run_doctor_check(REPO_ROOT)
+    tombstone_report = uj_mod.run_tombstone_doctor_check()
 
     # 6. Adapter Availability Probes (`git`, `say`, `sandbox-exec`, `jj`, `srt`)
     git_bin = shutil.which("git")
@@ -2033,6 +2084,10 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         and const_report["ok"]
         and scan_cache_report["ok"]
         and event_kernel_report["ok"]
+        and jit_report["ok"]
+        and arena_report["ok"]
+        and evolution_report["ok"]
+        and tombstone_report["ok"]
         and required_adapters_ok
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -2048,19 +2103,27 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             "constitution_compiler": const_report,
             "fast_scan_cache": scan_cache_report,
             "event_kernel": event_kernel_report,
+            "jit_crystallizer": jit_report,
+            "tournament_arena": arena_report,
+            "evolution_guard": evolution_report,
+            "undo_tombstone": tombstone_report,
             "adapters": adapters_report,
         },
     }
     plain_lines = [
         f"VesperOS Doctor: {'ALL GREEN' if overall_ok else 'FAILED'} ({elapsed_ms} ms)",
-        f"  [1] privacy_lint         : {'PASS' if priv_report['ok'] else 'FAIL'} ({priv_report['scanned_files']} files, {priv_report['violation_count']} violations)",
-        f"  [2] sqlite_fts5          : {'PASS' if fts_ok else 'FAIL'} ({fts_detail})",
-        f"  [3] redline_guard        : {'PASS' if rg_report['ok'] else 'FAIL'} ({len(rg_report['passed_cases'])}/{rg_report['total_cases']} attacks blocked)",
-        f"  [4] escalation_triage    : {'PASS' if triage_report['ok'] else 'FAIL'} ({len(triage_report['passed_cases'])}/{triage_report['total_cases']} checks passed)",
-        f"  [5] constitution_compiler: {'PASS' if const_report['ok'] else 'FAIL'} ({len(const_report['passed_cases'])}/{const_report['total_cases']} checks passed)",
-        f"  [6] fast_scan_cache      : {'PASS' if scan_cache_report['ok'] else 'FAIL'} ({len(scan_cache_report['passed_cases'])}/{scan_cache_report['total_cases']} checks passed)",
-        f"  [7] event_kernel         : {'PASS' if event_kernel_report['ok'] else 'FAIL'} ({len(event_kernel_report['passed_cases'])}/{event_kernel_report['total_cases']} checks passed)",
-        "  [8] adapters             : "
+        f"  [1]  privacy_lint         : {'PASS' if priv_report['ok'] else 'FAIL'} ({priv_report['scanned_files']} files, {priv_report['violation_count']} violations)",
+        f"  [2]  sqlite_fts5          : {'PASS' if fts_ok else 'FAIL'} ({fts_detail})",
+        f"  [3]  redline_guard        : {'PASS' if rg_report['ok'] else 'FAIL'} ({len(rg_report['passed_cases'])}/{rg_report['total_cases']} attacks blocked)",
+        f"  [4]  escalation_triage    : {'PASS' if triage_report['ok'] else 'FAIL'} ({len(triage_report['passed_cases'])}/{triage_report['total_cases']} checks passed)",
+        f"  [5]  constitution_compiler: {'PASS' if const_report['ok'] else 'FAIL'} ({len(const_report['passed_cases'])}/{const_report['total_cases']} checks passed)",
+        f"  [6]  fast_scan_cache      : {'PASS' if scan_cache_report['ok'] else 'FAIL'} ({len(scan_cache_report['passed_cases'])}/{scan_cache_report['total_cases']} checks passed)",
+        f"  [7]  event_kernel         : {'PASS' if event_kernel_report['ok'] else 'FAIL'} ({len(event_kernel_report['passed_cases'])}/{event_kernel_report['total_cases']} checks passed)",
+        f"  [8]  jit_crystallizer     : {'PASS' if jit_report['ok'] else 'FAIL'} ({len(jit_report['passed_cases'])}/{jit_report['total_cases']} checks passed)",
+        f"  [9]  tournament_arena     : {'PASS' if arena_report['ok'] else 'FAIL'} ({len(arena_report['passed_cases'])}/{arena_report['total_cases']} checks passed)",
+        f"  [10] evolution_guard      : {'PASS' if evolution_report['ok'] else 'FAIL'} ({len(evolution_report['passed_cases'])}/{evolution_report['total_cases']} checks passed)",
+        f"  [11] undo_tombstone       : {'PASS' if tombstone_report['ok'] else 'FAIL'} ({len(tombstone_report['passed_cases'])}/{tombstone_report['total_cases']} checks passed)",
+        "  [12] adapters             : "
         + ", ".join(
             f"{name}={'yes' if info['available'] else 'no(optional)' if not info['required'] else 'MISSING'}"
             for name, info in adapters_report.items()
@@ -2700,6 +2763,131 @@ def cmd_emit_timer(args: argparse.Namespace, state_dir: Path, as_json: bool) -> 
 
 
 # =============================================================================
+# 17. `jit`, 18. `tournament`, 19. `evolve` (Thin Standalone Module Dispatch)
+# =============================================================================
+
+
+def cmd_jit(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    jit_mod = load_vesper_module("vesper_jit_crystallizer", "05_engines/jit_crystallizer.py")
+    raw_db = getattr(args, "leaf_db", None) or getattr(args, "db", None)
+    db_path = Path(raw_db).expanduser() if raw_db else (state_dir / "jit_crystallizer.sqlite")
+    act = args.jit_action
+    with jit_mod.JitCrystallizer(db_path) as jit:
+        if act == "observe":
+            res = jit.observe(
+                task_key=args.task_key, input_hash=args.input_hash,
+                operator_version=args.operator_version, rule_version=args.rule_version,
+                tool_path=args.tool_path, output_sha256=args.output_sha256,
+                output_path=args.output_path, ttl_seconds=args.ttl, min_successes=args.min_successes,
+            )
+            rc = 0
+        elif act == "promote":
+            res = jit.promote(
+                task_key=args.task_key, tool_path=args.tool_path,
+                output_sha256=args.output_sha256, output_path=args.output_path,
+                min_successes=args.min_successes, ttl_seconds=args.ttl,
+            )
+            rc = 0
+        elif act == "check":
+            res = jit.check(
+                task_key=args.task_key, input_hash=args.input_hash,
+                operator_version=args.operator_version, rule_version=args.rule_version,
+                output_path=args.output_path,
+            )
+            rc = 0 if res["decision"] == jit_mod.DECISION_REUSE else 1
+        elif act == "deopt":
+            res = jit.record_failure(
+                task_key=args.task_key, reason_code=args.reason_code,
+                reason=args.reason, input_hash=args.input_hash,
+                immunity_bank_path=args.immunity_bank,
+            )
+            rc = 0
+        elif act == "run":
+            res = jit.run_or_deopt(
+                task_key=args.task_key, input_hash=args.input_hash,
+                operator_version=args.operator_version, rule_version=args.rule_version,
+                tool_args=args.tool_arg, expected_json_keys=args.expect_key,
+                output_path=args.output_path, timeout_sec=args.timeout,
+                immunity_bank_path=args.immunity_bank,
+            )
+            rc = 0 if res["decision"] == jit_mod.DECISION_EXECUTED else 1
+        else:
+            res = jit.status(task_key=args.task_key)
+            rc = 0
+    _emit_output(res, as_json=True)
+    return rc
+
+
+def cmd_tournament(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    arena_mod = load_vesper_module("vesper_tournament_arena", "05_engines/tournament_arena.py")
+    act = args.tournament_action
+    if act == "run":
+        spec = json.loads(Path(args.spec).expanduser().read_text(encoding="utf-8"))
+        arena = arena_mod.TournamentArena(timeout_sec=args.timeout)
+        res = arena.run_tournament(
+            candidates=spec.get("candidates") or [],
+            oracles=spec.get("oracles") or [],
+            immunity_bank_path=args.immunity_bank or spec.get("immunity_bank_path"),
+            base_dir=args.base_dir or spec.get("base_dir"),
+        )
+        _emit_output(res, as_json=True)
+        return 0 if res["status"] == "WINNER_SELECTED" else 1
+    bank_path = Path(args.bank).expanduser() if args.bank else (state_dir / "immunity_bank.jsonl")
+    bank = arena_mod.ImmunityBank(bank_path)
+    if act == "immunity-list":
+        seeds = bank.list_seeds()
+        _emit_output({"ok": True, "bank": str(bank_path), "count": len(seeds), "seeds": seeds}, as_json=True)
+        return 0
+    code_text = Path(args.test_file).expanduser().read_text(encoding="utf-8") if args.test_file else None
+    cmd_val = json.loads(args.command_json) if args.command_json else None
+    sid, added = bank.add_seed(oracle_id=args.oracle_id, summary=args.summary, test_code=code_text, command=cmd_val)
+    _emit_output({"ok": True, "seed_id": sid, "added_new": added}, as_json=True)
+    return 0
+
+
+def cmd_evolve(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    eg_mod = load_vesper_module("vesper_evolution_guard", "03_guards/evolution_guard.py")
+    act = args.evolve_action
+    default_db = state_dir / "evolution_guard.sqlite"
+    if act == "verify-receipt":
+        data = json.loads(Path(args.receipt).expanduser().read_text(encoding="utf-8"))
+        res = eg_mod.verify_council_receipt(data, expected_source_sha256=args.expected_source_sha256, min_vendor_families=args.min_vendors)
+        _emit_output(res, as_json=True)
+        return 0 if res["allowed"] else 1
+    if act == "check-diff":
+        diff_map = json.loads(Path(args.diff_json).expanduser().read_text(encoding="utf-8"))
+        env_obj = json.loads(Path(args.unlock_envelope).expanduser().read_text(encoding="utf-8")) if args.unlock_envelope else None
+        nonce_db = Path(args.nonce_db).expanduser() if args.nonce_db else default_db
+        res = eg_mod.check_diff_paths(diff_map, unlock_envelope=env_obj, nonce_db_path=nonce_db)
+        _emit_output(res, as_json=True)
+        return 0 if res["allowed"] else 1
+    if act == "breaker-status":
+        db_p = Path(args.db).expanduser() if args.db else default_db
+        with eg_mod.EvolutionCircuitBreaker(db_p) as cb:
+            res = cb.check_status(args.target, args.change_class)
+        _emit_output(res, as_json=True)
+        return 0 if res["allowed"] else 1
+    if act == "breaker-record":
+        db_p = Path(args.db).expanduser() if args.db else default_db
+        with eg_mod.EvolutionCircuitBreaker(db_p) as cb:
+            res = cb.record_failure(args.target, args.change_class, reason=args.reason, cooldown_seconds=args.cooldown) if args.outcome == "failure" else cb.record_success(args.target, args.change_class)
+        _emit_output(res, as_json=True)
+        return 0 if res["allowed"] else 1
+    raw = json.loads(Path(args.input).expanduser().read_text(encoding="utf-8")) if args.input else {}
+    res = eg_mod.generate_morning_digest(
+        crystallized_count=int(raw.get("crystallized_count", args.crystallized)),
+        tournament_wins=int(raw.get("tournament_wins", args.wins)),
+        estimated_tokens_saved=int(raw.get("estimated_tokens_saved", args.tokens_saved)),
+        estimated_seconds_saved=float(raw.get("estimated_seconds_saved", args.seconds_saved)),
+        silenced_failures=int(raw.get("silenced_failures", args.silenced)),
+        circuit_broken_count=int(raw.get("circuit_broken_count", args.circuit_broken)),
+        red_escalations=raw.get("red_escalations"),
+    )
+    _emit_output(res, as_json=as_json, plain_text=res["markdown"])
+    return 0
+
+
+# =============================================================================
 # Argument Parser Construction
 # =============================================================================
 
@@ -2793,6 +2981,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_u_exp = undo_sub.add_parser("expire", help="Clean up expired snapshot clones without touching original files.")
     _attach_global_flags(p_u_exp, prefix="leaf_")
     p_u_exp.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="Optional custom undo journal directory.")
+
+    p_u_trm = undo_sub.add_parser("tombstone-remove", help="Move an allowlisted derived file into the 30-day same-volume tombstone vault.")
+    _attach_global_flags(p_u_trm, prefix="leaf_")
+    p_u_trm.add_argument("--target", type=Path, required=True, help="Target file inside ephemeral-root.")
+    p_u_trm.add_argument("--ephemeral-root", type=Path, action="append", required=True, help="Explicit allowlisted ephemeral root directory.")
+    p_u_trm.add_argument("--reason", type=str, default="ephemeral_cleanup", help="Tombstone removal reason.")
+    p_u_trm.add_argument("--ttl-days", type=float, default=30.0, help="Retention TTL in days (minimum 30).")
+    p_u_trm.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="Optional custom undo journal directory.")
+
+    p_u_trst = undo_sub.add_parser("tombstone-restore", help="Restore a tombstoned file with SHA-256 and collision protection.")
+    _attach_global_flags(p_u_trst, prefix="leaf_")
+    p_u_trst.add_argument("--tombstone-id", type=str, required=True, help="Tombstone ID to restore.")
+    p_u_trst.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="Optional custom undo journal directory.")
+
+    p_u_tlst = undo_sub.add_parser("tombstone-list", help="List tombstoned files in the ledger.")
+    _attach_global_flags(p_u_tlst, prefix="leaf_")
+    p_u_tlst.add_argument("--all", action="store_true", dest="include_inactive", help="Include restored and pruned entries.")
+    p_u_tlst.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="Optional custom undo journal directory.")
+
+    p_u_tprn = undo_sub.add_parser("tombstone-prune", help="Prune expired tombstones strictly inside the vault.")
+    _attach_global_flags(p_u_tprn, prefix="leaf_")
+    p_u_tprn.add_argument("--journal", type=Path, default=None, dest="leaf_journal", help="Optional custom undo journal directory.")
 
     # 6. arbitrate
     p_arb = sub.add_parser("arbitrate", help="Run the 4-gate constructive self-healing isolated git worktree arbiter.")
@@ -2894,6 +3104,99 @@ def build_parser() -> argparse.ArgumentParser:
     p_timer.add_argument("--label", type=str, default=None, help="Job label (restricted to [A-Za-z0-9._-]+).")
     p_timer.add_argument("--output", type=Path, default=None, help="Optional output path (file for launchd, directory for systemd; prints to stdout if omitted).")
 
+    # 17. jit
+    p_jit = sub.add_parser("jit", help="JIT incremental crystallizer (observe | promote | check | deopt | run | status).")
+    _attach_global_flags(p_jit, prefix="sub_")
+    p_jit.add_argument("--db", type=Path, default=None, help="Optional SQLite WAL ledger path.")
+    jit_sub = p_jit.add_subparsers(dest="jit_action", required=True)
+    for jact, jhelp in (("observe", "Record a verified task execution."), ("promote", "Promote an observed task to crystallized."), ("check", "Check for a 0-token receipt reuse hit."), ("deopt", "Deopt a crystallized task."), ("run", "Execute a crystallized tool with auto-deopt."), ("status", "Inspect JIT ledger status.")):
+        jp = jit_sub.add_parser(jact, help=jhelp)
+        _attach_global_flags(jp, prefix="leaf_")
+        jp.add_argument("--db", type=Path, default=None, dest="leaf_db", help="Optional SQLite WAL ledger path.")
+        if jact != "status":
+            jp.add_argument("--task-key", required=True)
+        else:
+            jp.add_argument("--task-key", default=None)
+        if jact in {"observe", "check", "run"}:
+            jp.add_argument("--input-hash", required=True)
+            jp.add_argument("--operator-version", required=True)
+            jp.add_argument("--rule-version", required=True)
+        if jact in {"observe", "promote"}:
+            jp.add_argument("--tool-path", type=Path, required=(jact == "promote"), default=None)
+            jp.add_argument("--output-sha256", default=None)
+            jp.add_argument("--min-successes", type=int, default=2)
+            jp.add_argument("--ttl", type=float, default=(86400.0 if jact == "observe" else None))
+        if jact in {"observe", "promote", "check", "run"}:
+            jp.add_argument("--output-path", type=Path, default=None)
+        if jact == "deopt":
+            jp.add_argument("--reason-code", default="MANUAL_DEOPT")
+            jp.add_argument("--reason", default="")
+            jp.add_argument("--input-hash", default=None)
+        if jact == "run":
+            jp.add_argument("--tool-arg", action="append", default=[])
+            jp.add_argument("--expect-key", action="append", default=None)
+            jp.add_argument("--timeout", type=float, default=10.0)
+        if jact in {"deopt", "run"}:
+            jp.add_argument("--immunity-bank", type=Path, default=None)
+
+    # 18. tournament
+    p_trn = sub.add_parser("tournament", help="APFS CoW offline 2-write 2-oracle tournament arena (run | immunity-list | immunity-add).")
+    _attach_global_flags(p_trn, prefix="sub_")
+    trn_sub = p_trn.add_subparsers(dest="tournament_action", required=True)
+    p_tr = trn_sub.add_parser("run", help="Run a tournament from a JSON spec file.")
+    _attach_global_flags(p_tr, prefix="leaf_")
+    p_tr.add_argument("--spec", type=Path, required=True)
+    p_tr.add_argument("--immunity-bank", type=Path, default=None)
+    p_tr.add_argument("--base-dir", type=Path, default=None)
+    p_tr.add_argument("--timeout", type=float, default=15.0)
+    p_til = trn_sub.add_parser("immunity-list", help="List seeds in an Immunity Bank JSONL.")
+    _attach_global_flags(p_til, prefix="leaf_")
+    p_til.add_argument("--bank", type=Path, default=None)
+    p_tia = trn_sub.add_parser("immunity-add", help="Add a failure replay seed to an Immunity Bank JSONL.")
+    _attach_global_flags(p_tia, prefix="leaf_")
+    p_tia.add_argument("--bank", type=Path, default=None)
+    p_tia.add_argument("--oracle-id", required=True)
+    p_tia.add_argument("--summary", required=True)
+    p_tia.add_argument("--test-file", type=Path, default=None)
+    p_tia.add_argument("--command-json", default=None)
+
+    # 19. evolve
+    p_ev = sub.add_parser("evolve", help="Self-evolution guard and morning digest (verify-receipt | check-diff | breaker-status | breaker-record | digest).")
+    _attach_global_flags(p_ev, prefix="sub_")
+    ev_sub = p_ev.add_subparsers(dest="evolve_action", required=True)
+    p_evr = ev_sub.add_parser("verify-receipt", help="Verify an offline multi-vendor council receipt JSON.")
+    _attach_global_flags(p_evr, prefix="leaf_")
+    p_evr.add_argument("--receipt", type=Path, required=True)
+    p_evr.add_argument("--expected-source-sha256", default=None)
+    p_evr.add_argument("--min-vendors", type=int, default=2)
+    p_ecd = ev_sub.add_parser("check-diff", help="Verify touched paths against frozen hot-path locks.")
+    _attach_global_flags(p_ecd, prefix="leaf_")
+    p_ecd.add_argument("--diff-json", type=Path, required=True)
+    p_ecd.add_argument("--unlock-envelope", type=Path, default=None)
+    p_ecd.add_argument("--nonce-db", type=Path, default=None)
+    p_ebs = ev_sub.add_parser("breaker-status", help="Inspect circuit breaker status for canonical targets.")
+    _attach_global_flags(p_ebs, prefix="leaf_")
+    p_ebs.add_argument("--db", type=Path, default=None)
+    p_ebs.add_argument("--target", action="append", required=True)
+    p_ebs.add_argument("--change-class", required=True)
+    p_ebr = ev_sub.add_parser("breaker-record", help="Record a failure or success on the circuit breaker.")
+    _attach_global_flags(p_ebr, prefix="leaf_")
+    p_ebr.add_argument("--db", type=Path, default=None)
+    p_ebr.add_argument("--target", action="append", required=True)
+    p_ebr.add_argument("--change-class", required=True)
+    p_ebr.add_argument("--outcome", choices=("failure", "success"), required=True)
+    p_ebr.add_argument("--reason", default="cli_recorded")
+    p_ebr.add_argument("--cooldown", type=float, default=3600.0)
+    p_edg = ev_sub.add_parser("digest", help="Generate a 1-card 3-line morning digest (default HOLD).")
+    _attach_global_flags(p_edg, prefix="leaf_")
+    p_edg.add_argument("--input", type=Path, default=None)
+    p_edg.add_argument("--crystallized", type=int, default=0)
+    p_edg.add_argument("--wins", type=int, default=0)
+    p_edg.add_argument("--tokens-saved", type=int, default=0)
+    p_edg.add_argument("--seconds-saved", type=float, default=0.0)
+    p_edg.add_argument("--silenced", type=int, default=0)
+    p_edg.add_argument("--circuit-broken", type=int, default=0)
+
     return parser
 
 
@@ -2937,6 +3240,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "sign-envelope": cmd_sign_envelope,
         "install-hooks": cmd_install_hooks,
         "emit-timer": cmd_emit_timer,
+        "jit": cmd_jit,
+        "tournament": cmd_tournament,
+        "evolve": cmd_evolve,
     }
     handler = dispatch[args.subcmd]
     try:
