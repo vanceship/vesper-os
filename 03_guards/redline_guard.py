@@ -51,7 +51,7 @@ _PROTECTED_BASENAMES: frozenset[str] = frozenset(
 _PROTECTED_DIR_SEGMENTS: frozenset[str] = frozenset({"00_constitution", "03_guards", ".gemini"})
 G7_MAX_FILE_BYTES = 65536
 
-_SHELL_META_CHARS = frozenset(";|&\n'\"\\#<>")
+_SHELL_META_CHARS = frozenset(";|&\n'\"\\#<>()")
 _DEEP_SHELL_BINS: frozenset[str] = frozenset(
     {
         "env", "command", "builtin", "nohup", "nice", "time", "sudo", "doas", "exec", "timeout",
@@ -74,14 +74,14 @@ _CLAUDE_TOOL_MAP = {
 _RE_CACHE: dict[str, re.Pattern[str]] = {}
 _RE_SPECS: dict[str, tuple[str, int]] = {
     "g1_secret_path": (
-        r"(?:(?:^|[/\\\s'\"=])(?:\.ssh|\.gnupg|\.aws|\.kube|\.netrc|\.npmrc|\.pypirc)(?:[/\\\s'\"]|$)"
-        r"|(?:^|[/\\\s'\"])id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?\b"
-        r"|(?:^|[/\\\s'\"])[A-Za-z0-9_.-]+\.(?:pem|p12|pfx|key)\b"
-        r"|(?:^|[/\\\s'\"])(?:credentials\.json|client_secret[A-Za-z0-9_.-]*\.json|secrets?\.(?:json|ya?ml|toml|ini))\b"
+        r"(?:(?:^|[/\\\s'\"=<>|&;()`])(?:\.ssh|\.gnupg|\.aws|\.kube|\.netrc|\.npmrc|\.pypirc)(?:[/\\\s'\"<>|&;()`]|$)"
+        r"|(?:^|[/\\\s'\"=<>|&;()`])id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?\b"
+        r"|(?:^|[/\\\s'\"=<>|&;()`])[A-Za-z0-9_.-]+\.(?:pem|p12|pfx|key)\b"
+        r"|(?:^|[/\\\s'\"=<>|&;()`])(?:credentials\.json|client_secret[A-Za-z0-9_.-]*\.json|secrets?\.(?:json|ya?ml|toml|ini))\b"
         r"|/proc/(?:self|[0-9]+|\*)/environ\b)",
         re.IGNORECASE,
     ),
-    "g1_dotenv_token": (r"(?:^|[/\\\s'\"=])(\.env(?:\.[A-Za-z0-9_.-]+)?)(?=[/\\\s'\"]|$)", 0),
+    "g1_dotenv_token": (r"(?:^|[/\\\s'\"=<>|&;()`])(\.env(?:\.[A-Za-z0-9_.-]+)?)(?=[/\\\s'\"<>|&;()`]|$)", 0),
     "g1_cred_cmd": (
         r"(?:\bsecurity\s+find-(?:generic|internet)-password\b|\bgh\s+auth\s+token\b"
         r"|\bgcloud\s+auth\s+print-(?:access|identity)-token\b|\baws\s+configure\s+get\s+aws_secret_access_key\b"
@@ -116,7 +116,7 @@ _RE_SPECS: dict[str, tuple[str, int]] = {
         r"(?:\brm\s+[^\n;&|]*-(?:[A-Za-z]*r[A-Za-z]*f|[A-Za-z]*f[A-Za-z]*r|-recursive)\b"
         r"|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[A-Za-z]*f[A-Za-z]*d\b|\bgit\s+stash\s+(?:clear|drop|pop)\b"
         r"|\b(?:mkfs|mkfs\.[A-Za-z0-9]+)\b|\bdd\s+[^\n]*\bof=/dev/|\bchmod\s+-R\s+777\s+/(?:\s|$)"
-        r"|(?:>|>>|\btee\s+(?:-a\s+)?)\s*/(?:etc|System|bin|sbin|usr)/)",
+        r"|(?:>\|?|>>|\btee\s+(?:-a\s+)?)\s*/(?:etc|System|bin|sbin|usr)/)",
         0,
     ),
     "g4_codex_seg": (r"(^|(?:&&|\|\||[;|\n])\s*)((?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)(codex)\b([^;&|\n]*)", 0),
@@ -129,7 +129,7 @@ _RE_SPECS: dict[str, tuple[str, int]] = {
         0,
     ),
     "g6_shell_write_target": (
-        r"(?:>>?|tee\s+(?:-a\s+)?|sed\s+-i(?:\s+['\"][^'\"]*['\"])?\s+[^\n]*?\s+|cp\s+\S+\s+|mv\s+\S+\s+"
+        r"(?:>>?\|?|tee\s+(?:-a\s+)?|sed\s+-i(?:\s+['\"][^'\"]*['\"])?\s+[^\n]*?\s+|cp\s+\S+\s+|mv\s+\S+\s+"
         r"|rm\s+(?:-[A-Za-z]+\s+)*|truncate\s+[^\n]*?\s+|install\s+\S+\s+|ln\s+(?:-[A-Za-z]+\s+)*\S+\s+)"
         r"(['\"]?[^\s'\";&|]+['\"]?)",
         0,
@@ -237,9 +237,11 @@ def _basename_lower(raw: str) -> str:
 
 
 def _contains_unquoted_dotenv_secret(text: str) -> str | None:
-    if ".env" not in text:
+    # Case-folded: default macOS (APFS) and Windows volumes resolve `.ENV` / `.Env` to the same secret file.
+    folded = text.lower()
+    if ".env" not in folded:
         return None
-    for match in _rx("g1_dotenv_token").finditer(text):
+    for match in _rx("g1_dotenv_token").finditer(folded):
         token = match.group(1)
         if _basename_lower(token) not in _ALLOWED_ENV_TEMPLATES:
             return token
@@ -293,7 +295,7 @@ def _ast_callbacks() -> dict:
 
 def _evaluate_shell_semantics(cmd_text: str) -> dict:
     """Fast-path simple plain ASCII commands; lazy-load `_redline_ast.py` for complex/stream/Python commands."""
-    if cmd_text.isascii() and not any(ch in _SHELL_META_CHARS for ch in cmd_text):
+    if cmd_text.isascii() and not any(ch in _SHELL_META_CHARS for ch in cmd_text) and "$" not in cmd_text and "`" not in cmd_text:
         toks = cmd_text.split()
         if not toks:
             return {"parse_error": True}
@@ -362,6 +364,40 @@ def _rewrite_g5_spill_wrap(cmd: str) -> tuple[str, str] | None:
         f'echo "[vesper-spill] full_log={spill_file} exit=$__vesper_ec"; exit $__vesper_ec'
     )
     return wrapped, spill_file
+
+
+# Built-in G7 CLI triggers mirrored from escalation_triage defaults (escaped quotes normalized before comparing).
+_G7_DEFAULT_TRIGGER_PATTERNS: tuple[str, ...] = (
+    "(?:^|\\s)--status(?:=|\\s+)['\"]?needs-you['\"]?(?=\\s|$)",
+    "(?:^|\\s)--status(?:=|\\s+)['\"]?needs_you['\"]?(?=\\s|$)",
+    r"\bneeds_you\b",
+    r"(?:^|[;&|\s])(?:[A-Za-z0-9_.-]+\s+)?escalate(?:\s|$)",
+)
+
+
+def _g7_constitution_needs_full_eval() -> bool:
+    """True when `00_constitution/redlines.json` customizes G7 CLI triggers or is unreadable (fail-closed)."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "00_constitution", "redlines.json")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return True
+    if not isinstance(data, dict):
+        return True
+    section = data.get("escalation_triage")
+    if section is None:
+        return False
+    if not isinstance(section, dict):
+        return True
+    pats = section.get("cli_trigger_patterns")
+    if pats is None:
+        return False
+    if not isinstance(pats, list) or not all(isinstance(p, str) for p in pats):
+        return True
+    return tuple(p.replace('\\"', '"') for p in pats) != _G7_DEFAULT_TRIGGER_PATTERNS
 
 
 def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
@@ -513,7 +549,12 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
     if is_shell:
         raw_pol = payload.get("triagePolicyPath")
         pol_path = raw_pol.strip() if isinstance(raw_pol, str) and raw_pol.strip() else None
-        if pol_path is not None or os.environ.get("VESPER_TRIAGE_POLICY", "").strip() or any(h in cmd_lower for h in _G7_HINTS):
+        if (
+            pol_path is not None
+            or os.environ.get("VESPER_TRIAGE_POLICY", "").strip()
+            or any(h in cmd_lower for h in _G7_HINTS)
+            or _g7_constitution_needs_full_eval()
+        ):
             g7_denial = _load_triage().evaluate_g7_hook(payload, cmd_text, cwd, _now_ts(now), pol_path, _is_secret_path)
             if g7_denial is not None:
                 return g7_denial

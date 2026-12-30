@@ -56,7 +56,7 @@ _DECOMPRESS_BINS: frozenset[str] = frozenset({"gunzip", "zcat", "bzcat", "xzcat"
 _HD_MARKER_RE = re.compile(r"^__VESPER_HD_(\d+)__$")
 _ECHO_FLAGS_RE = re.compile(r"^-[neE]+$")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_OUT_REDIR_RE = re.compile(r"^(?:[0-9]*|&)?(>>?)(.*)$")
+_OUT_REDIR_RE = re.compile(r"^(?:[0-9]*|&)?(>>|>\|?)(.*)$")
 _IN_REDIR_RE = re.compile(r"^(?:[0-9]*)?(<)(.*)$")
 _GIT_GLOBAL_OPTS_WITH_VALUE: frozenset[str] = frozenset(
     {
@@ -71,12 +71,20 @@ _GIT_GLOBAL_OPTS_WITH_VALUE: frozenset[str] = frozenset(
     }
 )
 
+# Shell reserved words / grouping tokens that may precede the real command word in a list.
+_SHELL_RESERVED_PREFIXES: frozenset[str] = frozenset(
+    {"{", "}", "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "esac"}
+)
+
 
 def strip_shell_wrappers(tokens: Sequence[str]) -> List[str]:
     """Strip common leading wrappers (`KEY=VAL`, `env`, `command`, `builtin`, `nohup`, `nice`, `time`, `sudo`, `timeout`, `exec`)."""
     argv = list(tokens)
     while argv:
         head = argv[0]
+        if head in _SHELL_RESERVED_PREFIXES:
+            argv.pop(0)
+            continue
         if "=" in head and _ENV_ASSIGN_RE.match(head):
             argv.pop(0)
             continue
@@ -187,7 +195,21 @@ def extract_redirection_targets(tokens: Sequence[str]) -> Tuple[List[str], List[
             m = _OUT_REDIR_RE.match(tok)
             if m:
                 rest = m.group(2)
-                if rest and not rest.startswith("&"):
+                if rest.startswith("&"):
+                    # `N>&M` / `>&-` duplicate or close an fd (no file target, never consume the next word);
+                    # `>&file` / `>& file` (non-numeric word) redirect stdout+stderr to a file.
+                    dup = rest[1:]
+                    if not dup and i + 1 < n:
+                        nxt = tokens[i + 1]
+                        if not (nxt.rstrip("-").isdigit() or nxt == "-"):
+                            out_targets.append(nxt)
+                        i += 2
+                        continue
+                    if dup and not (dup.rstrip("-").isdigit() or dup == "-"):
+                        out_targets.append(dup)
+                    i += 1
+                    continue
+                if rest:
                     out_targets.append(rest)
                 elif i + 1 < n:
                     out_targets.append(tokens[i + 1])
@@ -199,7 +221,11 @@ def extract_redirection_targets(tokens: Sequence[str]) -> Tuple[List[str], List[
             m_in = _IN_REDIR_RE.match(tok)
             if m_in:
                 rest = m_in.group(2)
-                if rest and not rest.startswith("&"):
+                if rest.startswith("&"):
+                    # `N<&M` / `<&-` duplicate or close an fd: never consume the next word as a target.
+                    i += 2 if (rest == "&" and i + 1 < n) else 1
+                    continue
+                if rest:
                     in_targets.append(rest)
                 elif i + 1 < n:
                     in_targets.append(tokens[i + 1])
@@ -412,75 +438,63 @@ def _basename_lower(raw: str) -> str:
     return os.path.basename(raw.replace("\\", "/")).lower()
 
 
-def extract_python_inline_code(argv: Sequence[str]) -> Optional[str]:
-    """Extract inline Python code passed via `-c` or combined short flag like `-uc` / `-Bc`."""
-    if not argv:
-        return None
-    exe = _basename_lower(argv[0])
-    if not PYTHON_BIN_RE.match(exe):
-        return None
+def _scan_python_argv(argv: Sequence[str]) -> Tuple[str, Optional[str]]:
+    """Classify a Python interpreter argv like CPython's own option parser.
 
+    Returns `("c", code)`, `("m", module)`, `("script", path)` or `("stdin", None)`. Short options
+    `-c`, `-m`, `-W` and `-X` take an argument that is either the rest of the same token
+    (`-Wmodule`, `-Ximporttime`, `-uc...`) or the next argv word.
+    """
     i = 1
     n = len(argv)
     while i < n:
         tok = argv[i]
+        if tok == "-":
+            return "stdin", None
         if tok == "--":
-            break
-        if tok == "-c":
-            return argv[i + 1] if i + 1 < n else ""
-        if tok in ("-m", "-W", "-X"):
-            if tok == "-m":
-                return None
-            i += 2
+            return ("stdin", None) if i + 1 >= n or argv[i + 1] == "-" else ("script", argv[i + 1])
+        if tok.startswith("--"):
+            i += 2 if tok == "--check-hash-based-pycs" else 1
             continue
-        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
-            flags = tok[1:]
-            if "c" in flags:
-                c_pos = flags.index("c")
-                tail = flags[c_pos + 1 :]
-                if tail:
-                    return tail
-                return argv[i + 1] if i + 1 < n else ""
-            i += 1
+        if tok.startswith("-") and len(tok) > 1:
+            step = 1
+            for pos in range(1, len(tok)):
+                flag = tok[pos]
+                if flag in "cmWX":
+                    tail = tok[pos + 1 :]
+                    if tail:
+                        value = tail
+                    else:
+                        value = argv[i + 1] if i + 1 < n else ""
+                        step = 2
+                    if flag == "c":
+                        return "c", value
+                    if flag == "m":
+                        return "m", value
+                    break
+            i += step
             continue
-        # First positional argument is a script file (or `-`), not `-c`
-        break
-    return None
+        return "script", tok
+    return "stdin", None
+
+
+def extract_python_inline_code(argv: Sequence[str]) -> Optional[str]:
+    """Extract inline Python code passed via `-c` or combined short flag like `-uc` / `-Bc`."""
+    if not argv:
+        return None
+    if not PYTHON_BIN_RE.match(_basename_lower(argv[0])):
+        return None
+    kind, value = _scan_python_argv(argv)
+    return value if kind == "c" else None
 
 
 def is_python_stdin_exec(argv: Sequence[str]) -> bool:
     """Return True if argv invokes a Python interpreter reading code from stdin (`python3` / `python3 -`)."""
     if not argv:
         return False
-    exe = _basename_lower(argv[0])
-    if not PYTHON_BIN_RE.match(exe):
+    if not PYTHON_BIN_RE.match(_basename_lower(argv[0])):
         return False
-
-    i = 1
-    n = len(argv)
-    while i < n:
-        tok = argv[i]
-        if tok == "-":
-            return True
-        if tok == "--":
-            return i + 1 >= n or argv[i + 1] == "-"
-        if tok in ("-c", "-m"):
-            return False
-        if tok in ("-W", "-X", "--check-hash-based-pycs"):
-            i += 2
-            continue
-        if tok.startswith("--"):
-            i += 1
-            continue
-        if tok.startswith("-") and len(tok) > 1:
-            flags = tok[1:]
-            if "c" in flags or "m" in flags:
-                return False
-            i += 1
-            continue
-        # First non-flag positional argument is a script file, not stdin
-        return False
-    return True
+    return _scan_python_argv(argv)[0] == "stdin"
 
 
 def is_shell_stdin_exec(argv: Sequence[str]) -> bool:
@@ -1058,6 +1072,61 @@ def _decode_c_escapes(text: str) -> str:
     return "".join(out)
 
 
+def _decode_ansi_c_words(text: str) -> str:
+    """Rewrite unquoted ANSI-C `$'...'` words into equivalent single-quoted literals.
+
+    `shlex` has no ANSI-C support, so `$'\\x2e...'` would otherwise reach the semantic checks undecoded.
+    """
+    if "$'" not in text:
+        return text
+    out: List[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            out.append(ch)
+            in_single = ch != "'"
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if in_double:
+            out.append(ch)
+            in_double = ch != '"'
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            j = i + 2
+            raw: List[str] = []
+            while j < n and text[j] != "'":
+                if text[j] == "\\" and j + 1 < n:
+                    raw.append(text[j : j + 2])
+                    j += 2
+                    continue
+                raw.append(text[j])
+                j += 1
+            if j >= n:
+                # Unterminated: keep verbatim so shlex raises and the caller fails closed.
+                out.append(text[i:])
+                break
+            decoded = _decode_c_escapes("".join(raw))
+            out.append("'" + decoded.replace("'", "'\"'\"'") + "'")
+            i = j + 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _parse_shell_word_at(line: str, pos: int) -> Tuple[Optional[str], int, bool, bool]:
     """Parse one shell word starting at `pos`.
 
@@ -1328,7 +1397,10 @@ def split_shell_pipelines(cmd: str) -> List[List[str]]:
                 while i < n and cmd[i] != "\n":
                     i += 1
                 continue
-            if ch in (";", "\n"):
+            if ch in (";", "\n", "(", ")") or (
+                ch == "&" and (i + 1 >= n or cmd[i + 1] not in "&>") and (not buf or buf[-1] not in "<>")
+            ):
+                # `;`, newline, subshell `( ... )` and background `&` all start a new command list
                 _flush_pipeline()
                 i += 1
                 continue
@@ -1337,6 +1409,11 @@ def split_shell_pipelines(cmd: str) -> List[List[str]]:
                 i += 2
                 continue
             if ch == "|":
+                if buf and buf[-1] == ">":
+                    # `>|` (noclobber override) is an output redirection, not a pipe
+                    buf.append(ch)
+                    i += 1
+                    continue
                 if i + 1 < n and cmd[i + 1] == "|":
                     _flush_pipeline()
                     i += 2
@@ -1460,6 +1537,78 @@ def _has_dynamic_shell_expansion(raw_stage: str) -> bool:
                 return True
         i += 1
     return False
+
+
+def _space_glued_redirections(text: str) -> str:
+    """Insert a blank before unquoted `<`/`>`/`&>` operators glued to a preceding word (`cat<file`).
+
+    `shlex` does not split shell operators, so `cat<file` would otherwise become one opaque token.
+    A purely numeric prefix is kept attached because it is an fd number (`2>&1`, `0<file`).
+    """
+    if "<" not in text and ">" not in text:
+        return text
+    out: List[str] = []
+    word: List[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i : i + 2])
+            word.append("_")
+            i += 2
+            continue
+        if in_double:
+            out.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            j = i + 2
+            while j < n and text[j] != "'":
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i : j + 1])
+            word.append("_")
+            i = j + 1
+            continue
+        if ch in ("'", '"'):
+            in_single = ch == "'"
+            in_double = ch == '"'
+            out.append(ch)
+            word.append("_")
+            i += 1
+            continue
+        if ch == "&" and i + 1 < n and text[i + 1] == ">" and word:
+            out.append(" ")
+        if ch in " \t\n;|&()":
+            out.append(ch)
+            word = []
+            i += 1
+            continue
+        if ch in "<>":
+            prefix = "".join(word)
+            if prefix and not prefix.isdigit():
+                out.append(" ")
+            j = i
+            while j < n and text[j] in "<>":
+                j += 1
+            out.append(text[i:j])
+            word = []
+            i = j
+            continue
+        out.append(ch)
+        word.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _fold_printf_literal(argv: Sequence[str], raw_stage: str) -> Optional[str]:
@@ -1615,6 +1764,88 @@ def _is_remote_or_decoder_stage(argv: Sequence[str]) -> Optional[str]:
     return None
 
 
+def _extract_substitution_bodies(text: str, heredoc_body: bool = False) -> Optional[List[str]]:
+    """Return bodies of `$(...)`, backtick, `<(...)` and `>(...)` substitutions (None if unterminated).
+
+    Single-quoted and ANSI-C regions are skipped; inside unquoted heredoc bodies quotes are literal.
+    """
+    if "`" not in text and "(" not in text:
+        return []
+    bodies: List[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            in_single = ch != "'"
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if not heredoc_body:
+            if ch == "'" and not in_double:
+                in_single = True
+                i += 1
+                continue
+            if ch == '"':
+                in_double = not in_double
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "'" and not in_double:
+                j = i + 2
+                while j < n and text[j] != "'":
+                    j += 2 if text[j] == "\\" else 1
+                i = j + 1
+                continue
+        if ch == "`":
+            j = i + 1
+            buf: List[str] = []
+            while j < n and text[j] != "`":
+                if text[j] == "\\" and j + 1 < n:
+                    buf.append(text[j + 1])
+                    j += 2
+                    continue
+                buf.append(text[j])
+                j += 1
+            if j >= n:
+                return None
+            bodies.append("".join(buf))
+            i = j + 1
+            continue
+        if i + 1 < n and text[i + 1] == "(" and (ch == "$" or (ch in "<>" and not in_double)):
+            depth = 1
+            j = i + 2
+            quote: Optional[str] = None
+            while j < n and depth:
+                c = text[j]
+                if quote is not None:
+                    if c == "\\" and quote == '"':
+                        j += 2
+                        continue
+                    if c == quote:
+                        quote = None
+                elif c == "\\":
+                    j += 2
+                    continue
+                elif c in ("'", '"'):
+                    quote = c
+                elif c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                j += 1
+            if depth:
+                return None
+            bodies.append(text[i + 2 : j - 1])
+            i = j
+            continue
+        i += 1
+    return bodies
+
+
 def _merge_findings(dst: Dict[str, Any], src: Mapping[str, Any]) -> None:
     if src.get("g1_reason") and dst["g1_reason"] is None:
         dst["g1_reason"] = src["g1_reason"]
@@ -1652,6 +1883,7 @@ def analyze_shell_command(
         return res
 
     outer_cmd, heredocs, hd_unterminated = extract_heredocs(cmd_text)
+    outer_cmd = _space_glued_redirections(outer_cmd)
     pipelines = split_shell_pipelines(outer_cmd)
     if not pipelines:
         res["parse_error"] = True
@@ -1698,6 +1930,21 @@ def analyze_shell_command(
         elif is_sh:
             _analyze_nested_shell(body)
 
+    # Command / process substitutions execute before the outer command: analyze every body recursively.
+    sub_bodies = _extract_substitution_bodies(outer_cmd)
+    for hd in heredocs:
+        if sub_bodies is not None and not hd["quoted"]:
+            hd_subs = _extract_substitution_bodies(hd["body"], heredoc_body=True)
+            sub_bodies = None if hd_subs is None else sub_bodies + hd_subs
+    if sub_bodies is None:
+        res["parse_error"] = True
+        return res
+    for sub_body in sub_bodies:
+        if sub_body.strip():
+            _analyze_nested_shell(sub_body)
+        if res["g1_reason"] or res["g3_reason"]:
+            return res
+
     for pipeline_raw_stages in pipelines:
         parsed_stages: List[Dict[str, Any]] = []
 
@@ -1707,7 +1954,7 @@ def analyze_shell_command(
                 res["parse_error"] = True
                 return res
             try:
-                raw_tokens = shlex.split(cleaned_stage, posix=True, comments=True)
+                raw_tokens = shlex.split(_decode_ansi_c_words(cleaned_stage), posix=True, comments=True)
             except ValueError:
                 res["parse_error"] = True
                 return res
@@ -1734,6 +1981,11 @@ def analyze_shell_command(
 
             clean_argv, _out_redirs, in_redirs = extract_redirection_targets(tokens)
             argv = strip_shell_wrappers(clean_argv)
+            if argv and ("$" in argv[0] or "`" in argv[0]) and res["unverified_pipe_reason"] is None:
+                res["unverified_pipe_reason"] = (
+                    f"[G3:DYNAMIC_COMMAND_UNVERIFIED] Command word {argv[0]!r} is produced by runtime shell expansion "
+                    "and cannot be verified; blocked in unattended mode (fail-closed)."
+                )
             is_py_stdin = is_python_stdin_exec(argv)
             is_sh_stdin = is_shell_stdin_exec(argv)
 

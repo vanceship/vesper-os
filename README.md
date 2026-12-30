@@ -195,7 +195,7 @@ vesper --state-dir /path/to/vesper-state event-tick --json
 Continuous integration runs across **`ubuntu-latest` and `macos-latest` × Python `3.9`, `3.11`, `3.12`** (`.github/workflows/ci.yml`), verifying the full unit suite, `privacy_lint`, `vesper doctor`, offline zero-dependency wheel install, English-only doc/CLI lint, and Linux `systemd` unit generation.
 
 ```sh
-# 1. Run full unit & red-team regression suite (167 tests, zero .pyc residue)
+# 1. Run full unit & red-team regression suite (197 tests, zero .pyc residue)
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 
 # 2. Run Day-0 zero-privacy gate

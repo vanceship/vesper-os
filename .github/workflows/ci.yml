@@ -63,7 +63,7 @@ jobs:
         run: |
           VENV_DIR="$RUNNER_TEMP/vesper_pkg_venv"
           python -m venv "$VENV_DIR"
-          "$VENV_DIR/bin/python" -m pip install --no-build-isolation --no-deps .
+          "$VENV_DIR/bin/python" -m pip install --no-build-isolation --no-deps --no-compile .
           REPO_DIR="$PWD"
           cd "$RUNNER_TEMP"
           "$VENV_DIR/bin/vesper" doctor --json > "$RUNNER_TEMP/pkg_doctor.json"

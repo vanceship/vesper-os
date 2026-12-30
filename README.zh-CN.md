@@ -195,7 +195,7 @@ vesper --state-dir /path/to/vesper-state event-tick --json
 GitHub Actions 持续集成覆盖 **`ubuntu-latest` 与 `macos-latest` × Python `3.9`、`3.11`、`3.12`**（`.github/workflows/ci.yml`），自动验证全量单测、`privacy_lint`、`vesper doctor`、离线零依赖 wheel 安装、英文文档/CLI 门禁以及 Linux `systemd` 单元生成。
 
 ```sh
-# 1. 运行全量单元与红队回归测试（167 项测试，零 .pyc 残留）
+# 1. 运行全量单元与红队回归测试（197 项测试，零 .pyc 残留）
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 
 # 2. 运行第 0 天零隐私扫描门禁
