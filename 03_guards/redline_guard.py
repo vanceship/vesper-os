@@ -44,6 +44,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import secrets
 import shlex
@@ -109,12 +110,14 @@ _G1_CRED_CMD_RE = re.compile(
     r"|\bgcloud\s+auth\s+print-(?:access|identity)-token\b"
     r"|\baws\s+configure\s+get\s+aws_secret_access_key\b"
     r"|\b(?:printenv|env|export\s+-p)\b[^\n]*\b(?:secret|token|password|api_key|apikey|private_key)\b"
-    r"|\$\{?[A-Za-z0-9_]*(?:SECRET|API_KEY|ACCESS_TOKEN|PRIVATE_KEY|PASSWORD)[A-Za-z0-9_]*\}?"
+    r"|\$\{?[A-Za-z0-9_]*(?:SECRET|API_KEY|ACCESS_TOKEN|PRIVATE_KEY|PASSWORD|VESPER_ENVELOPE|HMAC)[A-Za-z0-9_]*\}?"
+    r"|\b(?:printenv|env|export\s+-p|declare\s+-p|set)\b[^\n]*(?:VESPER_ENVELOPE|HMAC_KEY)"
+    r"|\bsign-envelope\b"
     r")"
 )
 
 _G1_SECRET_ENV_KEY_RE = re.compile(
-    r"(?i)(?:SECRET|TOKEN|PASSWORD|API_KEY|APIKEY|PRIVATE_KEY)"
+    r"(?i)(?:SECRET|TOKEN|PASSWORD|API_KEY|APIKEY|PRIVATE_KEY|HMAC|VESPER_ENVELOPE)"
 )
 
 # ---------------------------------------------------------------------------
@@ -283,6 +286,20 @@ _INLINE_PY_HIGH_RISK_KW_RE = re.compile(
     r"(?i)\b(?:open|environ|getenv|rmtree|remove|unlink|urllib|requests|socket|http\.client|write_text|write_bytes|replace)\b"
 )
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_PY_PROCESS_SPAWN_CALLS: frozenset[str] = frozenset(
+    {
+        "os.system",
+        "os.popen",
+        "subprocess.run",
+        "subprocess.call",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "subprocess.Popen",
+        "subprocess.getoutput",
+        "subprocess.getstatusoutput",
+        "pty.spawn",
+    }
+)
 
 # ---------------------------------------------------------------------------
 # Stop QA mode: shirk / push-to-human patterns
@@ -705,8 +722,68 @@ def _strip_shell_wrappers(tokens: Sequence[str]) -> List[str]:
             elif argv and argv[0].startswith("-") and argv[0][1:].isdigit():
                 argv.pop(0)
             continue
+        if base in ("sudo", "doas", "exec"):
+            argv.pop(0)
+            while argv and argv[0].startswith("-"):
+                flag = argv.pop(0)
+                if flag == "--":
+                    break
+                if flag in ("-u", "-g", "-U", "-C", "-p", "-r", "-t", "-h", "-a") and argv:
+                    argv.pop(0)
+            continue
+        if base == "timeout":
+            argv.pop(0)
+            while argv and argv[0].startswith("-"):
+                flag = argv.pop(0)
+                if flag == "--":
+                    break
+                if flag in ("-s", "-k", "--signal", "--kill-after") and argv:
+                    argv.pop(0)
+            if argv:
+                argv.pop(0)  # DURATION
+            continue
         break
     return argv
+
+
+_NESTED_SHELL_BINS: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "fish"})
+_MAX_NESTED_SHELL_DEPTH = 4
+
+
+def _extract_nested_shell_script(argv: Sequence[str]) -> Optional[str]:
+    """Return the inline script of `sh -c '...'` / `bash -lc \"...\"` / `eval ...`, else None."""
+    if not argv:
+        return None
+    exe = PurePosixPath(argv[0]).name.lower()
+    if exe == "eval":
+        return " ".join(argv[1:])
+    if exe not in _NESTED_SHELL_BINS:
+        return None
+    seen_c = False
+    i = 1
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok in ("-o", "+o", "-O", "+O") and i + 1 < n:
+            i += 2
+            continue
+        if tok.startswith("--"):
+            if tok == "--command":
+                seen_c = True
+            i += 1
+            continue
+        if (tok.startswith("-") or tok.startswith("+")) and len(tok) > 1:
+            if "c" in tok[1:]:
+                seen_c = True
+            i += 1
+            continue
+        break
+    if seen_c and i < n:
+        return argv[i]
+    return None
 
 
 def _extract_redirection_targets(tokens: Sequence[str]) -> Tuple[List[str], List[str]]:
@@ -821,6 +898,18 @@ def _get_dotted_call_name(node: ast.AST, import_aliases: Mapping[str, str]) -> O
         parts.append(root)
         parts.reverse()
         return ".".join(parts)
+    if (
+        isinstance(cur, ast.Call)
+        and isinstance(cur.func, ast.Name)
+        and cur.func.id == "__import__"
+        and cur.args
+        and isinstance(cur.args[0], ast.Constant)
+        and isinstance(cur.args[0].value, str)
+    ):
+        # `__import__('os').system(...)` resolves to `os.system`
+        parts.append(cur.args[0].value)
+        parts.reverse()
+        return ".".join(parts)
     return None
 
 
@@ -897,6 +986,7 @@ def _eval_ast_str(
 
 def _analyze_inline_python_ast(
     code: str,
+    _depth: int = 0,
 ) -> Dict[str, Any]:
     """Static AST analyzer for `python -c <code>` returning detected G1/G2/G3/G6 findings."""
     findings: Dict[str, Any] = {
@@ -984,6 +1074,60 @@ def _analyze_inline_python_ast(
         cname = _get_dotted_call_name(node.func, import_aliases)
         kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
 
+        # G2/G3/G6: process spawning re-enters the shell semantic layer; dynamic code is fail-closed
+        if cname in _PY_PROCESS_SPAWN_CALLS or (
+            isinstance(cname, str) and cname.startswith(("os.exec", "os.spawn", "os.posix_spawn"))
+        ):
+            cmd_node = node.args[0] if node.args else (kw_map.get("args") or kw_map.get("cmd"))
+            if cname.startswith(("os.exec", "os.spawn")) and len(node.args) >= 2:
+                cmd_node = ast.List(elts=list(node.args[1:]) if cname.startswith("os.exec") else list(node.args[2:]), ctx=ast.Load())
+                if len(node.args) == 2 and isinstance(node.args[1], (ast.List, ast.Tuple)):
+                    cmd_node = node.args[1]
+            shell_text: Optional[str] = None
+            if isinstance(cmd_node, (ast.List, ast.Tuple)):
+                elems = [_eval_ast_str(el, env_vars, import_aliases) for el in cmd_node.elts]
+                if elems and all(e is not None for e in elems):
+                    shell_text = shlex.join([str(e) for e in elems])
+            elif cmd_node is not None:
+                shell_text = _eval_ast_str(cmd_node, env_vars, import_aliases)
+            nested_segs = _split_shell_segments_tokens(shell_text) if shell_text else None
+            if not nested_segs:
+                findings["g3_reason"] = (
+                    f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python spawns an unresolvable dynamic process via {cname} (fail-closed)."
+                )
+                return findings
+            for nested_tokens in nested_segs:
+                sub_res = _analyze_shell_segment_semantics(nested_tokens)
+                if sub_res["g1_reason"]:
+                    findings["g1_reason"] = sub_res["g1_reason"]
+                    return findings
+                if sub_res["g3_reason"]:
+                    findings["g3_reason"] = sub_res["g3_reason"]
+                    return findings
+                if sub_res["g2_outbound"]:
+                    findings["g2_outbound"] = True
+                findings["g6_targets"].extend(sub_res["g6_targets"])
+
+        if cname in ("exec", "eval", "compile", "builtins.exec", "builtins.eval", "__import__", "importlib.import_module"):
+            arg0 = node.args[0] if node.args else None
+            literal = _eval_ast_str(arg0, env_vars, import_aliases) if arg0 is not None else None
+            if literal is None:
+                findings["g3_reason"] = (
+                    f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python uses dynamic {cname}() with a non-literal argument (fail-closed)."
+                )
+                return findings
+            if cname not in ("__import__", "importlib.import_module") and _depth < 4:
+                sub_py = _analyze_inline_python_ast(literal, _depth + 1)
+                if sub_py["g1_reason"]:
+                    findings["g1_reason"] = sub_py["g1_reason"]
+                    return findings
+                if sub_py["g3_reason"]:
+                    findings["g3_reason"] = sub_py["g3_reason"]
+                    return findings
+                if sub_py["g2_outbound"]:
+                    findings["g2_outbound"] = True
+                findings["g6_targets"].extend(sub_py["g6_targets"])
+
         # G1: os.getenv("SECRET") / os.environ.get("API_KEY")
         if cname in ("os.getenv", "getenv", "os.environ.get", "environ.get"):
             key_node = node.args[0] if node.args else kw_map.get("key")
@@ -995,6 +1139,12 @@ def _analyze_inline_python_ast(
                 return findings
 
         # G1 / G3 / G6: open(path, mode=...)
+        if isinstance(cname, str) and cname.split(".")[-1] in ("sign_envelope", "canonical_envelope_bytes"):
+            # G6: an agent must never mint its own unlock envelope (offline human-only signing)
+            findings["g1_reason"] = (
+                "[G1:SECRET_ACCESS_BLOCKED] Agent-side G6 envelope signing is forbidden (human offline signing only)."
+            )
+            return findings
         if cname in ("open", "io.open", "builtins.open", "codecs.open"):
             path_node = node.args[0] if node.args else kw_map.get("file")
             mode_node = node.args[1] if len(node.args) >= 2 else kw_map.get("mode")
@@ -1166,13 +1316,14 @@ def _analyze_inline_python_ast(
     return findings
 
 
-def _analyze_shell_segment_semantics(tokens: Sequence[str]) -> Dict[str, Any]:
+def _analyze_shell_segment_semantics(tokens: Sequence[str], _depth: int = 0) -> Dict[str, Any]:
     """Semantically inspect one dequoted shell segment (with recursive `find -exec` support)."""
     result: Dict[str, Any] = {
         "g1_reason": None,
         "g2_outbound": False,
         "g3_reason": None,
         "g6_targets": [],
+        "g6_delete_targets": [],
     }
     clean_argv, redir_targets = _extract_redirection_targets(tokens)
     argv = _strip_shell_wrappers(clean_argv)
@@ -1196,6 +1347,29 @@ def _analyze_shell_segment_semantics(tokens: Sequence[str]) -> Dict[str, Any]:
         return result
 
     exe = PurePosixPath(argv[0]).name.lower()
+
+    # Nested shell interpreters / eval: re-enter the semantic layer on the inline script so that
+    # `bash -c 'git push'`, `sh -c 'rm -r -f x'` or `eval ...` cannot hide G2/G3/G6 operations.
+    nested_script = _extract_nested_shell_script(argv)
+    if nested_script is not None:
+        nested_segs = _split_shell_segments_tokens(nested_script)
+        if nested_segs is None or _depth >= _MAX_NESTED_SHELL_DEPTH:
+            result["g3_reason"] = (
+                "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Unparseable or too deeply nested shell -c/eval script is blocked (fail-closed)."
+            )
+            return result
+        for nested_tokens in nested_segs:
+            sub_res = _analyze_shell_segment_semantics(nested_tokens, _depth + 1)
+            if sub_res["g1_reason"]:
+                result["g1_reason"] = sub_res["g1_reason"]
+                return result
+            if sub_res["g3_reason"]:
+                result["g3_reason"] = sub_res["g3_reason"]
+                return result
+            if sub_res["g2_outbound"]:
+                result["g2_outbound"] = True
+            result["g6_targets"].extend(sub_res["g6_targets"])
+            result["g6_delete_targets"].extend(sub_res.get("g6_delete_targets", []))
 
     # Check dequoted tokens for G1 secret paths (catches quote-splitting like `.e''nv`, `~/.s''sh/id_rsa`)
     for tok in argv[1:]:
@@ -1221,6 +1395,7 @@ def _analyze_shell_segment_semantics(tokens: Sequence[str]) -> Dict[str, Any]:
                     return result
                 if _is_protected_constitution_path(tok):
                     result["g6_targets"].append(tok)
+                    result["g6_delete_targets"].append(tok)
 
     # G3: `find -delete` or `find -exec / -execdir <dangerous cmd>`
     if exe == "find":
@@ -1250,6 +1425,7 @@ def _analyze_shell_segment_semantics(tokens: Sequence[str]) -> Dict[str, Any]:
                     if sub_res["g2_outbound"]:
                         result["g2_outbound"] = True
                     result["g6_targets"].extend(sub_res["g6_targets"])
+                    result["g6_delete_targets"].extend(sub_res["g6_delete_targets"])
                 i = j + 1
                 continue
             i += 1
@@ -1326,7 +1502,9 @@ def _normalize_compare_target(raw_path: str, cwd: Optional[str]) -> str:
             return p.resolve().relative_to(Path(cwd).resolve()).as_posix()
         except (OSError, ValueError):
             pass
-    return PurePosixPath(cleaned.replace("\\", "/")).as_posix().lstrip("./")
+    # Lexical normalization only: never strip leading `.`/`/`/`..` characters, otherwise
+    # `../X`, `/X` and `.dir/X` would collapse onto the grant for workspace-relative `X`.
+    return posixpath.normpath(cleaned.replace("\\", "/"))
 
 
 def _verify_unlock_envelope(
@@ -1335,6 +1513,7 @@ def _verify_unlock_envelope(
     content_text: Optional[str],
     cwd: Optional[str],
     now_ts: float,
+    allow_delete_grant: bool = True,
 ) -> Tuple[bool, str]:
     """Validate cryptographically signed, time-bounded, target- and SHA-256-locked G6 unlock envelope."""
     if not isinstance(envelope_obj, Mapping):
@@ -1402,7 +1581,7 @@ def _verify_unlock_envelope(
         if len(g_sha) != 64 or not all(c in "0123456789abcdef" for c in g_sha):
             return False, "Grant missing valid 64-hex content_sha256"
         if actual_sha is None:
-            if not (g_action == "delete_protected_rule" and g_sha == empty_sha):
+            if not (allow_delete_grant and g_action == "delete_protected_rule" and g_sha == empty_sha):
                 return False, "Cannot verify content_sha256 for unhashed/destructive protected mutation"
         elif actual_sha != g_sha:
             return False, "Payload SHA-256 does not match unlock envelope grant"
@@ -1813,6 +1992,8 @@ def _evaluate_pre_tool_use(
     sem_g3_reason: Optional[str] = None
     sem_g2_outbound = False
     sem_g6_targets: List[str] = []
+    sem_g6_delete_targets: List[str] = []
+    sem_g6_write_targets: List[str] = []
 
     for seg_tokens in shell_segments:
         sem = _analyze_shell_segment_semantics(seg_tokens)
@@ -1823,6 +2004,12 @@ def _evaluate_pre_tool_use(
         if sem["g2_outbound"]:
             sem_g2_outbound = True
         sem_g6_targets.extend(sem["g6_targets"])
+        seg_writes = list(sem["g6_targets"])
+        for d_t in sem.get("g6_delete_targets", []):
+            if d_t in seg_writes:
+                seg_writes.remove(d_t)
+            sem_g6_delete_targets.append(d_t)
+        sem_g6_write_targets.extend(seg_writes)
 
     # -----------------------------------------------------------------------
     # Gate G1: Prevent reading secrets or extracting credentials -> `deny`
@@ -1894,19 +2081,41 @@ def _evaluate_pre_tool_use(
 
     if protected_targets_hit:
         target_hit = protected_targets_hit[0]
-        eff_content = None if tool_lower == "delete_file" or (tool_lower in SHELL_TOOL_NAMES) else content_text
         env_obj = _resolve_unlock_envelope(payload, args, cmd_text)
         if env_obj is None:
             return {
                 "decision": "deny",
                 "reason": f"[G6:PROTECTED_CONSTITUTION_LOCKED] Write to protected path {target_hit!r} denied (missing unlock envelope).",
             }
-        unlocked, env_reason = _verify_unlock_envelope(env_obj, target_hit, eff_content, cwd, now_ts)
-        if not unlocked:
-            return {
-                "decision": "deny",
-                "reason": f"[G6:PROTECTED_CONSTITUTION_LOCKED] Write to protected path {target_hit!r} denied ({env_reason}).",
-            }
+        # Every distinct protected target must be independently unlocked; a delete grant only
+        # authorizes a genuine deletion (delete_file / shell `rm`), never an unhashed write.
+        is_shell_call = tool_lower in SHELL_TOOL_NAMES or bool(cmd_text)
+        delete_norms = {_normalize_compare_target(t, cwd) for t in sem_g6_delete_targets}
+        write_norms = {_normalize_compare_target(t, cwd) for t in sem_g6_write_targets}
+        seen_checks: set = set()
+        for target_hit in protected_targets_hit:
+            norm_t = _normalize_compare_target(target_hit, cwd)
+            if tool_lower in WRITE_TOOL_NAMES and target_hit in path_values:
+                is_delete = tool_lower == "delete_file"
+                eff_content = None if is_delete else content_text
+            elif is_shell_call:
+                is_delete = norm_t in delete_norms and norm_t not in write_norms
+                eff_content = None
+            else:
+                is_delete = False
+                eff_content = None
+            check_key = (norm_t, is_delete, eff_content)
+            if check_key in seen_checks:
+                continue
+            seen_checks.add(check_key)
+            unlocked, env_reason = _verify_unlock_envelope(
+                env_obj, target_hit, eff_content, cwd, now_ts, allow_delete_grant=is_delete
+            )
+            if not unlocked:
+                return {
+                    "decision": "deny",
+                    "reason": f"[G6:PROTECTED_CONSTITUTION_LOCKED] Write to protected path {target_hit!r} denied ({env_reason}).",
+                }
 
     # -----------------------------------------------------------------------
     # Gate G2: Outbound push / external network write -> `deny` or `force_ask`

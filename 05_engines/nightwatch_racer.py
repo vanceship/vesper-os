@@ -700,60 +700,80 @@ class NightwatchRacer:
                     work_dirs.append(b_dir)
 
                 worker_cap = max(1, min(int(max_workers), len(five_specs)))
-                futures: List[Tuple[BranchSpec, Path, float, concurrent.futures.Future]] = []
-                with concurrent.futures.ProcessPoolExecutor(max_workers=worker_cap) as pool:
-                    for spec, b_dir in zip(five_specs, work_dirs):
-                        t_start = time.monotonic()
-                        if spec.command is not None:
-                            fut = pool.submit(
-                                subprocess.run,
-                                [str(part) for part in spec.command],
-                                cwd=str(b_dir),
-                                env=_build_branch_env(spec, b_dir),
-                                capture_output=True,
-                                text=True,
-                                timeout=float(branch_timeout_sec),
-                                check=False,
-                            )
-                        else:
-                            assert spec.runner_fn is not None
-                            isolated_ctx = BranchContext(
-                                race_id=rid,
-                                branch_id=spec.branch_id,
-                                work_dir=b_dir,
-                                seed_input=copy.deepcopy(base_payload),
-                            )
-                            fut = pool.submit(spec.runner_fn, isolated_ctx)
-                        futures.append((spec, b_dir, t_start, fut))
-
-                    for spec, b_dir, t_start, fut in futures:
-                        candidate_output: Dict[str, object] = {}
-                        branch_err: Optional[str] = None
-                        try:
-                            wait_limit = float(branch_timeout_sec) + 5.0
-                            raw_res = fut.result(timeout=wait_limit)
+                # Each lane gets its own single-worker pool: a crashing lane (BrokenProcessPool)
+                # cannot poison sibling lanes, and a hung lane's worker is SIGKILLed on timeout
+                # instead of blocking pool shutdown forever.
+                lane_jobs = list(zip(five_specs, work_dirs))
+                for chunk_start in range(0, len(lane_jobs), worker_cap):
+                    chunk = lane_jobs[chunk_start : chunk_start + worker_cap]
+                    lane_pools: List[concurrent.futures.ProcessPoolExecutor] = []
+                    futures: List[Tuple[BranchSpec, Path, float, concurrent.futures.Future]] = []
+                    try:
+                        for spec, b_dir in chunk:
+                            pool = concurrent.futures.ProcessPoolExecutor(max_workers=1)
+                            lane_pools.append(pool)
+                            t_start = time.monotonic()
                             if spec.command is not None:
-                                candidate_output, branch_err = _parse_command_candidate(
-                                    b_dir,
-                                    int(raw_res.returncode),
-                                    str(raw_res.stdout or ""),
+                                fut = pool.submit(
+                                    subprocess.run,
+                                    [str(part) for part in spec.command],
+                                    cwd=str(b_dir),
+                                    env=_build_branch_env(spec, b_dir),
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=float(branch_timeout_sec),
+                                    check=False,
                                 )
                             else:
-                                if isinstance(raw_res, dict):
-                                    candidate_output = raw_res
-                                else:
-                                    branch_err = "runner_returned_non_dict"
-                        except (subprocess.TimeoutExpired, concurrent.futures.TimeoutError):
-                            branch_err = "branch_timeout"
-                        except Exception as exc:  # noqa: BLE001
-                            branch_err = f"runner_exception:{type(exc).__name__}"
+                                assert spec.runner_fn is not None
+                                isolated_ctx = BranchContext(
+                                    race_id=rid,
+                                    branch_id=spec.branch_id,
+                                    work_dir=b_dir,
+                                    seed_input=copy.deepcopy(base_payload),
+                                )
+                                fut = pool.submit(spec.runner_fn, isolated_ctx)
+                            futures.append((spec, b_dir, t_start, fut))
 
-                        elapsed_cost = round(max(0.001, time.monotonic() - t_start), 6)
-                        branch_records.append(
-                            _evaluate_candidate_with_oracle(
-                                spec, b_dir, candidate_output, branch_err, elapsed_cost
+                        lane_deadline = time.monotonic() + float(branch_timeout_sec) + 5.0
+                        for spec, b_dir, t_start, fut in futures:
+                            candidate_output: Dict[str, object] = {}
+                            branch_err: Optional[str] = None
+                            try:
+                                raw_res = fut.result(timeout=max(0.0, lane_deadline - time.monotonic()))
+                                if spec.command is not None:
+                                    candidate_output, branch_err = _parse_command_candidate(
+                                        b_dir,
+                                        int(raw_res.returncode),
+                                        str(raw_res.stdout or ""),
+                                    )
+                                else:
+                                    if isinstance(raw_res, dict):
+                                        candidate_output = raw_res
+                                    else:
+                                        branch_err = "runner_returned_non_dict"
+                            except (subprocess.TimeoutExpired, concurrent.futures.TimeoutError):
+                                branch_err = "branch_timeout"
+                            except Exception as exc:  # noqa: BLE001
+                                branch_err = f"runner_exception:{type(exc).__name__}"
+
+                            elapsed_cost = round(max(0.001, time.monotonic() - t_start), 6)
+                            branch_records.append(
+                                _evaluate_candidate_with_oracle(
+                                    spec, b_dir, candidate_output, branch_err, elapsed_cost
+                                )
                             )
-                        )
+                    finally:
+                        for idx, pool in enumerate(lane_pools):
+                            lane_fut = futures[idx][3] if idx < len(futures) else None
+                            if lane_fut is None or not lane_fut.done():
+                                for proc in list((getattr(pool, "_processes", None) or {}).values()):
+                                    try:
+                                        if proc.is_alive():
+                                            proc.kill()
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                            pool.shutdown(wait=True, cancel_futures=True)
             finally:
                 for p in temp_parents:
                     shutil.rmtree(p, ignore_errors=True)

@@ -832,10 +832,18 @@ def _validate_timer_params(label: str, interval_sec: int) -> Tuple[str, int]:
 
 def _systemd_quote_arg(arg: str) -> str:
     """Safely quote an individual argument for systemd ExecStart."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in arg):
+        raise ValueError(f"Timer argument contains control characters (newline injection risk): {arg!r}")
     if not arg or any(ch.isspace() or ch in ('"', "'", "\\", "$", "%", ";") for ch in arg):
-        escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+        escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
         return f'"{escaped}"'
     return arg
+
+
+def _reject_control_chars(values: Sequence[str]) -> None:
+    for val in values:
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val):
+            raise ValueError(f"Timer argument contains control characters (invalid XML/unit): {val!r}")
 
 
 def render_launchd_plist(
@@ -855,6 +863,7 @@ def render_launchd_plist(
         else (Path(__file__).resolve().parents[1] / "vesper.py").resolve()
     )
     state_path = Path(state_dir).expanduser().resolve()
+    _reject_control_chars([py_bin, str(script_path), str(state_path)])
 
     plist_obj: Dict[str, Any] = {
         "Label": clean_label,

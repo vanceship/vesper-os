@@ -36,7 +36,8 @@
 - **`05_engines/nightwatch_racer.py`**：5 路盲赛马在 `parallel=True` 且使用子进程 `command` 赛道时支持真实 `ProcessPoolExecutor` 并行隔离；传入不可 pickle 的闭包/`lambda` 时会自动降级为串行并如实标注 `execution_mode: "inprocess_fallback"`。
 - **`06_playbooks/`**：**模板与目录占位**，当前版本尚未内置生产级现成剧本。
 - **`JjVcsUndoAdapter`**（`02_kernel/adapters.py`）：**未接入生产的实验性预留槽位**（调用其方法将抛出 `NotImplementedError`）。
-- **macOS `sandbox-exec` 限制**：仅在 macOS 非嵌套沙盒环境可用；若当前进程已处于受限嵌套沙盒（`sandbox_apply: Operation not permitted`, `rc=71`）或 Linux/Windows 宿主，`MacOsSandboxExecRunner.is_no_network_supported()` 会通过一次性实探如实返回 `False`（不会伪装已断网）。
+- **G6 解锁信封密钥隔离**：生产环境强烈建议使用 `ssh-ed25519` 非对称公钥验签（私钥离线由人类持有，不与智能体同进程共享环境变量 HMAC 密钥）。
+- **macOS `sandbox-exec` 与 `HealArbiter` 默认断网边界**：`HealArbiter` 默认采用自动实探模式——在支持 `sandbox-exec` 的非嵌套 macOS 宿主自动启用断网 + 敏感家目录防写，在受限嵌套沙盒（`rc=71`）或非 macOS 宿主会如实探测为不可用并降级为联网执行；若需严格 fail-closed 断网，必须显式传入 `--sandbox-no-net`（或在代码中传 `sandbox_no_net=True`）。
 
 ---
 
