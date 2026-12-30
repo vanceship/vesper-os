@@ -1,8 +1,41 @@
 # VesperOS（夜航）
 
+`v1.2.0` · `100% Python Stdlib` · `Zero External Dependencies` · `Local-First` · `MIT License`
+
 > **终极北极星总目标**：「让人只做三件事——说目标、做审美、拍红灯；剩下 99% 的规划、执行、查错、修补、试错与沉淀交给夜航在暗夜与后台零摩擦跑完」
 
+![VesperOS 夜航 v1.2 系统架构图](docs/architecture-16x9.png)
+
+<details>
+<summary>📱 手机竖屏大字报版本（3:4）</summary>
+
+<p align="center">
+  <img src="docs/architecture-3x4.png" alt="VesperOS 夜航 v1.2 竖版大字报" width="600">
+</p>
+
+</details>
+
 VesperOS（夜航）是一套面向高可靠自治智能体编排的本地优先（Local-First）操作系统内核与安全护栏底座。系统坚持**确定性门禁优先于概率性承诺**、**物理隔离优先于提示词约束**、**首日零隐私入仓**三大工程原则。
+
+---
+
+## 3 分钟开箱体验（Quickstart）
+
+无需 `pip install`、无需 Docker，只要有 **Python 3.10+** 与 **Git** 即可直接运行：
+
+```sh
+git clone https://github.com/vanceship/vesper-os.git
+cd vesper-os
+
+# 1. 一键环境健康自检（隐私门禁 + SQLite FTS5 + 红线攻防 + 适配器探测）
+PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py doctor --json
+
+# 2. 2 秒跑通五层闭环演示（生成零外链 cockpit.html；macOS 另附离线语音简报）
+PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py nightwatch-demo --out ./demo_out --json
+
+# 3. 跑全量单元测试与边界回归（120/120）
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
+```
 
 ---
 
@@ -121,3 +154,10 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 # 2. 运行首日零隐私扫描门禁
 PYTHONDONTWRITEBYTECODE=1 python3 -B 03_guards/privacy_lint.py --root . --json
 ```
+
+---
+
+## 六、参与共建与开源协议
+
+- 欢迎提交 Issue、讨论或 Pull Request 一起迭代，详见 [参与共建指南（CONTRIBUTING.md）](CONTRIBUTING.md)。
+- 本项目基于 [MIT License](LICENSE) 开源。
