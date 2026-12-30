@@ -12,11 +12,18 @@ from __future__ import annotations
 import json
 import os
 import stat
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 CUSTOM_POLICY_MAX_BYTES = 65536
 CUSTOM_POLICY_ALLOWED_KEYS: frozenset[str] = frozenset(
-    {"schema_version", "protected_paths", "protected_basenames", "protected_dir_segments", "protected_globs"}
+    {
+        "schema_version",
+        "protected_paths",
+        "protected_basenames",
+        "protected_dir_segments",
+        "protected_globs",
+        "guarded_script_patterns",
+    }
 )
 
 
@@ -94,6 +101,7 @@ def load_custom_protected_policy(
     basenames: set[str] = set()
     dir_segments: set[str] = set()
     globs: list[str] = []
+    guarded_scripts: list[str] = []
     seen_files: set[str] = set()
 
     for raw_cand in candidates:
@@ -153,7 +161,13 @@ def load_custom_protected_policy(
         if data.get("schema_version") != "1.0":
             return None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy schema_version must be '1.0': {raw_cand!r}."
 
-        for field_name in ("protected_paths", "protected_basenames", "protected_dir_segments", "protected_globs"):
+        for field_name in (
+            "protected_paths",
+            "protected_basenames",
+            "protected_dir_segments",
+            "protected_globs",
+            "guarded_script_patterns",
+        ):
             if field_name not in data:
                 continue
             val = data[field_name]
@@ -178,6 +192,9 @@ def load_custom_protected_policy(
         for entry in data.get("protected_globs", ()):
             globs.append(entry.strip().replace("\\", "/").lower())
 
+        for entry in data.get("guarded_script_patterns", ()):
+            guarded_scripts.append(entry.strip().replace("\\", "/").lower())
+
     return {
         "cwd_norm_fwd": cwd_norm_fwd,
         "cwd_real_fwd": cwd_real_fwd,
@@ -186,7 +203,74 @@ def load_custom_protected_policy(
         "basenames": frozenset(basenames),
         "dir_segments": frozenset(dir_segments),
         "globs": tuple(globs),
+        "guarded_script_patterns": tuple(guarded_scripts),
     }, None
+
+
+def match_guarded_script(
+    candidate: str,
+    cwd: Optional[str],
+    patterns: Union[Mapping[str, Any], Sequence[str]],
+) -> bool:
+    """Match a script path candidate against guarded_script_patterns (lazy-imports fnmatch)."""
+    if isinstance(patterns, Mapping):
+        raw_patterns = patterns.get("guarded_script_patterns") or ()
+        pol_cwd_norm = patterns.get("cwd_norm_fwd")
+        pol_cwd_real = patterns.get("cwd_real_fwd")
+    else:
+        raw_patterns = patterns
+        pol_cwd_norm = None
+        pol_cwd_real = None
+
+    if not raw_patterns:
+        return False
+
+    cleaned = candidate.strip().strip("'\"")
+    if not cleaned:
+        return False
+
+    if cwd is not None:
+        cwd_norm_fwd = os.path.normpath(os.path.abspath(cwd)).replace("\\", "/")
+        cwd_real_fwd = os.path.realpath(cwd).replace("\\", "/")
+    else:
+        cwd_norm_fwd = pol_cwd_norm
+        cwd_real_fwd = pol_cwd_real
+
+    an, ar, rel = _norm_policy_forms(cleaned, cwd_norm_fwd, cwd_real_fwd)
+    base = _basename_lower(an)
+    cands = tuple(c for c in (rel, an, ar) if c is not None)
+
+    import fnmatch
+
+    for raw_pat in raw_patterns:
+        pat = str(raw_pat).strip().replace("\\", "/").lower()
+        while pat.startswith("./"):
+            pat = pat[2:]
+        if not pat:
+            continue
+        for cand in cands:
+            if fnmatch.fnmatchcase(cand, pat):
+                return True
+            if pat.startswith("**/") and fnmatch.fnmatchcase(cand, pat[3:]):
+                return True
+            if "/**/" in pat and fnmatch.fnmatchcase(cand, pat.replace("/**/", "/")):
+                return True
+        if "/" not in pat and fnmatch.fnmatchcase(base, pat):
+            return True
+    return False
+
+
+def make_guarded_script_matcher(
+    custom_policy: Mapping[str, Any],
+) -> Optional[Callable[[str], bool]]:
+    """Return a call-local matcher for guarded_script_patterns, or None when empty."""
+    if not custom_policy.get("guarded_script_patterns"):
+        return None
+
+    def _is_guarded(candidate: str) -> bool:
+        return match_guarded_script(candidate, None, custom_policy)
+
+    return _is_guarded
 
 
 def make_protected_path_matcher(

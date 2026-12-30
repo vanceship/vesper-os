@@ -2,6 +2,24 @@
 
 All notable changes to **VesperOS** are documented in this file.
 
+## [1.6.0] - 2026-12-30
+
+### Added
+- **Anti-test-tampering gate (`immutable_paths` in `HealArbiter`)**:
+  - Extended `01_contracts/finding.schema.json` with optional `immutable_paths` (repo-relative paths or glob patterns).
+  - Updated `03_guards/heal_arbiter.py` and `vesper arbitrate` / `vesper heal` with strict `Finding.immutable_paths` validation, arbiter-level `immutable_paths`, and repeatable `--immutable-path <pattern>` CLI flags.
+  - Enforced union of arbiter-level + finding-level immutable patterns before `verify_cmd` via pre-apply `git apply --numstat -z` and post-apply `git status --porcelain=v1 -z -uall` + `git diff --name-status -z HEAD`, rejecting test-tampering patches immediately with `REJECTED` (`PATCH_TOUCHES_IMMUTABLE`).
+- **Script-file static-analysis boundary & `guarded_script_patterns` G6 policy**:
+  - Documented the static-analysis boundary (inline `python -c`/heredoc/pipe analyzed statically; external script files not traced at runtime) in `docs/HOOK_PROTOCOL.md`, `README.md`, and `README.zh-CN.md`.
+  - Extended `01_contracts/protected_paths.schema.json` with optional `guarded_script_patterns` and `01_contracts/envelope.schema.json` with `run_guarded_script` grant action documentation/examples.
+  - Updated `03_guards/_redline_policy.py`, `03_guards/_redline_crypto.py`, `03_guards/_redline_ast.py`, and `03_guards/redline_guard.py` to detect guarded script executions across chains, wrappers, `source`/`.`, direct executables, and interpreters (`python*`, `sh`/`bash`/`zsh`/`dash`, `node`, `perl`, `ruby`) without false positives on read-only commands (`cat`/`grep`/`ls`) and with zero fast-path overhead when unset.
+  - Enforced strict action separation: `run_guarded_script` unlocks guarded script execution against exact regular non-symlink file bytes SHA-256 and cannot unlock file writes/deletes (nor vice versa).
+- **Official command shim generator (`vesper install-shims`)**:
+  - Added `03_guards/shim_generator.py` and wired `vesper install-shims` to generate fail-closed (`exit 126`) POSIX `/bin/sh` shims with strict command-name validation, dry-run-by-default preview, VesperOS marker overwrite protection (`--force` to override), recursion-safe PATH walking, safe Python `json.dumps` payload construction, and atomic `0755` writes.
+- **Zero-LLM deterministic prompt-to-code rule ledger & drift gate (`vesper rules`)**:
+  - Added `01_contracts/rule_ledger.schema.json`, `05_engines/rule_crystallizer.py`, `vesper rules {verify,gate,hash-slice}`, and `06_playbooks/prompt_to_code_extraction.md`.
+  - Added deterministic LF-normalized line-slice hashing (`compute_line_slice_sha256`), 1-byte `SOURCE_LINE_DRIFT` and `VALIDATOR_CODE_DRIFT` detection, repository containment/symlink rejection, `non_codifiable_reason` reporting, and `gate_ledger()` enforcing `rule["test_paths"]` as mandatory arbiter-level `immutable_paths` with a 1-card 3-line morning digest strictly defaulting to `HOLD / NO-AUTO-MERGE`.
+
 ## [1.5.0] - 2026-12-30
 
 ### Added

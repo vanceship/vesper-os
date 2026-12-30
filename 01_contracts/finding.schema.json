@@ -51,6 +51,14 @@
       "exclusiveMinimum": 0,
       "maximum": 3600,
       "description": "Per-command execution timeout in seconds."
+    },
+    "immutable_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional repo-relative paths or glob patterns (supporting *, ?, **, and trailing / directory prefixes) that the patch must not modify, delete, rename, copy, or create."
     }
   }
 }

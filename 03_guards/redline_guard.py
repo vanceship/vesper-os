@@ -229,8 +229,24 @@ def _verify_envelope_signature(envelope_obj):
     return _load_crypto().verify_envelope_signature(envelope_obj)
 
 
-def _verify_unlock_envelope(envelope_obj, target_path: str, content_text: str | None, cwd: str | None, now_ts: float, allow_delete_grant: bool = True):
-    return _load_crypto().verify_unlock_envelope(envelope_obj, target_path, content_text, cwd, now_ts, allow_delete_grant=allow_delete_grant)
+def _verify_unlock_envelope(
+    envelope_obj,
+    target_path: str,
+    content_text: str | None,
+    cwd: str | None,
+    now_ts: float,
+    allow_delete_grant: bool = True,
+    required_action: str | None = None,
+):
+    return _load_crypto().verify_unlock_envelope(
+        envelope_obj,
+        target_path,
+        content_text,
+        cwd,
+        now_ts,
+        allow_delete_grant=allow_delete_grant,
+        required_action=required_action,
+    )
 
 
 def _resolve_unlock_envelope(payload, tool_args, cmd_text: str):
@@ -316,14 +332,18 @@ def _has_custom_protected_policy(payload: dict, cwd: str | None) -> bool:
 
 def _resolve_protected_path_policy(payload: dict, cwd: str | None):
     if not _has_custom_protected_policy(payload, cwd):
-        return _is_protected_constitution_path, None
+        return _is_protected_constitution_path, None, None
     pol_mod = _load_policy()
     custom_policy, err = pol_mod.load_custom_protected_policy(payload, cwd)
     if err is not None:
-        return _is_protected_constitution_path, err
+        return _is_protected_constitution_path, None, err
     if custom_policy is None:
-        return _is_protected_constitution_path, None
-    return pol_mod.make_protected_path_matcher(custom_policy, _is_protected_constitution_path), None
+        return _is_protected_constitution_path, None, None
+    return (
+        pol_mod.make_protected_path_matcher(custom_policy, _is_protected_constitution_path),
+        pol_mod.make_guarded_script_matcher(custom_policy),
+        None,
+    )
 
 
 def _is_critical_root_target(raw_path: str) -> bool:
@@ -335,18 +355,25 @@ def _is_critical_root_target(raw_path: str) -> bool:
     )
 
 
-def _ast_callbacks(is_protected_path=None) -> dict:
+def _ast_callbacks(is_protected_path=None, is_guarded_script=None) -> dict:
     return {
         "is_secret_path": _is_secret_path,
         "is_critical_root": _is_critical_root_target,
         "is_protected_path": _is_protected_constitution_path if is_protected_path is None else is_protected_path,
+        "is_guarded_script": is_guarded_script,
         "check_g1_raw_cred": _is_g1_raw_cred_or_secret,
     }
 
 
-def _evaluate_shell_semantics(cmd_text: str, is_protected_path=None) -> dict:
-    """Fast-path simple plain ASCII commands; lazy-load `_redline_ast.py` for complex/stream/Python commands."""
-    if cmd_text.isascii() and not any(ch in _SHELL_META_CHARS for ch in cmd_text) and "$" not in cmd_text and "`" not in cmd_text:
+def _evaluate_shell_semantics(cmd_text: str, is_protected_path=None, is_guarded_script=None) -> dict:
+    """Fast-path simple plain ASCII commands; lazy-load `_redline_ast.py` for complex/stream/Python/guarded-script commands."""
+    if (
+        is_guarded_script is None
+        and cmd_text.isascii()
+        and not any(ch in _SHELL_META_CHARS for ch in cmd_text)
+        and "$" not in cmd_text
+        and "`" not in cmd_text
+    ):
         toks = cmd_text.split()
         if not toks:
             return {"parse_error": True}
@@ -371,9 +398,10 @@ def _evaluate_shell_semantics(cmd_text: str, is_protected_path=None) -> dict:
                     "g6_targets": [],
                     "g6_delete_targets": [],
                     "g6_write_targets": [],
+                    "guarded_scripts": [],
                     "unverified_pipe_reason": None,
                 }
-    return _load_ast().analyze_shell_command(cmd_text, _ast_callbacks(is_protected_path), 0)
+    return _load_ast().analyze_shell_command(cmd_text, _ast_callbacks(is_protected_path, is_guarded_script), 0)
 
 
 def _rewrite_g4_cli_model_lock(cmd: str) -> tuple[str, str] | None:
@@ -481,7 +509,7 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
     path_values = [args[pk] for pk in ("Path", "TargetFile", "AbsolutePath", "SearchPath", "SearchDirectory", "path") if isinstance(args.get(pk), str)]
     content_text = next((args[ck] for ck in ("Content", "Replacement", "content") if isinstance(args.get(ck), str)), None)
 
-    is_protected_fn, custom_policy_err = _resolve_protected_path_policy(payload, cwd)
+    is_protected_fn, is_guarded_script_fn, custom_policy_err = _resolve_protected_path_policy(payload, cwd)
 
     sem_g1: str | None = None
     sem_g3: str | None = None
@@ -489,6 +517,7 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
     sem_g6: list[str] = []
     sem_g6_del: list[str] = []
     sem_g6_wr: list[str] = []
+    sem_guarded_scripts: list[str] = []
     sem_unverified_pipe: str | None = None
 
     if is_shell:
@@ -496,7 +525,11 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
             if tool_lower in SHELL_TOOL_NAMES:
                 return {"decision": "deny", "reason": "[FAIL_CLOSED] Shell tool requires a non-empty, lexically valid command"}
         else:
-            sem = _evaluate_shell_semantics(cmd_text, is_protected_path=is_protected_fn)
+            sem = _evaluate_shell_semantics(
+                cmd_text,
+                is_protected_path=is_protected_fn,
+                is_guarded_script=is_guarded_script_fn,
+            )
             if sem.get("parse_error") and tool_lower in SHELL_TOOL_NAMES:
                 return {"decision": "deny", "reason": "[FAIL_CLOSED] Shell tool requires a non-empty, lexically valid command"}
             sem_g1 = sem.get("g1_reason")
@@ -505,6 +538,7 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
             sem_g6 = sem.get("g6_targets") or []
             sem_g6_del = sem.get("g6_delete_targets") or []
             sem_g6_wr = sem.get("g6_write_targets") or []
+            sem_guarded_scripts = sem.get("guarded_scripts") or []
             sem_unverified_pipe = sem.get("unverified_pipe_reason")
 
     cmd_lower = cmd_text.lower() if is_shell else ""
@@ -580,6 +614,39 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None) -> dict:
             ok, env_reason = crypto.verify_unlock_envelope(env_obj, tgt, eff_content, cwd, now_ts, allow_delete_grant=is_del)
             if not ok:
                 return {"decision": "deny", "reason": f"[G6:PROTECTED_CONSTITUTION_LOCKED] Write to protected path {tgt!r} denied ({env_reason})."}
+
+    # G6b: Guarded script execution boundary -> require signed run_guarded_script envelope or confirm/deny
+    if sem_guarded_scripts:
+        crypto = _load_crypto()
+        env_obj = crypto.resolve_unlock_envelope(payload, args, cmd_text)
+        unique_scripts = list(dict.fromkeys(sem_guarded_scripts))
+        if env_obj is None:
+            first_script = unique_scripts[0]
+            if mode == "unattended":
+                return {
+                    "decision": "deny",
+                    "reason": f"[G6:GUARDED_SCRIPT_BLOCKED] Execution of guarded script {first_script!r} denied in unattended mode (missing signed run_guarded_script unlock envelope).",
+                }
+            return {
+                "decision": "force_ask",
+                "reason": f"[G6:GUARDED_SCRIPT_CONFIRM] Execution of guarded script {first_script!r} requires explicit confirmation or a signed run_guarded_script unlock envelope.",
+            }
+        now_ts = _now_ts(now)
+        for script_tgt in unique_scripts:
+            ok, env_reason = crypto.verify_unlock_envelope(
+                env_obj,
+                script_tgt,
+                None,
+                cwd,
+                now_ts,
+                allow_delete_grant=False,
+                required_action="run_guarded_script",
+            )
+            if not ok:
+                return {
+                    "decision": "deny",
+                    "reason": f"[G6:GUARDED_SCRIPT_BLOCKED] Execution of guarded script {script_tgt!r} denied ({env_reason}).",
+                }
 
     # G2: Outbound push / external network write -> deny (unattended) / force_ask (interactive)
     is_outbound = tool_lower in _OUTBOUND_TOOL_NAMES or sem_g2

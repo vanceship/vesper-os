@@ -1,10 +1,12 @@
-# 06_playbooks — Declarative Playbooks (Template Placeholder)
+# 06_playbooks — Declarative & Operator Playbooks
 
-> **Status: Template Placeholder Directory.** No production playbooks are bundled in `v1.3.1`.
+This directory holds host-agnostic, zero-privacy operator playbooks pairing host AI coding assistants with VesperOS deterministic kernel verification.
 
-This directory reserves a clean location for future declarative automation playbooks.
+## Available Playbooks
 
-## Planned Constraints
+- [`prompt_to_code_extraction.md`](prompt_to_code_extraction.md): 4-step workflow for extracting natural-language policy rules into pure-stdlib validators, verifying 1-byte source/validator drift via `vesper rules verify`, and gating patches with mandatory `immutable_paths` anti-test-tampering locks via `vesper rules gate` (`HOLD / NO-AUTO-MERGE`).
 
-- Any playbook added here must respect the 5 red-light boundaries in `00_constitution/redlines.json` and never bypass local guard hooks.
+## Playbook Constraints
+
+- Every playbook must respect the 5 red-light boundaries in `00_constitution/redlines.json` and never bypass local guard hooks.
 - Playbooks must contain zero personal paths, private organizational terms, or hardcoded credentials, and must pass `03_guards/privacy_lint.py` with `violation_count: 0`.

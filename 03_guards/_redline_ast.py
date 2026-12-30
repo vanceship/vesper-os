@@ -277,6 +277,168 @@ def _extract_git_subcommand(argv: Sequence[str]) -> Tuple[Optional[str], List[st
     return None, []
 
 
+_NODE_VAL_OPTS: frozenset[str] = frozenset(
+    {
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "-C",
+        "--conditions",
+        "--env-file",
+        "--env-file-if-exists",
+        "--title",
+        "--redirect-warnings",
+        "--diagnostic-dir",
+        "--input-type",
+        "--watch-path",
+    }
+)
+_NODE_INLINE_OPTS: frozenset[str] = frozenset({"-e", "--eval", "-p", "--print"})
+_RUBY_VAL_OPTS: frozenset[str] = frozenset(
+    {"-I", "-r", "-C", "-F", "-E", "-K", "--encoding", "--external-encoding", "--internal-encoding"}
+)
+
+
+def extract_executed_script_candidate(argv: Sequence[str]) -> Optional[str]:
+    """Return the script path executed by `argv` (interpreters, `source`/`.`, or direct exec), else None."""
+    if not argv:
+        return None
+    cmd0 = argv[0]
+    exe = _basename_lower(cmd0)
+
+    # `source script.sh` or `. script.sh`
+    if exe in ("source", "."):
+        idx = 1
+        if idx < len(argv) and argv[idx] == "--":
+            idx += 1
+        return argv[idx] if idx < len(argv) else None
+
+    # Python interpreters (`python`, `python3`, `python3.x`)
+    if exe.startswith("python") and PYTHON_BIN_RE.match(exe):
+        kind, val = _scan_python_argv(argv)
+        return val if kind == "script" else None
+
+    # Shell interpreters (`sh`, `bash`, `zsh`, `dash`, `ksh`, `mksh`, `fish`)
+    if exe in NESTED_SHELL_BINS:
+        seen_c = False
+        seen_s = False
+        i = 1
+        n = len(argv)
+        while i < n:
+            tok = argv[i]
+            if tok == "-":
+                return None
+            if tok == "--":
+                i += 1
+                break
+            if tok in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+                i += 2
+                continue
+            if tok.startswith("--"):
+                if tok == "--command":
+                    seen_c = True
+                i += 1
+                continue
+            if (tok.startswith("-") or tok.startswith("+")) and len(tok) > 1:
+                flags = tok[1:]
+                if "c" in flags:
+                    seen_c = True
+                if "s" in flags:
+                    seen_s = True
+                if flags.endswith(("o", "O")):
+                    i += 2
+                else:
+                    i += 1
+                continue
+            break
+        if seen_c or seen_s:
+            return None
+        return argv[i] if (i < n and argv[i] != "-") else None
+
+    # Node.js interpreter
+    if exe in ("node", "nodejs"):
+        i = 1
+        n = len(argv)
+        while i < n:
+            tok = argv[i]
+            if tok == "-":
+                return None
+            if tok == "--":
+                i += 1
+                break
+            if tok in _NODE_INLINE_OPTS or tok.startswith(("--eval=", "--print=")):
+                return None
+            if tok in _NODE_VAL_OPTS:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            break
+        return argv[i] if (i < n and argv[i] != "-") else None
+
+    # Perl interpreter
+    if exe == "perl" or exe.startswith("perl5"):
+        i = 1
+        n = len(argv)
+        while i < n:
+            tok = argv[i]
+            if tok == "-":
+                return None
+            if tok == "--":
+                i += 1
+                break
+            if tok.startswith("--"):
+                i += 1
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                step = 1
+                for pos in range(1, len(tok)):
+                    ch = tok[pos]
+                    if ch in ("e", "E"):
+                        return None
+                    if ch in ("I", "M", "m", "F"):
+                        if pos + 1 >= len(tok):
+                            step = 2
+                        break
+                i += step
+                continue
+            break
+        return argv[i] if (i < n and argv[i] != "-") else None
+
+    # Ruby interpreter
+    if exe == "ruby" or exe.startswith("ruby3"):
+        i = 1
+        n = len(argv)
+        while i < n:
+            tok = argv[i]
+            if tok == "-":
+                return None
+            if tok == "--":
+                i += 1
+                break
+            if tok in ("-e", "--eval") or tok.startswith("--eval="):
+                return None
+            if tok in _RUBY_VAL_OPTS:
+                i += 2
+                continue
+            if tok.startswith("--"):
+                i += 1
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                if "e" in tok[1:]:
+                    return None
+                i += 1
+                continue
+            break
+        return argv[i] if (i < n and argv[i] != "-") else None
+
+    # Direct executable (`./promote.py`, `/path/promote.py`, or PATH-resolved script name)
+    return cmd0
+
+
 def analyze_shell_segment_semantics(
     tokens: Sequence[str],
     callbacks: Mapping[str, Callable[..., Any]],
@@ -290,6 +452,7 @@ def analyze_shell_segment_semantics(
         "g6_targets": [],
         "g6_delete_targets": [],
         "g6_write_targets": [],
+        "guarded_scripts": [],
         "unverified_pipe_reason": None,
     }
     is_secret_path = callbacks["is_secret_path"]
@@ -430,6 +593,12 @@ def analyze_shell_segment_semantics(
         if py_code is not None:
             py_res = analyze_inline_python_ast(py_code, callbacks, _depth)
             _merge_findings(result, py_res)
+
+    is_guarded_script = callbacks.get("is_guarded_script")
+    if is_guarded_script is not None and nested_script is None:
+        script_cand = extract_executed_script_candidate(argv)
+        if script_cand and is_guarded_script(script_cand):
+            result["guarded_scripts"].append(script_cand)
 
     return result
 
@@ -645,6 +814,7 @@ def analyze_inline_python_ast(
         "g6_targets": [],
         "g6_delete_targets": [],
         "g6_write_targets": [],
+        "guarded_scripts": [],
     }
     try:
         tree = ast.parse(code)
@@ -784,6 +954,7 @@ def analyze_inline_python_ast(
             findings["g6_targets"].extend(sub_res.get("g6_targets", []))
             findings["g6_delete_targets"].extend(sub_res.get("g6_delete_targets", []))
             findings["g6_write_targets"].extend(sub_res.get("g6_write_targets", []))
+            findings["guarded_scripts"].extend(sub_res.get("guarded_scripts", []))
 
         if cname in ("exec", "eval", "compile", "builtins.exec", "builtins.eval", "__import__", "importlib.import_module"):
             arg0 = node.args[0] if node.args else None
@@ -806,6 +977,7 @@ def analyze_inline_python_ast(
                 findings["g6_targets"].extend(sub_py["g6_targets"])
                 findings["g6_delete_targets"].extend(sub_py["g6_delete_targets"])
                 findings["g6_write_targets"].extend(sub_py["g6_write_targets"])
+                findings["guarded_scripts"].extend(sub_py.get("guarded_scripts", []))
 
         # G1: os.getenv("SECRET") / os.environ.get("API_KEY")
         if cname in ("os.getenv", "getenv", "os.environ.get", "environ.get"):
@@ -1879,6 +2051,7 @@ def _merge_findings(dst: Dict[str, Any], src: Mapping[str, Any]) -> None:
     dst["g6_targets"].extend(src.get("g6_targets", []))
     dst["g6_delete_targets"].extend(src.get("g6_delete_targets", []))
     dst["g6_write_targets"].extend(src.get("g6_write_targets", []))
+    dst.setdefault("guarded_scripts", []).extend(src.get("guarded_scripts", []))
 
 
 def analyze_shell_command(
@@ -1895,6 +2068,7 @@ def analyze_shell_command(
         "g6_targets": [],
         "g6_delete_targets": [],
         "g6_write_targets": [],
+        "guarded_scripts": [],
         "unverified_pipe_reason": None,
     }
     if _depth > MAX_NESTED_DEPTH:

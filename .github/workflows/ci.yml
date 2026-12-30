@@ -107,6 +107,16 @@ jobs:
           assert "-B -S" in cmd and "--protocol generic" in cmd, cmd
           print("Installed generic hook descriptor verified:", cmd)
           PYEOF
+          "$VENV_DIR/bin/vesper" install-shims --help > /dev/null
+          "$VENV_DIR/bin/vesper" rules --help > /dev/null
+          "$VENV_DIR/bin/vesper" install-shims rm --dry-run --json > "$RUNNER_TEMP/pkg_shim_rm.json"
+          "$VENV_DIR/bin/python" -B - << 'PYEOF'
+          import json, os
+          s = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_shim_rm.json"), encoding="utf-8"))
+          assert s["ok"] is True and s["dry_run"] is True and s["commands"] == ["rm"], s
+          assert "VesperOS-Managed-Shim" in s["shims"][0]["content"], s
+          print("Installed shim dry-run verified")
+          PYEOF
           cd "$REPO_DIR"
           rm -rf "$VENV_DIR"
 
@@ -142,6 +152,7 @@ jobs:
               ["triage"], ["compile-rules"], ["scan-cache-bench"], ["event-tick"],
               ["sign-envelope"], ["install-hooks"], ["emit-timer"],
               ["jit"], ["tournament"], ["evolve"],
+              ["install-shims"], ["rules"], ["rules", "verify"], ["rules", "gate"], ["rules", "hash-slice"],
           ]
           for sub in subcmds:
               proc = subprocess.run(

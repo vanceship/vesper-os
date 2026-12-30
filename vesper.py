@@ -22,6 +22,8 @@
   17. `jit`              - JIT incremental crystallizer (`observe | promote | check | deopt | run | status`)
   18. `tournament`       - APFS CoW offline 2-write 2-oracle tournament arena (`run | immunity-list | immunity-add`)
   19. `evolve`           - Self-evolution guard & morning digest (`verify-receipt | check-diff | breaker-status | breaker-record | digest`)
+  20. `install-shims`    - Generate fail-closed POSIX command shims routing PATH-resolved commands through `redline_guard.py`
+  21. `rules`            - Zero-LLM prompt-to-code rule ledger verification, drift gating, and line-slice hashing (`verify | gate | hash-slice`)
 """
 
 from __future__ import annotations
@@ -47,7 +49,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 CORE_6_TABLES: Tuple[str, ...] = (
     "events",
@@ -76,7 +78,9 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "05_engines/nightwatch_racer.py",
             "05_engines/jit_crystallizer.py",
             "05_engines/tournament_arena.py",
+            "05_engines/rule_crystallizer.py",
             "06_playbooks/README.md",
+            "06_playbooks/prompt_to_code_extraction.md",
         ),
     ),
     (
@@ -92,6 +96,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "03_guards/_redline_ast.py",
             "03_guards/_redline_crypto.py",
             "03_guards/_redline_policy.py",
+            "03_guards/shim_generator.py",
             "03_guards/redline_guard_hooks.json",
         ),
     ),
@@ -108,6 +113,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "01_contracts/council.schema.json",
             "01_contracts/hook_protocol.schema.json",
             "01_contracts/protected_paths.schema.json",
+            "01_contracts/rule_ledger.schema.json",
             "02_kernel/adapters.py",
             "02_kernel/brain_db.py",
             "02_kernel/compiler_6op.py",
@@ -813,6 +819,7 @@ def cmd_arbitrate(args: argparse.Namespace, state_dir: Path, as_json: bool) -> i
         runner_adapter=runner,
         sandbox_fallback_policy=args.sandbox_fallback,
         unattended=unattended_opt,
+        immutable_paths=args.immutable_paths,
     )
     decision = arbiter.evaluate(
         payload,
@@ -2988,6 +2995,100 @@ def cmd_evolve(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
 
 
 # =============================================================================
+# 20. `install-shims` & 21. `rules`
+# =============================================================================
+
+
+def cmd_install_shims(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    sg_mod = load_vesper_module("vesper_shim_generator", "03_guards/shim_generator.py")
+    guard_path = (REPO_ROOT / "03_guards" / "redline_guard.py").resolve()
+    res = sg_mod.generate_shims(
+        args.commands,
+        guard_path=guard_path,
+        python_bin=sys.executable,
+        mode=args.mode,
+        policy_path=args.policy,
+        output_dir=args.output_dir,
+        dry_run=args.dry_run,
+        force=args.force,
+    )
+    if as_json:
+        _emit_output(res, as_json=True)
+    else:
+        plain_parts: List[str] = []
+        if res["dry_run"]:
+            for item in res["shims"]:
+                plain_parts.append(f"# --- dry-run shim: {item['command']} ---")
+                plain_parts.append(item["content"].rstrip("\n"))
+        else:
+            plain_parts.append(
+                f"Installed {len(res['shims'])} VesperOS shim(s) in {res['output_dir']}: "
+                + ", ".join(res["commands"])
+            )
+            plain_parts.append(f"Activate with: export PATH={shlex.quote(res['output_dir'])}:$PATH")
+        plain_parts.append(f"Note: {res['boundary_note']}")
+        _emit_output(res, as_json=False, plain_text="\n".join(plain_parts))
+    return 0
+
+
+def cmd_rules(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    rc_mod = load_vesper_module("vesper_rule_crystallizer", "05_engines/rule_crystallizer.py")
+    act = args.rules_action
+    if act == "hash-slice":
+        digest = rc_mod.compute_line_slice_sha256(args.file, args.line_start, args.line_end)
+        payload = {
+            "ok": True,
+            "file": str(args.file),
+            "line_start": args.line_start,
+            "line_end": args.line_end,
+            "sha256": digest,
+        }
+        _emit_output(payload, as_json=as_json, plain_text=digest)
+        return 0
+
+    if act == "verify":
+        res = rc_mod.verify_ledger(args.ledger, args.repo)
+        status_txt = "CLEAN" if res["ok"] else "DRIFTED/INVALID"
+        plain = (
+            f"Rule Ledger {status_txt}: {res['clean_rules']}/{res['total_rules']} clean "
+            f"(codifiable={res['codifiable_rules']}, prose_only={res['prose_only_rules']}, "
+            f"findings={len(res['findings'])})"
+        )
+        _emit_output(res, as_json=as_json, plain_text=plain)
+        return 0 if res["ok"] else 1
+
+    # gate
+    ha_mod = load_vesper_module("vesper_heal_arbiter", "03_guards/heal_arbiter.py")
+    if args.sandbox_no_net:
+        eff_no_net: Optional[bool] = True
+    elif args.allow_network:
+        eff_no_net = False
+    else:
+        eff_no_net = None
+
+    unattended_opt: Optional[bool]
+    if args.mode == "unattended":
+        unattended_opt = True
+    elif args.mode == "interactive":
+        unattended_opt = False
+    else:
+        unattended_opt = None
+
+    runner = ha_mod.resolve_sandbox_runner(args.runner)
+    res = rc_mod.gate_ledger(
+        args.ledger,
+        args.repo,
+        base_ref=args.base_ref,
+        sandbox_no_net=eff_no_net,
+        sandbox_fallback_policy=args.sandbox_fallback,
+        unattended=unattended_opt,
+        runner_adapter=runner,
+    )
+    _emit_output(res, as_json=as_json, plain_text=res["digest"]["markdown"])
+    return 0 if res["ok"] else 1
+
+
+# =============================================================================
 # Argument Parser Construction
 # =============================================================================
 
@@ -3135,6 +3236,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("auto", "seatbelt", "bwrap", "srt"),
         default="auto",
         help="Sandbox runner implementation (auto selects seatbelt on macOS, bwrap on Linux).",
+    )
+    p_arb.add_argument(
+        "--immutable-path",
+        action="append",
+        default=[],
+        dest="immutable_paths",
+        help="Repeatable repo-relative path or glob pattern that patches must not modify, delete, rename, or create.",
     )
 
     # 7. nightwatch-demo
@@ -3320,6 +3428,83 @@ def build_parser() -> argparse.ArgumentParser:
     p_edg.add_argument("--silenced", type=int, default=0)
     p_edg.add_argument("--circuit-broken", type=int, default=0)
 
+    # 20. install-shims
+    p_shims = sub.add_parser(
+        "install-shims",
+        help="Generate fail-closed POSIX command shims routing PATH-resolved commands through redline_guard.py.",
+    )
+    _attach_global_flags(p_shims, prefix="sub_")
+    p_shims.add_argument("commands", nargs="+", help="Command name(s) to wrap (e.g. rm git curl).")
+    p_shims.add_argument("--policy", type=Path, default=None, help="Optional protected_paths.json policy file.")
+    p_shims.add_argument(
+        "--mode",
+        choices=("auto", "interactive", "unattended"),
+        default="auto",
+        help="Supervision mode passed to redline_guard.py (default: auto).",
+    )
+    p_shims.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Target directory for executable shims (defaults to dry-run preview when omitted).",
+    )
+    p_shims.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview generated shims without writing files to disk.",
+    )
+    p_shims.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow overwriting existing non-VesperOS files in --output-dir.",
+    )
+
+    # 21. rules
+    p_rules = sub.add_parser(
+        "rules",
+        help="Zero-LLM prompt-to-code rule ledger verification, drift gating, and line-slice hashing (verify | gate | hash-slice).",
+    )
+    _attach_global_flags(p_rules, prefix="sub_")
+    rules_sub = p_rules.add_subparsers(dest="rules_action", required=True)
+
+    p_rv = rules_sub.add_parser("verify", help="Verify rule_ledger.json schema, containment, and 1-byte source/validator drift.")
+    _attach_global_flags(p_rv, prefix="leaf_")
+    p_rv.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
+    p_rv.add_argument("--repo", type=Path, default=Path("."), help="Target repository directory.")
+
+    p_rg = rules_sub.add_parser("gate", help="Verify rule ledger and gate codifiable findings with mandatory immutable test_paths.")
+    _attach_global_flags(p_rg, prefix="leaf_")
+    p_rg.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
+    p_rg.add_argument("--repo", type=Path, default=Path("."), help="Target repository directory.")
+    p_rg.add_argument("--base-ref", type=str, default="HEAD", help="Git base ref for isolated arbitration (default: HEAD).")
+    rg_net = p_rg.add_mutually_exclusive_group()
+    rg_net.add_argument("--sandbox-no-net", action="store_true", default=False, help="Require no-network sandboxing (fail-closed if unsupported on host).")
+    rg_net.add_argument("--allow-network", action="store_true", default=False, help="Explicitly opt out of default no-network sandboxing.")
+    p_rg.add_argument(
+        "--sandbox-fallback",
+        choices=("auto", "fail-closed", "allow-unsafe"),
+        default="auto",
+        help="Behavior when live sandbox probe fails (auto fails closed in unattended mode).",
+    )
+    p_rg.add_argument(
+        "--mode",
+        choices=("auto", "interactive", "unattended"),
+        default="auto",
+        help="Execution supervision mode (defaults to VESPER_RUN_MODE or interactive).",
+    )
+    p_rg.add_argument(
+        "--runner",
+        choices=("auto", "seatbelt", "bwrap", "srt"),
+        default="auto",
+        help="Sandbox runner implementation (auto selects seatbelt on macOS, bwrap on Linux).",
+    )
+
+    p_rh = rules_sub.add_parser("hash-slice", help="Compute deterministic UTF-8 LF-normalized SHA-256 of a 1-based inclusive line range.")
+    _attach_global_flags(p_rh, prefix="leaf_")
+    p_rh.add_argument("--file", type=Path, required=True, help="Source document file path.")
+    p_rh.add_argument("--line-start", type=int, required=True, help="1-based inclusive starting line number.")
+    p_rh.add_argument("--line-end", type=int, required=True, help="1-based inclusive ending line number.")
+
     return parser
 
 
@@ -3367,6 +3552,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "jit": cmd_jit,
         "tournament": cmd_tournament,
         "evolve": cmd_evolve,
+        "install-shims": cmd_install_shims,
+        "rules": cmd_rules,
     }
     handler = dispatch[args.subcmd]
     try:

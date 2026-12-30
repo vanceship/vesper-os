@@ -19,10 +19,13 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import posixpath
+import re
+import subprocess
 import sys
 import time
 from types import ModuleType
-from typing import Dict, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 
 def _load_kernel_adapters() -> ModuleType:
@@ -52,6 +55,265 @@ VALID_SANDBOX_FALLBACK_POLICIES: frozenset[str] = frozenset({"auto", "fail-close
 VALID_RUNNER_NAMES: frozenset[str] = frozenset({"auto", "seatbelt", "bwrap", "srt"})
 
 
+def _validate_immutable_paths(
+    raw: Any,
+    *,
+    strict_list: bool = False,
+    field_name: str = "immutable_paths",
+) -> Tuple[str, ...]:
+    """Validate immutable path / glob pattern entries strictly."""
+    if raw is None and not strict_list:
+        return ()
+    if strict_list:
+        if not isinstance(raw, list):
+            raise ValueError(f"Field {field_name!r} must be a list of non-empty strings")
+    else:
+        if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+            raise ValueError(f"Field {field_name!r} must be a sequence of non-empty strings")
+
+    cleaned: List[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or "\x00" in item or not item.strip():
+            raise ValueError(
+                f"Field {field_name!r} entries must be non-empty strings without null bytes"
+            )
+        norm = item.strip()
+        if norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    return tuple(cleaned)
+
+
+def _normalize_repo_posix(raw_path: str) -> str:
+    fwd = raw_path.strip().replace("\\", "/")
+    while fwd.startswith("./"):
+        fwd = fwd[2:]
+    fwd = fwd.lstrip("/")
+    if not fwd:
+        return ""
+    return posixpath.normpath(fwd)
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a POSIX glob supporting `**`, `*`, `?`, and `[...]` identically on Python 3.9–3.12."""
+    i = 0
+    n = len(pattern)
+    parts: List[str] = ["^"]
+    while i < n:
+        ch = pattern[i]
+        if ch == "/" and i + 3 == n and pattern[i:] == "/**":
+            parts.append("(?:/.*)?")
+            i = n
+        elif ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                j = i + 2
+                while j < n and pattern[j] == "*":
+                    j += 1
+                if j < n and pattern[j] == "/":
+                    parts.append("(?:.*/)?")
+                    i = j + 1
+                else:
+                    parts.append(".*")
+                    i = j
+            else:
+                parts.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            parts.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] in ("!", "^"):
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j >= n:
+                parts.append(re.escape(ch))
+                i += 1
+            else:
+                body = pattern[i + 1 : j]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                elif body.startswith("^"):
+                    body = "\\" + body
+                parts.append("[" + body + "]")
+                i = j + 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def match_immutable_path(
+    rel_posix_path: str,
+    pattern: str,
+    *,
+    case_insensitive: Optional[bool] = None,
+) -> bool:
+    """Return True if `rel_posix_path` matches an immutable exact path, dir prefix, or glob pattern."""
+    norm_path = _normalize_repo_posix(rel_posix_path)
+    if not norm_path:
+        return False
+
+    raw_pat = pattern.strip().replace("\\", "/")
+    while raw_pat.startswith("./"):
+        raw_pat = raw_pat[2:]
+    raw_pat = raw_pat.lstrip("/")
+    trailing_slash = raw_pat.endswith("/")
+    pat_core = raw_pat.rstrip("/")
+    if not pat_core:
+        return False
+
+    if case_insensitive is None:
+        case_insensitive = sys.platform in ("darwin", "win32")
+
+    cand = norm_path.casefold() if case_insensitive else norm_path
+    pat_cmp = pat_core.casefold() if case_insensitive else pat_core
+
+    has_glob = any(ch in pat_cmp for ch in ("*", "?", "["))
+    if not has_glob:
+        pat_norm = posixpath.normpath(pat_cmp)
+        return cand == pat_norm or cand.startswith(pat_norm + "/")
+
+    if trailing_slash:
+        pat_cmp = pat_cmp + "/**"
+    return _glob_to_regex(pat_cmp).match(cand) is not None
+
+
+def _parse_numstat_z(raw_bytes: bytes) -> List[str]:
+    """Parse `git apply --numstat -z` output, capturing both old and new paths on renames/copies."""
+    tokens = raw_bytes.split(b"\x00")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    paths: List[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        rec = tokens[i].decode("utf-8", errors="replace")
+        parts = rec.split("\t", 2)
+        if len(parts) == 3:
+            path_part = parts[2]
+            if path_part:
+                paths.append(path_part)
+                i += 1
+            else:
+                if i + 1 < n:
+                    paths.append(tokens[i + 1].decode("utf-8", errors="replace"))
+                if i + 2 < n:
+                    paths.append(tokens[i + 2].decode("utf-8", errors="replace"))
+                i += 3
+        else:
+            i += 1
+    return paths
+
+
+def _parse_porcelain_z(raw_bytes: bytes) -> List[str]:
+    """Parse `git status --porcelain=v1 -z -uall`, capturing both new and old paths on renames/copies."""
+    tokens = raw_bytes.split(b"\x00")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    paths: List[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        entry = tokens[i].decode("utf-8", errors="replace")
+        if len(entry) >= 4:
+            xy = entry[:2]
+            first_path = entry[3:]
+            if first_path:
+                paths.append(first_path)
+            if ("R" in xy or "C" in xy) and i + 1 < n:
+                second_path = tokens[i + 1].decode("utf-8", errors="replace")
+                if second_path:
+                    paths.append(second_path)
+                i += 2
+                continue
+        i += 1
+    return paths
+
+
+def _parse_diff_name_status_z(raw_bytes: bytes) -> List[str]:
+    """Parse `git diff --name-status -z HEAD`, capturing both old and new paths on renames/copies."""
+    tokens = raw_bytes.split(b"\x00")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    paths: List[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        status = tokens[i].decode("utf-8", errors="replace")
+        if status.startswith(("R", "C")):
+            if i + 1 < n:
+                paths.append(tokens[i + 1].decode("utf-8", errors="replace"))
+            if i + 2 < n:
+                paths.append(tokens[i + 2].decode("utf-8", errors="replace"))
+            i += 3
+        else:
+            if i + 1 < n:
+                paths.append(tokens[i + 1].decode("utf-8", errors="replace"))
+            i += 2
+    return paths
+
+
+def _collect_pre_apply_paths(wt_dir: Path, patch_path: Path) -> List[str]:
+    proc = subprocess.run(
+        ["git", "apply", "--numstat", "-z", str(patch_path.resolve())],
+        cwd=str(wt_dir),
+        capture_output=True,
+        timeout=30.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    return _parse_numstat_z(proc.stdout)
+
+
+def _collect_post_apply_paths(wt_dir: Path) -> List[str]:
+    collected: List[str] = []
+    st_proc = subprocess.run(
+        ["git", "status", "--porcelain=v1", "-z", "-uall"],
+        cwd=str(wt_dir),
+        capture_output=True,
+        timeout=30.0,
+        check=False,
+    )
+    if st_proc.returncode == 0:
+        collected.extend(_parse_porcelain_z(st_proc.stdout))
+
+    diff_proc = subprocess.run(
+        ["git", "diff", "--name-status", "-z", "HEAD"],
+        cwd=str(wt_dir),
+        capture_output=True,
+        timeout=30.0,
+        check=False,
+    )
+    if diff_proc.returncode == 0:
+        collected.extend(_parse_diff_name_status_z(diff_proc.stdout))
+    return collected
+
+
+def _find_immutable_violations(
+    touched_paths: Sequence[str],
+    immutable_patterns: Sequence[str],
+) -> List[str]:
+    if not immutable_patterns or not touched_paths:
+        return []
+    violations: List[str] = []
+    seen: set[str] = set()
+    for raw_p in touched_paths:
+        norm = _normalize_repo_posix(raw_p)
+        if not norm or norm in seen:
+            continue
+        if any(match_immutable_path(norm, pat) for pat in immutable_patterns):
+            seen.add(norm)
+            violations.append(norm)
+    return sorted(violations)
+
+
 def resolve_sandbox_runner(runner_name: str = "auto") -> SandboxRunnerAdapter:
     """Resolve a named sandbox runner (`auto | seatbelt | bwrap | srt`)."""
     if runner_name == "auto":
@@ -78,6 +340,7 @@ class Finding:
     verify_cmd: str
     regression_cmd: str
     timeout_sec: float
+    immutable_paths: Tuple[str, ...] = ()
 
     @classmethod
     def from_dict(
@@ -110,6 +373,14 @@ class Finding:
         if timeout_sec <= 0:
             raise ValueError("Field 'timeout_sec' must be > 0")
 
+        immutable_paths: Tuple[str, ...] = ()
+        if "immutable_paths" in payload:
+            immutable_paths = _validate_immutable_paths(
+                payload["immutable_paths"],
+                strict_list=True,
+                field_name="immutable_paths",
+            )
+
         patch_path = Path(extracted["patch_diff_path"])
         if not patch_path.is_absolute() and base_dir is not None:
             patch_path = (Path(base_dir).resolve() / patch_path).resolve()
@@ -122,6 +393,7 @@ class Finding:
             verify_cmd=extracted["verify_cmd"],
             regression_cmd=extracted["regression_cmd"],
             timeout_sec=timeout_sec,
+            immutable_paths=immutable_paths,
         )
 
 
@@ -205,12 +477,18 @@ class HealArbiter:
         runner_adapter: Optional[SandboxRunnerAdapter] = None,
         sandbox_fallback_policy: str = "auto",
         unattended: Optional[bool] = None,
+        immutable_paths: Optional[Sequence[str]] = None,
     ) -> None:
         if not isinstance(sandbox_fallback_policy, str) or sandbox_fallback_policy not in VALID_SANDBOX_FALLBACK_POLICIES:
             raise ValueError(
                 f"Invalid sandbox_fallback_policy {sandbox_fallback_policy!r}; "
                 f"expected one of {sorted(VALID_SANDBOX_FALLBACK_POLICIES)}"
             )
+        self.immutable_paths: Tuple[str, ...] = _validate_immutable_paths(
+            immutable_paths,
+            strict_list=False,
+            field_name="immutable_paths",
+        )
         self.repo_dir = Path(repo_dir).resolve()
         self.sandbox_fallback_policy = sandbox_fallback_policy
         self.unattended = (
@@ -390,9 +668,13 @@ class HealArbiter:
             ).to_dict()
 
             # -----------------------------------------------------------------
-            # Gate 2: Patch Must Apply Cleanly & Pass `verify_cmd`
+            # Gate 2: Patch Must Apply Cleanly, Respect immutable_paths, & Pass `verify_cmd`
             # -----------------------------------------------------------------
             g2_started = time.monotonic()
+            effective_immutable: Tuple[str, ...] = tuple(
+                dict.fromkeys((*self.immutable_paths, *finding.immutable_paths))
+            )
+
             chk = self.vcs.check_patch(wt_dir, patch_path, reverse=False)
             if chk.returncode != 0:
                 gates["gate2_patch_verify_green"] = GateEvidence(
@@ -415,6 +697,30 @@ class HealArbiter:
                     gates=gates,
                 )
 
+            pre_touched: List[str] = []
+            if effective_immutable:
+                pre_touched = _collect_pre_apply_paths(wt_dir, patch_path)
+                pre_violations = _find_immutable_violations(pre_touched, effective_immutable)
+                if pre_violations:
+                    gates["gate2_patch_verify_green"] = GateEvidence(
+                        gate="gate2_patch_verify_green",
+                        passed=False,
+                        exit_code=1,
+                        duration_sec=round(time.monotonic() - g2_started, 6),
+                        timed_out=False,
+                        detail=f"patch touches immutable path(s): {', '.join(pre_violations)}",
+                    ).to_dict()
+                    return ArbiterDecision(
+                        finding_id=finding.id,
+                        verdict="REJECTED",
+                        reason="PATCH_TOUCHES_IMMUTABLE",
+                        patch_sha256=patch_sha256,
+                        base_revision=base_revision,
+                        sandbox_no_net=self.sandbox_no_net,
+                        total_duration_sec=round(time.monotonic() - started, 6),
+                        gates=gates,
+                    )
+
             app = self.vcs.apply_patch(wt_dir, patch_path, reverse=False)
             if app.returncode != 0:
                 gates["gate2_patch_verify_green"] = GateEvidence(
@@ -436,6 +742,31 @@ class HealArbiter:
                     total_duration_sec=round(time.monotonic() - started, 6),
                     gates=gates,
                 )
+
+            if effective_immutable:
+                post_touched = _collect_post_apply_paths(wt_dir)
+                post_violations = _find_immutable_violations(
+                    [*pre_touched, *post_touched], effective_immutable
+                )
+                if post_violations:
+                    gates["gate2_patch_verify_green"] = GateEvidence(
+                        gate="gate2_patch_verify_green",
+                        passed=False,
+                        exit_code=1,
+                        duration_sec=round(time.monotonic() - g2_started, 6),
+                        timed_out=False,
+                        detail=f"patch touches immutable path(s): {', '.join(post_violations)}",
+                    ).to_dict()
+                    return ArbiterDecision(
+                        finding_id=finding.id,
+                        verdict="REJECTED",
+                        reason="PATCH_TOUCHES_IMMUTABLE",
+                        patch_sha256=patch_sha256,
+                        base_revision=base_revision,
+                        sandbox_no_net=self.sandbox_no_net,
+                        total_duration_sec=round(time.monotonic() - started, 6),
+                        gates=gates,
+                    )
 
             r2 = self.runner.run(
                 finding.verify_cmd,
@@ -675,6 +1006,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Sandbox runner implementation (auto selects seatbelt on macOS, bwrap on Linux).",
     )
     parser.add_argument(
+        "--immutable-path",
+        action="append",
+        default=[],
+        dest="immutable_paths",
+        help="Repeatable repo-relative path or glob pattern that patches must not modify, delete, rename, or create.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -716,6 +1054,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             runner_adapter=runner,
             sandbox_fallback_policy=args.sandbox_fallback,
             unattended=unattended_opt,
+            immutable_paths=args.immutable_paths,
         )
     except (RuntimeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)

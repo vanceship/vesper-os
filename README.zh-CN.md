@@ -2,15 +2,16 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v1.5.0` · `100% Python 标准库` · `运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
+`v1.6.0` · `100% Python 标准库` · `运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
 
-> 10 秒为 Claude Code、Antigravity 或任意智能体客户端（`--protocol generic`）装上零依赖确定性物理护栏——拦截 `python -c` / heredoc 偷读 `.env`，用离线 `ssh-ed25519` 密钥锁死 `CLAUDE.md` / `SOUL.md` 及自定义 `.vesper/protected_paths.json`，启用 Linux `bwrap` / macOS Seatbelt 断网沙盒与无人值守 fail-closed 保护，阻断未授权 `git push` 与高价模型漂移，并在回复推锅“请手动打开终端运行”时自动打回重做。
+> 10 秒为 Claude Code、Antigravity 或任意智能体客户端（`--protocol generic` + `vesper install-shims`）装上零依赖确定性物理护栏——拦截 `python -c` / heredoc 偷读 `.env`，用离线 `ssh-ed25519` 密钥锁死 `CLAUDE.md` / `SOUL.md`、自定义 `.vesper/protected_paths.json` 与敏感外置脚本（`guarded_script_patterns`），通过 `HealArbiter` `immutable_paths` 封堵篡改测试集假绿补丁，离线核验提示词转代码规则账本（`vesper rules`），并在回复推锅“请手动打开终端运行”时自动打回重做。
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.5.0
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.6.0
 vesper install-hooks --client claude-code --dry-run
-# 或输出客户端无关的通用钩子描述 JSON（供任意自定义客户端接入）：
+# 或输出客户端无关的通用钩子描述 JSON / PATH 垫片（供任意自定义客户端接入）：
 vesper install-hooks --client generic --dry-run
+vesper install-shims rm git --dry-run
 ```
 
 ![VesperOS 架构图](docs/architecture-16x9.png)
@@ -48,8 +49,8 @@ vesper install-hooks --client generic --dry-run
 
 | 模块 | 路径 | 确定性硬能力 |
 | :--- | :--- | :--- |
-| **`redline_guard`** | `03_guards/redline_guard.py`（`_redline_ast.py`、`_redline_crypto.py`） | G1–G7 + `Stop` 反推锅生命周期门禁；按需惰性加载 `shlex` + `ast` 静态分析器，封堵内联 `python -c`、Heredoc（`<<`/`<<-`）、Here-String（`<<<`）、输入重定向（`<`）及管道喂解释器盲区；G6 强制 `ssh-ed25519` / `hmac-sha256` 加密信封验签，并支持可叠加的**用户自定义受保护路径策略层**（`01_contracts/protected_paths.schema.json`、`.vesper/protected_paths.json` 或 `VESPER_PROTECTED_PATHS_FILE`）；原生三协议兼容 **Claude Code Hooks**、**Antigravity** 与**客户端无关 `--protocol generic`**（详见 [钩子协议与适配器指南](docs/HOOK_PROTOCOL.md)）；默认未配置自定义策略时 `-B -S` 冷启动保持 **`<= 20 ms`**。 |
-| **`heal_arbiter`** | `03_guards/heal_arbiter.py` | 独立临时 `git worktree` 四关建设性自愈裁决（`基线必败 -> 补丁转绿 -> 回归全绿 -> 回退重现`），默认自动选择并实测探测平台原生无网 + 凭证目录禁写沙盒（**macOS Seatbelt `sandbox-exec`** 与 **Linux `bubblewrap` (`bwrap`)**）；无人值守模式下沙盒探测失败默认 **fail-closed**（`--sandbox-fallback auto\|fail-closed\|allow-unsafe`、`--mode auto\|interactive\|unattended`、`--runner auto\|seatbelt\|bwrap\|srt`、`--allow-network`）。 |
+| **`redline_guard`** | `03_guards/redline_guard.py`（`_redline_ast.py`、`_redline_crypto.py`、`_redline_policy.py`） | G1–G7 + `Stop` 反推锅生命周期门禁；按需惰性加载 `shlex` + `ast` 静态分析器，封堵内联 `python -c`、Heredoc（`<<`/`<<-`）、Here-String（`<<<`）、输入重定向（`<`）及管道喂解释器盲区；G6 强制 `ssh-ed25519` / `hmac-sha256` 加密信封验签，并支持可叠加的**用户自定义受保护路径**与**受保护外置脚本模式（`guarded_script_patterns` + `run_guarded_script` 授权）**（`01_contracts/protected_paths.schema.json`、`.vesper/protected_paths.json`）；原生三协议兼容 **Claude Code Hooks**、**Antigravity** 与**客户端无关 `--protocol generic`**（详见 [钩子协议与适配器指南](docs/HOOK_PROTOCOL.md)）并配套 fail-closed 命令垫片生成器（`03_guards/shim_generator.py`、`vesper install-shims`）；默认未配置自定义策略时 `-B -S` 冷启动保持 **`<= 20 ms`**。 |
+| **`heal_arbiter`** | `03_guards/heal_arbiter.py` | 独立临时 `git worktree` 四关建设性自愈裁决（`基线必败 -> 补丁转绿 -> 回归全绿 -> 回退重现`），内置**防篡改测试集 `immutable_paths` 门禁**（仲裁器级 `--immutable-path` 与 `finding.immutable_paths` 取并集，在执行 `verify_cmd` 前双重校验补丁改动路径，触碰即 `REJECTED` / `PATCH_TOUCHES_IMMUTABLE`），并自动探测平台原生无网 + 凭证目录禁写沙盒（**macOS Seatbelt `sandbox-exec`** 与 **Linux `bubblewrap` (`bwrap`)**）；无人值守模式下沙盒探测失败默认 **fail-closed**（`--sandbox-fallback auto\|fail-closed\|allow-unsafe`、`--mode auto\|interactive\|unattended`、`--runner auto\|seatbelt\|bwrap\|srt`、`--allow-network`）。 |
 | **`event_kernel`** | `02_kernel/event_kernel.py` | $0 确定性传感器/钩子滴答调度器，内置冷却、指纹去重与批量聚合；静默期严格 `should_wake=false`（零闲置 LLM 消耗），唤醒载荷硬压 `<= 500 B` UTF-8，配套 `vesper emit-timer` 生成 `launchd` / `systemd` 模板。 |
 | **`undo_journal`** | `03_guards/undo_journal.py` | macOS APFS `cp -c`（跨卷/Linux 自动降级 `copy2`）10 分钟 TTL 瞬时撤回日志与 SHA-256 校验恢复，内置 **30 天同卷墓碑删除模式**（6 道硬锁：`ephemeral_roots` 默认拒绝、主权数据与 `.vesper-keep` 硬阻断、同卷 `st_dev` 强校验、软链与路径穿越拦截、先 `fsync` 写前账本再原子改名、恢复碰撞拒绝覆盖）；`GitVcsUndoAdapter` 严格分离只读 `verify_checkpoint()` 与显式 `restore_checkpoint(paths=..., force=...)`。 |
 | **`evolution_guard`** | `03_guards/evolution_guard.py` | 离线确定性自进化护栏 4 道硬刹车：宿主注入异构多厂商会诊回执校验、核心热路径冻结锁（单次签名解锁信封 + SQLite WAL 一次性 Nonce 账本防重放）、规范目标指纹 SQLite 防死循环熔断器（连败 2 次强制熔断）以及 1 卡 3 行晨报摘要（默认 `HOLD / NO-AUTO-MERGE`）。 |
@@ -70,16 +71,18 @@ vesper install-hooks --client generic --dry-run
 
 以下模块作为个人实验室原型或预留插槽同仓保存，与核心王牌四件套明确分层：
 
+- **`05_engines/rule_crystallizer.py` 与 `06_playbooks/prompt_to_code_extraction.md`**：零 LLM 确定性提示词转代码规则账本与漂移门禁（`vesper rules {verify,gate,hash-slice}`），检测 1 字节 `SOURCE_LINE_DRIFT` 与 `VALIDATOR_CODE_DRIFT`、显式汇报 `non_codifiable_reason` 不可代码化条目、在 `HealArbiter` 中强制将 `test_paths` 锁为 `immutable_paths`，并输出默认 `HOLD / NO-AUTO-MERGE` 的 1 卡 3 行晨报。
 - **`05_engines/jit_crystallizer.py`**：独立单文件 SQLite WAL（`0600`）JIT 增量结晶引擎（`vesper jit {observe,promote,check,deopt,run,status}`），支持连续 `>=2` 次成功自动升格、0-Token 严格哈希回执复用与失败自动 `DEOPT_FALLBACK` + 免疫库入库。
 - **`05_engines/tournament_arena.py`**：独立离线 APFS CoW（`cp -cR` / 禁软链 `copytree` 降级）“2 写 2 判官 + 免疫库” 机器裁决竞技场（`vesper tournament {run,immunity-list,immunity-add}`）。
 - **`04_cockpit/intent_compiler.py`**：确定性规则路由原型（当前面向中文关键词/规则，非通用多语种 NLU 模型）。
 - **`05_engines/knowledge_graph.py`**：轻量 SQLite FTS5 本地 Markdown 索引与 1 跳召回（不含向量库或图数据库）。
 - **`05_engines/nightwatch_racer.py`**：5 路盲赛马调度器，支持 `ProcessPoolExecutor` 子进程隔离与单路超时 `SIGKILL` / 崩溃隔离（不可 pickle 闭包回退至 `inprocess_fallback`）。
-- **`06_playbooks/`**：模板占位目录（尚未内置生产剧本）。
 - **`JjVcsUndoAdapter`**（`02_kernel/adapters.py`）：实验预留插槽（方法抛出 `NotImplementedError`）。
 
-### 生产密钥隔离与沙盒边界提示
+### 生产密钥隔离、脚本分析边界与沙盒提示
 
+- **静态分析边界与 `guarded_script_patterns`**：内联 `python -c`、Heredoc、Here-String 与字面管道由 `redline_guard.py` 静态解析；磁盘上的外置脚本文件**不会**在运行时被动态追踪。在 `.vesper/protected_paths.json` 中声明 `guarded_script_patterns` 后，交互模式下触发 `ask`/`force_ask` 确认，无人值守模式下直接 `deny`，除非持有匹配脚本文件精确 SHA-256 字节的已签名 `run_guarded_script` G6 解锁信封。
+- **命令垫片边界（`vesper install-shims`）**：生成的 POSIX 垫片仅拦截经由 `PATH` 解析的命令调用，不拦截绝对路径（如 `/bin/rm`）或进程内系统调用（如 Python `os.remove()`）。
 - **G6 解锁密钥与自定义受保护路径**：生产环境强烈建议优先采用非对称 `ssh-ed25519`（人工离线私钥签发），避免在共享环境中仅依赖 HMAC 对称密钥。工作区 `<cwd>/.vesper/protected_paths.json`（或 `VESPER_PROTECTED_PATHS_FILE`）严格遵循**仅叠加不削弱、策略文件自身受保护、损坏/软链/超限即 fail-closed（`[G6:PROTECTED_PATHS_POLICY_INVALID]`）** 铁律。
 - **HealArbiter 沙盒实测探测与无人值守 Fail-Closed**：`HealArbiter` 自动选择 `MacOsSandboxExecRunner`（macOS）或 `BubblewrapSandboxRunner`（Linux）并做缓存实测探测。在**无人值守模式**（`--mode unattended` 或 `VESPER_RUN_MODE=unattended`）下，若实测探测失败（如嵌套 `sandbox-exec rc=71` 或缺少 Linux `bwrap`/userns），`--sandbox-fallback auto` 会直接 **fail-closed** 拒跑；显式传 `--sandbox-fallback fail-closed` 可全模式强制拒跑，或传 `--sandbox-fallback allow-unsafe` / `--allow-network` 显式放行。
 - **容器内存感知防 OOM**：`02_kernel/adapters.py` 读取 Linux cgroup v2（`memory.max`）/ v1（`memory.limit_in_bytes`）与宿主机物理内存，`nightwatch_racer` 默认按 `recommended_max_workers` 安全限流，`vesper doctor --json` 如实汇报平台沙盒与并发预算。
@@ -101,7 +104,7 @@ vesper install-hooks --client generic --dry-run
 
 ```sh
 # 方式 A：使用 uv 从 GitHub 安装锁定版本（零第三方依赖）
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.5.0
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.6.0
 
 # 方式 B：克隆后离线使用 uv 或 pipx 安装
 git clone https://github.com/vanceship/vesper-os.git
@@ -134,7 +137,7 @@ vesper install-hooks --client generic --dry-run
 vesper install-hooks --client antigravity --dry-run
 ```
 
-如需在不改动内置宪法的前提下把项目敏感文件纳入 G6 加密锁保护，可在工作区放置 `.vesper/protected_paths.json`（或通过 `VESPER_PROTECTED_PATHS_FILE` 指定，契约见 `01_contracts/protected_paths.schema.json`）：
+如需在不改动内置宪法的前提下把项目敏感文件或高危外置脚本纳入 G6 加密锁保护，可在工作区放置 `.vesper/protected_paths.json`（或通过 `VESPER_PROTECTED_PATHS_FILE` 指定，契约见 `01_contracts/protected_paths.schema.json`）：
 
 ```json
 {
@@ -142,8 +145,16 @@ vesper install-hooks --client antigravity --dry-run
   "protected_paths": ["deploy/prod/k8s.yaml"],
   "protected_basenames": ["billing_rules.py"],
   "protected_dir_segments": ["migrations"],
-  "protected_globs": ["**/*.tfstate"]
+  "protected_globs": ["**/*.tfstate"],
+  "guarded_script_patterns": ["promote.py", "scripts/deploy_*.sh"]
 }
+```
+
+对于不支持原生钩子 API 的客户端，可生成 fail-closed POSIX `PATH` 命令垫片（仅拦截 `PATH` 解析命令，不拦截 `/bin/rm` 或 `os.remove()`）：
+
+```sh
+vesper install-shims rm git --policy .vesper/protected_paths.json --mode unattended --output-dir /path/to/vesper-shims
+export PATH="/path/to/vesper-shims:$PATH"
 ```
 
 仓库内 `03_guards/redline_guard_hooks.json` 亦保留参考模板。离线签发 G6 受保护路径解锁信封示例：
@@ -181,8 +192,8 @@ vesper doctor --json
 # 2. 五层端到端合成演练（生成零外链离线 cockpit.html）
 vesper --state-dir /path/to/vesper-state nightwatch-demo --out /path/to/demo-output --json
 
-# 3. 隔离 git worktree 四关建设性自愈裁决（别名 `vesper heal`）
-vesper heal --repo /path/to/target-repo --finding /path/to/finding.json --runner auto --sandbox-fallback auto --mode unattended --json
+# 3. 隔离 git worktree 四关建设性自愈裁决与防篡改测试锁（别名 `vesper heal`）
+vesper heal --repo /path/to/target-repo --finding /path/to/finding.json --immutable-path "tests/**" --runner auto --sandbox-fallback auto --mode unattended --json
 
 # 4. 10 分钟瞬时撤回日志
 vesper --state-dir /path/to/vesper-state undo snapshot --target /path/to/draft.md --json
@@ -196,7 +207,13 @@ vesper compile-rules --sample --dry-run --json
 vesper scan-cache-bench --json
 vesper --state-dir /path/to/vesper-state event-tick --json
 
-# 7. v1.4.0 独立引擎与自进化护栏（JIT 结晶 / 锦标赛竞技场 / 自进化刹车 / 30 天墓碑）
+# 7. 零 LLM 提示词转代码规则账本与 fail-closed PATH 垫片
+vesper rules hash-slice --file docs/POLICY.md --line-start 1 --line-end 10 --json
+vesper rules verify --ledger rule_ledger.json --repo . --json
+vesper rules gate --ledger rule_ledger.json --repo . --mode unattended --json
+vesper install-shims rm git --dry-run
+
+# 8. 独立引擎与自进化护栏（JIT 结晶 / 锦标赛竞技场 / 自进化刹车 / 30 天墓碑）
 vesper --state-dir /path/to/vesper-state jit status --json
 vesper --state-dir /path/to/vesper-state tournament immunity-list --json
 vesper --state-dir /path/to/vesper-state evolve digest --crystallized 2 --wins 1 --silenced 3 --json
@@ -209,11 +226,11 @@ vesper --state-dir /path/to/vesper-state undo tombstone-list --json
 
 | 层级 | 目录 | 当前状态 |
 | :--- | :--- | :--- |
-| **护栏与仲裁（核心）** | `03_guards/` | `redline_guard`（`_redline_ast`、`_redline_crypto`；三协议 `claude-code`/`antigravity`/`generic` + 自定义 G6 `protected_paths.json` + Heredoc/Pipe + `shlex`/`ast` + G6 加密验签）、`heal_arbiter`（Seatbelt/bwrap/srt + 无人值守 fail-closed）、`undo_journal`（瞬时快照 + 30 天同卷墓碑）、`escalation_triage`、`evolution_guard`、`privacy_lint` |
-| **契约与内核（核心）** | `01_contracts/`、`02_kernel/` | 9 份 JSON Schema（含 `hook_protocol`、`protected_paths`、`jit_receipt`、`council`）、`adapters`（`GitVcsUndoAdapter`、`MacOsSandboxExecRunner`、`BubblewrapSandboxRunner`、`SrtSandboxRunnerAdapter`、容器 cgroup 内存预算器；`JjVcsUndoAdapter` 为实验预留）、`brain_db`、`compiler_6op`、`constitution_compiler`、`fast_scan_cache`、`event_kernel` |
+| **护栏与仲裁（核心）** | `03_guards/` | `redline_guard`（`_redline_ast`、`_redline_crypto`、`_redline_policy`；三协议 `claude-code`/`antigravity`/`generic` + 自定义 G6 `protected_paths.json` 与 `guarded_script_patterns` + Heredoc/Pipe + `shlex`/`ast` + G6 加密验签）、`shim_generator`（`vesper install-shims`）、`heal_arbiter`（`immutable_paths` 防篡改测试门禁 + Seatbelt/bwrap/srt + 无人值守 fail-closed）、`undo_journal`（瞬时快照 + 30 天同卷墓碑）、`escalation_triage`、`evolution_guard`、`privacy_lint` |
+| **契约与内核（核心）** | `01_contracts/`、`02_kernel/` | 10 份 JSON Schema（含 `hook_protocol`、`protected_paths`、`rule_ledger`、`jit_receipt`、`council`）、`adapters`（`GitVcsUndoAdapter`、`MacOsSandboxExecRunner`、`BubblewrapSandboxRunner`、`SrtSandboxRunnerAdapter`、容器 cgroup 内存预算器；`JjVcsUndoAdapter` 为实验预留）、`brain_db`、`compiler_6op`、`constitution_compiler`、`fast_scan_cache`、`event_kernel` |
 | **规则事实源（核心）** | `00_constitution/` | 软件 + OS 双层红线事实源 `redlines.json`，受本地钩子与加密信封验签保护 |
 | **驾驶舱（实验）** | `04_cockpit/` | 规则路由原型（`intent_compiler`）、7 行唯一决策卡与 `/usr/bin/say` 语音播报（`decision_card`）、零外链离线驾驶舱（`cockpit_ui`） |
-| **引擎与剧本（实验）** | `05_engines/`、`06_playbooks/` | `jit_crystallizer`、`tournament_arena`、SQLite FTS5 本地索引与 1 跳召回（`knowledge_graph`）、多进程 5 路盲赛马（`nightwatch_racer`）；`06_playbooks/` 模板占位 |
+| **引擎与剧本（实验）** | `05_engines/`、`06_playbooks/` | `rule_crystallizer`（`vesper rules`）、`jit_crystallizer`、`tournament_arena`、SQLite FTS5 本地索引与 1 跳召回（`knowledge_graph`）、多进程 5 路盲赛马（`nightwatch_racer`）；`06_playbooks/prompt_to_code_extraction.md` |
 
 ---
 

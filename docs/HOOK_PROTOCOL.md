@@ -235,6 +235,48 @@ printf '%s\n' '{"protocol":"generic","event":"PreToolUse","tool":"shell","tool_i
 
 ---
 
+## Static-Analysis Boundary & `guarded_script_patterns`
+
+`redline_guard.py` performs deterministic, zero-network static analysis:
+
+- **Analyzed statically**: inline `python -c` code, shell heredocs (`<<` / `<<-`), here-strings (`<<<`), input redirections (`<`), nested `sh -c` / `bash -lc` / `eval`, and literal pipes (`printf | python3`, `echo | sh`, `curl | sh`, `base64 -d | bash`).
+- **Not traced at runtime**: external script files already sitting on disk (for example `python3 scripts/promote.py` or `./deploy.sh`) are **not** executed or traced dynamically by the hook guard.
+
+To govern sensitive external scripts without adding fast-path overhead, declare `guarded_script_patterns` in `.vesper/protected_paths.json` (or `VESPER_PROTECTED_PATHS_FILE`; schema in `01_contracts/protected_paths.schema.json`):
+
+```json
+{
+  "schema_version": "1.0",
+  "protected_paths": ["deploy/prod/k8s.yaml"],
+  "guarded_script_patterns": ["promote.py", "scripts/deploy_*.sh", "**/release_*.py"]
+}
+```
+
+When `guarded_script_patterns` is non-empty, `redline_guard.py` detects matching script executions across chained segments (`&&`, `||`, `;`, `|`), wrappers (`env`, `timeout`, `nohup`, `nice`, `sudo`, `doas`, `command`, `exec`, `sh -c`, `bash -lc`, `zsh -c`), `source`/`.`, direct executables (`./promote.py`), and interpreters (`python`, `python3`, `bash`, `sh`, `zsh`, `dash`, `node`, `perl`, `ruby`), while allowing read-only inspection commands (`cat promote.py`, `grep foo promote.py`, `ls promote.py`) and inline `-c`/`-m` invocations unaffected:
+
+- **Interactive mode** (without a signed envelope): returns `decision: "ask"` (`force_ask` in `antigravity`) with `[G6:GUARDED_SCRIPT_CONFIRM]`.
+- **Unattended mode** (without a signed envelope): returns `decision: "deny"` with `[G6:GUARDED_SCRIPT_BLOCKED]`.
+- **Cryptographic unlock**: pass a signed G6 unlock envelope whose grant uses `"action": "run_guarded_script"`, canonical `target`, and exact 64-hex `content_sha256` matching the regular non-symlink script's raw file bytes. Write/delete grants cannot unlock guarded scripts, and `run_guarded_script` grants cannot unlock file writes or deletes.
+
+---
+
+## Command Shims (`vesper install-shims`)
+
+For environments where an agent client cannot natively mount `PreToolUse` hooks, `vesper install-shims` generates fail-closed POSIX `/bin/sh` wrapper shims that route PATH-resolved commands through `redline_guard.py -B -S --protocol generic`:
+
+```sh
+# Preview generated shims without writing to disk (default when --output-dir is omitted)
+vesper install-shims rm git --dry-run
+
+# Install executable (0755) shims into an explicit directory with a custom policy
+vesper install-shims rm git --policy .vesper/protected_paths.json --mode unattended --output-dir /path/to/vesper-shims
+export PATH="/path/to/vesper-shims:$PATH"
+```
+
+**Enforcement Boundary**: Command shims intercept **PATH-resolved command invocations only**. They do **not** intercept direct absolute paths (such as `/bin/rm`) or in-process language/OS syscalls (such as Python `os.remove()`). Pair shims with OS sandboxes (`sandbox-exec` / `bwrap`) and native client hooks whenever stronger isolation is required.
+
+---
+
 ## Write Your Own `HookProtocolAdapter`
 
 To integrate a new agent host natively—or wrap `redline_guard.py` from another language—implement four small pure functions matching `HookProtocolAdapter` in `03_guards/redline_guard.py`:

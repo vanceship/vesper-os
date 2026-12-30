@@ -33,7 +33,7 @@ class TestStdlibPackaging(unittest.TestCase):
         self.assertIn('build-backend = "_vesper_build"', pyproject)
         self.assertIn('backend-path = ["."]', pyproject)
         self.assertIn('name = "vesper-os"', pyproject)
-        self.assertIn('version = "1.5.0"', pyproject)
+        self.assertIn('version = "1.6.0"', pyproject)
         self.assertIn("dependencies = []", pyproject)
         self.assertIn('vesper = "vesper_os.vesper:main"', pyproject)
 
@@ -55,21 +55,35 @@ class TestStdlibPackaging(unittest.TestCase):
                 self.assertIn("vesper_os/03_guards/redline_guard.py", names)
                 self.assertIn("vesper_os/03_guards/_redline_ast.py", names)
                 self.assertIn("vesper_os/03_guards/_redline_crypto.py", names)
+                self.assertIn("vesper_os/03_guards/_redline_policy.py", names)
+                self.assertIn("vesper_os/03_guards/shim_generator.py", names)
                 self.assertIn("vesper_os/03_guards/privacy_lint.py", names)
                 self.assertIn("vesper_os/03_guards/evolution_guard.py", names)
                 self.assertIn("vesper_os/02_kernel/event_kernel.py", names)
                 self.assertIn("vesper_os/05_engines/jit_crystallizer.py", names)
                 self.assertIn("vesper_os/05_engines/tournament_arena.py", names)
+                self.assertIn("vesper_os/05_engines/rule_crystallizer.py", names)
                 self.assertIn("vesper_os/01_contracts/jit_receipt.schema.json", names)
                 self.assertIn("vesper_os/01_contracts/council.schema.json", names)
+                self.assertIn("vesper_os/01_contracts/protected_paths.schema.json", names)
+                self.assertIn("vesper_os/01_contracts/rule_ledger.schema.json", names)
+                self.assertIn("vesper_os/06_playbooks/prompt_to_code_extraction.md", names)
 
                 # All packaged files outside dist-info must stay isolated under vesper_os/ and bounded
                 pkg_files = [n for n in names if not n.startswith(f"{backend.DIST_INFO_DIR}/")]
                 self.assertTrue(all(n.startswith("vesper_os/") for n in pkg_files))
                 self.assertLess(len(pkg_files), 60)
 
-                # Include the release docs and keep unrelated docs assets out of the wheel.
-                for rel in ("README.zh-CN.md", "CHANGELOG.md", "docs/HOOK_PROTOCOL.md"):
+                # Include the release docs and v1.6.0 artifacts byte-exact, keeping unrelated docs assets out.
+                for rel in (
+                    "README.zh-CN.md",
+                    "CHANGELOG.md",
+                    "docs/HOOK_PROTOCOL.md",
+                    "03_guards/shim_generator.py",
+                    "05_engines/rule_crystallizer.py",
+                    "01_contracts/rule_ledger.schema.json",
+                    "06_playbooks/prompt_to_code_extraction.md",
+                ):
                     self.assertEqual(zf.read(f"vesper_os/{rel}"), (REPO_ROOT / rel).read_bytes())
                 self.assertEqual(
                     {n for n in names if n.startswith("vesper_os/docs/")},
@@ -156,6 +170,17 @@ class TestStdlibPackaging(unittest.TestCase):
             )
             self.assertTrue(vesper_bin.is_file())
 
+            ver_proc = subprocess.run(
+                [str(vesper_bin), "--version"],
+                cwd=str(tmp_path),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(ver_proc.returncode, 0, msg=ver_proc.stderr)
+            self.assertEqual(ver_proc.stdout.strip(), "vesper 1.6.0")
+
             doc_proc = subprocess.run(
                 [str(vesper_bin), "doctor", "--json"],
                 cwd=str(tmp_path),
@@ -176,6 +201,28 @@ class TestStdlibPackaging(unittest.TestCase):
             self.assertLess(scanned, 60)
             for check_key in ("jit_crystallizer", "tournament_arena", "evolution_guard", "undo_tombstone"):
                 self.assertTrue(doc["checks"][check_key]["ok"], msg=doc["checks"][check_key])
+
+            shim_proc = subprocess.run(
+                [str(vesper_bin), "install-shims", "rm", "--dry-run", "--json"],
+                cwd=str(tmp_path),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(shim_proc.returncode, 0, msg=shim_proc.stderr)
+            shim_data = json.loads(shim_proc.stdout)
+            self.assertTrue(shim_data["ok"] and shim_data["dry_run"])
+
+            rules_proc = subprocess.run(
+                [str(vesper_bin), "rules", "--help"],
+                cwd=str(tmp_path),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(rules_proc.returncode, 0, msg=rules_proc.stderr)
 
         # Verify zero build/dist/*.egg-info residue in repository root
         for artifact_dir in ("build", "dist"):

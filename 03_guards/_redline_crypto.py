@@ -288,6 +288,45 @@ def normalize_compare_target(raw_path: str, cwd: Optional[str]) -> str:
     return posixpath.normpath(cleaned.replace("\\", "/"))
 
 
+def _hash_regular_script_file(target_path: str, cwd: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Hash a regular non-symlink script file on disk fail-closed."""
+    cleaned = target_path.strip().strip("'\"")
+    if not cleaned or "\x00" in cleaned:
+        return None, "Invalid guarded script path"
+
+    candidate = Path(cleaned).expanduser()
+    if not candidate.is_absolute() and cwd:
+        candidate = Path(cwd) / candidate
+
+    try:
+        lst = os.lstat(candidate)
+    except OSError:
+        return None, f"Guarded script is missing or unreadable: {target_path!r}"
+    if stat.S_ISLNK(lst.st_mode):
+        return None, f"Guarded script must not be a symlink: {target_path!r}"
+    if not stat.S_ISREG(lst.st_mode):
+        return None, f"Guarded script must be a regular file: {target_path!r}"
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(candidate), open_flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                return None, f"Guarded script must be a regular file: {target_path!r}"
+            digest = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+            return digest.hexdigest(), None
+        finally:
+            os.close(fd)
+    except OSError:
+        return None, f"Guarded script is unreadable: {target_path!r}"
+
+
 def verify_unlock_envelope(
     envelope_obj: Any,
     target_path: str,
@@ -295,6 +334,7 @@ def verify_unlock_envelope(
     cwd: Optional[str],
     now_ts: float,
     allow_delete_grant: bool = True,
+    required_action: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """Validate cryptographically signed, time-bounded, target- and SHA-256-locked G6 unlock envelope."""
     if not isinstance(envelope_obj, Mapping):
@@ -338,17 +378,42 @@ def verify_unlock_envelope(
         return False, "Unlock envelope contains no grants"
 
     norm_req_target = normalize_compare_target(target_path, cwd)
+
+    if required_action == "run_guarded_script":
+        script_sha, script_err = _hash_regular_script_file(target_path, cwd)
+        if script_sha is None:
+            return False, script_err or "Guarded script file verification failed"
+        for grant in grants:
+            if not isinstance(grant, Mapping):
+                continue
+            g_action = str(grant.get("action", "")).strip()
+            g_target = str(grant.get("target", "")).strip()
+            g_sha = str(grant.get("content_sha256", "")).strip().lower()
+            if g_action != "run_guarded_script" or not g_target:
+                continue
+            if normalize_compare_target(g_target, cwd) != norm_req_target:
+                continue
+            if len(g_sha) != 64 or not all(c in "0123456789abcdef" for c in g_sha):
+                return False, "Grant missing valid 64-hex content_sha256"
+            if not hmac.compare_digest(script_sha, g_sha):
+                return False, "Guarded script SHA-256 does not match unlock envelope grant"
+            return True, f"Unlocked guarded script by cryptographically verified envelope {env_id!r}"
+        return False, f"No matching run_guarded_script unlock grant for target {norm_req_target!r}"
+
     actual_sha: Optional[str] = None
     if content_text is not None:
         actual_sha = hashlib.sha256(content_text.encode("utf-8")).hexdigest()
     empty_sha = hashlib.sha256(b"").hexdigest()
 
-    allowed_actions = {
-        "unlock_protected_write",
-        "write_protected_rule",
-        "modify_constitution",
-        "delete_protected_rule",
-    }
+    if required_action is not None:
+        allowed_actions = {required_action}
+    else:
+        allowed_actions = {
+            "unlock_protected_write",
+            "write_protected_rule",
+            "modify_constitution",
+            "delete_protected_rule",
+        }
     for grant in grants:
         if not isinstance(grant, Mapping):
             continue

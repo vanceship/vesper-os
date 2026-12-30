@@ -44,6 +44,14 @@
         "minLength": 1
       },
       "description": "Case-insensitive glob patterns (matched lazily via fnmatch) locked under G6."
+    },
+    "guarded_script_patterns": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Case-insensitive script basenames, relative paths, or glob patterns (matched lazily via fnmatch) whose execution requires confirmation in interactive mode or a signed run_guarded_script G6 unlock envelope in unattended mode."
     }
   }
 }
