@@ -297,10 +297,10 @@ class KnowledgeGraphTest(unittest.TestCase):
                 "---\nid: C-NEG2\ntitle: 主库配置严禁直改\ndomain: infra_ops\nconfidence: high\n---\n生产环境严禁直接修改主库配置。\n",
                 encoding="utf-8",
             )
-            # 无 YAML id 的超长文件名（>560 UTF-8 字节）验证不会清空后续正常 Top 候选
-            huge_stem = "超长合成知识原子标识符测试" * 16
-            (kb_dir / f"{huge_stem}.md").write_text(
-                "经营底表 v2 校验基准说明。\n",
+            # 超长异常 ID（>560 UTF-8 字节，通过 YAML id 写入以兼容 Linux ext4 255B 文件名上限）验证不会清空后续正常 Top 候选
+            huge_id = "超长合成知识原子标识符测试" * 16
+            (kb_dir / "huge_id.md").write_text(
+                f"---\nid: {huge_id}\ntitle: 经营底表 v2 超长ID样本\ndomain: work_ops\nconfidence: high\n---\n经营底表 v2 校验基准说明。\n",
                 encoding="utf-8",
             )
             (kb_dir / "table_ok.md").write_text(
@@ -324,6 +324,7 @@ class KnowledgeGraphTest(unittest.TestCase):
                 recalled = kg.recall_for_intent("v2表", max_items=3, max_bytes=600)
                 self.assertGreaterEqual(len(recalled), 1)
                 self.assertIn("T-OK", [r["id"] for r in recalled])
+                self.assertNotIn(huge_id, [r["id"] for r in recalled])
                 self.assertLessEqual(
                     len(json.dumps(recalled, ensure_ascii=False).encode("utf-8")),
                     600,
