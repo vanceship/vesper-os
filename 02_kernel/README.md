@@ -10,3 +10,11 @@
 2. **`SandboxRunnerAdapter`**：
    - 默认实现：`MacOsSandboxExecRunner`（支持进程组级超时强杀 `os.killpg`、强制禁写 `.pyc` 以及可选的 macOS `/usr/bin/sandbox-exec` 全断网策略包裹）。
    - 演进槽位：`SrtSandboxRunnerAdapter`（预留 Phase 3 无缝切换 `anthropics/sandbox-runtime`）。
+
+## V1.0–V1.2 纯标准库内核引擎
+
+- `brain_db.py`：SQLite WAL 单库事件总线、合同账本、双时态事实与注意力账本。
+- `compiler_6op.py`：6 算子确定性数据编译流水线。
+- `constitution_compiler.py`（V1.2）：单源 JSON 宪法编译引擎（极薄规则壳、身份卡、硬字节上限、确定性 `manifest.json` 与 1 字节漂移检测）。
+- `fast_scan_cache.py`（V1.2）：SQLite WAL 内容寻址增量扫描缓存引擎（5 键防假绿校验与 1,000 文件交错压测）。
+- `event_kernel.py`（V1.2）：零 LLM 空转统一事件调度内核（只读传感器回调/钩子、冷却、去重、聚合与 `<=500 B` UTF-8 唤醒负载，持久化复用到 `brain.db`）。

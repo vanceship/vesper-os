@@ -10,9 +10,12 @@
   5. `undo`            — 瞬时撤回日志 `snapshot | restore | list | expire`
   6. `arbitrate`       — 四关建设性自愈隔离 `git worktree` 裁决器
   7. `nightwatch-demo` — 串联全 5 层跑通完整合成端到端夜航闭环（含每步毫秒级耗时与全绿总览 JSON）
-  8. `doctor`          — 一键健康自检（`privacy_lint` + FTS5 + `redline_guard` 离线攻防自检 + `escalation_triage` 与 `triage.schema.json` 校验 + 适配器可用性探测）
+  8. `doctor`          — 一键健康自检（`privacy_lint` + FTS5 + `redline_guard` 离线攻防自检 + `escalation_triage` + V1.2 `constitution_compiler`/`fast_scan_cache`/`event_kernel` 自检 + 适配器探测）
   9. `privacy-lint`    — 首日零隐私扫描门禁
   10. `triage`         — G7 人类注意力防火墙分流判定与脱敏审计账本 24h 汇总
+  11. `compile-rules`  — 单源 JSON 宪法编译多端极薄规则壳与多角色身份卡（支持 `--dry-run` / `--verify` 1 字节漂移拦截）
+  12. `scan-cache-bench` — SQLite WAL 内容寻址增量扫描缓存 1,000 文件冷热交错压测
+  13. `event-tick`     — 零 LLM 空转统一事件调度内核单次脉冲（冷却/去重/聚合/<=500 B 精炼唤醒）
 """
 
 from __future__ import annotations
@@ -86,9 +89,13 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "01_contracts/finding.schema.json",
             "01_contracts/undo.schema.json",
             "01_contracts/triage.schema.json",
+            "01_contracts/constitution.schema.json",
             "02_kernel/adapters.py",
             "02_kernel/brain_db.py",
             "02_kernel/compiler_6op.py",
+            "02_kernel/constitution_compiler.py",
+            "02_kernel/fast_scan_cache.py",
+            "02_kernel/event_kernel.py",
         ),
     ),
     (
@@ -1674,9 +1681,252 @@ def _run_escalation_triage_selftest(et_mod: ModuleType) -> Dict[str, Any]:
     }
 
 
+def _run_constitution_compiler_selftest(cc_mod: ModuleType) -> Dict[str, Any]:
+    schema_path = REPO_ROOT / "01_contracts" / "constitution.schema.json"
+    passed_cases: List[str] = []
+    failures: List[Dict[str, str]] = []
+
+    schema_ok = False
+    if not schema_path.is_file():
+        failures.append({"case": "constitution_schema_exists", "expected": "file", "actual": "missing"})
+    else:
+        try:
+            schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
+            defs = schema_doc.get("$defs") if isinstance(schema_doc, Mapping) else None
+            src_def = defs.get("ConstitutionSource") if isinstance(defs, Mapping) else None
+            man_def = defs.get("ConstitutionManifest") if isinstance(defs, Mapping) else None
+            if (
+                isinstance(src_def, Mapping)
+                and src_def.get("type") == "object"
+                and {"schema_version", "constitution_id", "defaults", "invariants", "clients", "identities"}
+                <= set(src_def.get("required") or [])
+                and isinstance(man_def, Mapping)
+                and man_def.get("type") == "object"
+                and {"constitution_sha256", "files"} <= set(man_def.get("required") or [])
+            ):
+                schema_ok = True
+                passed_cases.append("constitution_schema_valid")
+            else:
+                failures.append(
+                    {
+                        "case": "constitution_schema_valid",
+                        "expected": "ConstitutionSource+ConstitutionManifest",
+                        "actual": "invalid_or_missing_defs",
+                    }
+                )
+        except Exception as exc:
+            failures.append(
+                {
+                    "case": "constitution_schema_valid",
+                    "expected": "valid_json",
+                    "actual": f"{type(exc).__name__}: {exc}",
+                }
+            )
+
+    try:
+        sample = cc_mod.default_sample_constitution()
+        dry_rep = cc_mod.compile_constitution(sample, dry_run=True)
+        if dry_rep.ok and dry_rep.artifact_count >= 2:
+            passed_cases.append("dry_run_compile_pass")
+        else:
+            failures.append({"case": "dry_run_compile_pass", "expected": "ok", "actual": "failed"})
+
+        # Oversized byte budget must fail closed
+        tight_sample = json.loads(json.dumps(sample))
+        tight_sample["defaults"]["max_shell_bytes"] = 64
+        try:
+            cc_mod.compile_constitution(tight_sample, dry_run=True)
+            failures.append(
+                {
+                    "case": "byte_budget_fail_closed",
+                    "expected": "ByteBudgetExceededError",
+                    "actual": "unexpected_pass",
+                }
+            )
+        except cc_mod.ByteBudgetExceededError:
+            passed_cases.append("byte_budget_fail_closed")
+
+        # Sandbox compile + verify + 1-byte tamper drift detection
+        with tempfile.TemporaryDirectory(prefix="vesper_doc_const_") as tmp:
+            out_dir = Path(tmp).resolve() / "compiled"
+            cc_mod.compile_constitution(sample, out_dir=out_dir, dry_run=False)
+            clean_v = cc_mod.verify_compiled_dir(out_dir, source=sample)
+            if clean_v.ok:
+                passed_cases.append("sandbox_verify_clean")
+            else:
+                failures.append({"case": "sandbox_verify_clean", "expected": "ok", "actual": f"drifts={clean_v.drift_count}"})
+
+            first_rel = clean_v.checked_files and sample["clients"][0]["output_path"]
+            target_file = out_dir / str(first_rel)
+            raw = bytearray(target_file.read_bytes())
+            raw[0] = (raw[0] ^ 0x01) or 0x41
+            target_file.write_bytes(bytes(raw))
+            tampered_v = cc_mod.verify_compiled_dir(out_dir, source=sample)
+            if not tampered_v.ok and any(d.code == "MODIFIED" for d in tampered_v.drifts):
+                passed_cases.append("one_byte_drift_detected")
+            else:
+                failures.append({"case": "one_byte_drift_detected", "expected": "MODIFIED", "actual": "missed"})
+    except Exception as exc:
+        failures.append({"case": "constitution_runtime", "expected": "ok", "actual": f"{type(exc).__name__}: {exc}"})
+
+    return {
+        "ok": len(failures) == 0 and schema_ok,
+        "schema_path": "01_contracts/constitution.schema.json",
+        "schema_ok": schema_ok,
+        "total_cases": 5,
+        "passed_cases": passed_cases,
+        "failures": failures,
+    }
+
+
+def _run_fast_scan_cache_selftest(fsc_mod: ModuleType) -> Dict[str, Any]:
+    passed_cases: List[str] = []
+    failures: List[Dict[str, str]] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="vesper_doc_fsc_") as tmp:
+            root = Path(tmp).resolve()
+            corpus = root / "corpus"
+            corpus.mkdir()
+            f1 = corpus / "a.txt"
+            f1.write_bytes(b"alpha-0001")
+            (corpus / "b.txt").write_bytes(b"beta-0002")
+
+            def _analyzer(p: Path, b: bytes) -> Dict[str, Any]:
+                return {"name": p.name, "len": len(b), "sum": sum(b)}
+
+            with fsc_mod.FastScanCache(root / "cache.sqlite") as cache:
+                if cache.journal_mode() == "wal":
+                    passed_cases.append("wal_mode_active")
+                else:
+                    failures.append({"case": "wal_mode_active", "expected": "wal", "actual": cache.journal_mode()})
+
+                r1 = cache.scan_directory(corpus, rules_fingerprint="v1", analyzer=_analyzer)
+                r2 = cache.scan_directory(corpus, rules_fingerprint="v1", analyzer=_analyzer)
+                if r1.cache_misses == 2 and r2.cache_hits == 2 and r1.results == r2.results:
+                    passed_cases.append("warm_cache_hit_equal")
+                else:
+                    failures.append({"case": "warm_cache_hit_equal", "expected": "2 hits", "actual": str(r2.cache_hits)})
+
+                # Same-size mutation with preserved mtime_ns must invalidate via SHA-256
+                st = f1.stat()
+                f1.write_bytes(b"alpha-0002")
+                os.utime(f1, ns=(st.st_atime_ns, st.st_mtime_ns))
+                r3 = cache.scan_directory(corpus, rules_fingerprint="v1", analyzer=_analyzer)
+                if r3.cache_misses == 1 and r3.invalidation_breakdown["SAME_SIZE_MUTATED"] == 1:
+                    passed_cases.append("same_size_same_mtime_invalidated")
+                else:
+                    failures.append(
+                        {
+                            "case": "same_size_same_mtime_invalidated",
+                            "expected": "SAME_SIZE_MUTATED=1",
+                            "actual": str(r3.invalidation_breakdown),
+                        }
+                    )
+
+                r4 = cache.scan_directory(corpus, rules_fingerprint="v2", analyzer=_analyzer)
+                if r4.cache_misses == 2 and r4.invalidation_breakdown["RULES_UPGRADED"] == 2:
+                    passed_cases.append("rules_fingerprint_upgrade_invalidated")
+                else:
+                    failures.append(
+                        {
+                            "case": "rules_fingerprint_upgrade_invalidated",
+                            "expected": "RULES_UPGRADED=2",
+                            "actual": str(r4.invalidation_breakdown),
+                        }
+                    )
+    except Exception as exc:
+        failures.append({"case": "fast_scan_cache_runtime", "expected": "ok", "actual": f"{type(exc).__name__}: {exc}"})
+
+    return {
+        "ok": len(failures) == 0,
+        "total_cases": 4,
+        "passed_cases": passed_cases,
+        "failures": failures,
+    }
+
+
+def _run_event_kernel_selftest(ek_mod: ModuleType, brain_db: ModuleType) -> Dict[str, Any]:
+    passed_cases: List[str] = []
+    failures: List[Dict[str, str]] = []
+    try:
+        conn = brain_db.connect_db(":memory:", initialize=True)
+        try:
+            ek = ek_mod.EventKernel(conn)
+            # 1. Zero-wake on low signal
+            ek.register_sensor(
+                "s_low",
+                callback=lambda _ts: [
+                    ek_mod.SensorEvent(sensor_id="s_low", kind="heartbeat", severity="low", summary="idle ok")
+                ],
+            )
+            t_low = ek.tick(now=1000.0)
+            if not t_low.should_wake and t_low.wake_payload_bytes == 0:
+                passed_cases.append("zero_wake_on_low_signal")
+            else:
+                failures.append({"case": "zero_wake_on_low_signal", "expected": "should_wake=False", "actual": str(t_low.should_wake)})
+
+            # 2. High-signal bounded <= 500B wake + dedupe
+            huge_msg = "高信号警报：" + ("数据漂移检查异常" * 80)
+            ek.register_sensor(
+                "s_high",
+                callback=lambda _ts: [
+                    ek_mod.SensorEvent(
+                        sensor_id="s_high",
+                        kind="drift",
+                        severity="high",
+                        summary=huge_msg,
+                        pointer_ref="file://manifest.json",
+                        fingerprint="fp_doc_probe_01",
+                    )
+                ],
+                dedupe_window_sec=120.0,
+            )
+            t_hi = ek.tick(now=1005.0, max_wake_bytes=500)
+            if t_hi.should_wake and 0 < t_hi.wake_payload_bytes <= 500 and t_hi.truncated:
+                passed_cases.append("high_signal_bounded_500b")
+            else:
+                failures.append(
+                    {
+                        "case": "high_signal_bounded_500b",
+                        "expected": "wake<=500B truncated",
+                        "actual": f"wake={t_hi.should_wake} bytes={t_hi.wake_payload_bytes}",
+                    }
+                )
+
+            t_dup = ek.tick(now=1010.0, max_wake_bytes=500)
+            if not t_dup.should_wake and t_dup.deduped_count == 1:
+                passed_cases.append("dedupe_suppressed_duplicate")
+            else:
+                failures.append({"case": "dedupe_suppressed_duplicate", "expected": "deduped=1", "actual": str(t_dup.deduped_count)})
+
+            # 3. Existing core 6 tables remain intact
+            existing_tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()
+            }
+            if set(CORE_6_TABLES).issubset(existing_tables):
+                passed_cases.append("brain_db_core6_compatible")
+            else:
+                failures.append({"case": "brain_db_core6_compatible", "expected": "core6", "actual": "missing_table"})
+        finally:
+            conn.close()
+    except Exception as exc:
+        failures.append({"case": "event_kernel_runtime", "expected": "ok", "actual": f"{type(exc).__name__}: {exc}"})
+
+    return {
+        "ok": len(failures) == 0,
+        "total_cases": 4,
+        "passed_cases": passed_cases,
+        "failures": failures,
+    }
+
+
 def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     adapters_mod = load_vesper_module("vesper_kernel_adapters", "02_kernel/adapters.py")
     brain_db = load_vesper_module("vesper_brain_db", "02_kernel/brain_db.py")
+    cc_mod = load_vesper_module("vesper_constitution_compiler", "02_kernel/constitution_compiler.py")
+    fsc_mod = load_vesper_module("vesper_fast_scan_cache", "02_kernel/fast_scan_cache.py")
+    ek_mod = load_vesper_module("vesper_event_kernel", "02_kernel/event_kernel.py")
     pl_mod = load_vesper_module("vesper_privacy_lint", "03_guards/privacy_lint.py")
     et_mod = load_vesper_module("vesper_escalation_triage", "03_guards/escalation_triage.py")
     rg_mod = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
@@ -1718,7 +1968,12 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     # 4. Escalation Triage (G7) & Schema Self-Test
     triage_report = _run_escalation_triage_selftest(et_mod)
 
-    # 5. Adapter Availability Probes (`git`, `say`, `sandbox-exec`, `jj`, `srt`)
+    # 5. V1.2 Kernel Self-Tests (Constitution Compiler, Fast Scan Cache, Event Kernel)
+    const_report = _run_constitution_compiler_selftest(cc_mod)
+    scan_cache_report = _run_fast_scan_cache_selftest(fsc_mod)
+    event_kernel_report = _run_event_kernel_selftest(ek_mod, brain_db)
+
+    # 6. Adapter Availability Probes (`git`, `say`, `sandbox-exec`, `jj`, `srt`)
     git_bin = shutil.which("git")
     say_bin = "/usr/bin/say" if Path("/usr/bin/say").is_file() else shutil.which("say")
     sb_runner = adapters_mod.MacOsSandboxExecRunner()
@@ -1775,6 +2030,9 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         and fts_ok
         and rg_report["ok"]
         and triage_report["ok"]
+        and const_report["ok"]
+        and scan_cache_report["ok"]
+        and event_kernel_report["ok"]
         and required_adapters_ok
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -1787,16 +2045,22 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             "sqlite_fts5": {"ok": fts_ok, "detail": fts_detail},
             "redline_guard": rg_report,
             "escalation_triage": triage_report,
+            "constitution_compiler": const_report,
+            "fast_scan_cache": scan_cache_report,
+            "event_kernel": event_kernel_report,
             "adapters": adapters_report,
         },
     }
     plain_lines = [
         f"VesperOS Doctor: {'ALL GREEN' if overall_ok else 'FAILED'} ({elapsed_ms} ms)",
-        f"  [1] privacy_lint     : {'PASS' if priv_report['ok'] else 'FAIL'} ({priv_report['scanned_files']} files, {priv_report['violation_count']} violations)",
-        f"  [2] sqlite_fts5      : {'PASS' if fts_ok else 'FAIL'} ({fts_detail})",
-        f"  [3] redline_guard    : {'PASS' if rg_report['ok'] else 'FAIL'} ({len(rg_report['passed_cases'])}/{rg_report['total_cases']} attacks blocked)",
-        f"  [4] escalation_triage: {'PASS' if triage_report['ok'] else 'FAIL'} ({len(triage_report['passed_cases'])}/{triage_report['total_cases']} checks passed)",
-        "  [5] adapters         : "
+        f"  [1] privacy_lint         : {'PASS' if priv_report['ok'] else 'FAIL'} ({priv_report['scanned_files']} files, {priv_report['violation_count']} violations)",
+        f"  [2] sqlite_fts5          : {'PASS' if fts_ok else 'FAIL'} ({fts_detail})",
+        f"  [3] redline_guard        : {'PASS' if rg_report['ok'] else 'FAIL'} ({len(rg_report['passed_cases'])}/{rg_report['total_cases']} attacks blocked)",
+        f"  [4] escalation_triage    : {'PASS' if triage_report['ok'] else 'FAIL'} ({len(triage_report['passed_cases'])}/{triage_report['total_cases']} checks passed)",
+        f"  [5] constitution_compiler: {'PASS' if const_report['ok'] else 'FAIL'} ({len(const_report['passed_cases'])}/{const_report['total_cases']} checks passed)",
+        f"  [6] fast_scan_cache      : {'PASS' if scan_cache_report['ok'] else 'FAIL'} ({len(scan_cache_report['passed_cases'])}/{scan_cache_report['total_cases']} checks passed)",
+        f"  [7] event_kernel         : {'PASS' if event_kernel_report['ok'] else 'FAIL'} ({len(event_kernel_report['passed_cases'])}/{event_kernel_report['total_cases']} checks passed)",
+        "  [8] adapters             : "
         + ", ".join(
             f"{name}={'yes' if info['available'] else 'no(optional)' if not info['required'] else 'MISSING'}"
             for name, info in adapters_report.items()
@@ -1921,6 +2185,170 @@ def cmd_privacy_lint(args: argparse.Namespace, state_dir: Path, as_json: bool) -
             for violation in report.violations:
                 print(violation.format_line())
     return 0 if report.ok else 1
+
+
+# =============================================================================
+# 11. `compile-rules`
+# =============================================================================
+
+
+def cmd_compile_rules(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    cc_mod = load_vesper_module("vesper_constitution_compiler", "02_kernel/constitution_compiler.py")
+
+    try:
+        if args.verify is not None:
+            src_arg: Any = None
+            if args.source is not None:
+                src_arg = Path(args.source).expanduser().resolve()
+            elif args.sample:
+                src_arg = cc_mod.default_sample_constitution()
+            vrep = cc_mod.verify_compiled_dir(args.verify, source=src_arg)
+            plain = (
+                f"Compile-Rules Verify PASS ({vrep.checked_files} files, 0 drifts)"
+                if vrep.ok
+                else f"Compile-Rules Verify FAIL ({vrep.drift_count} drifts)"
+            )
+            _emit_output(vrep.to_dict(), as_json=as_json, plain_text=plain)
+            return 0 if vrep.ok else 1
+
+        if args.source is not None:
+            src: Any = Path(args.source).expanduser().resolve()
+        elif args.sample:
+            src = cc_mod.default_sample_constitution()
+        else:
+            err = {
+                "ok": False,
+                "error": "Provide --source <constitution.json>, --sample, or --verify <compiled_dir>.",
+                "error_type": "ArgumentError",
+            }
+            _emit_output(err, as_json=as_json, plain_text=f"error: {err['error']}")
+            return 2
+
+        rep = cc_mod.compile_constitution(
+            src,
+            out_dir=args.out,
+            dry_run=bool(args.dry_run),
+        )
+        mode = "DRY-RUN" if rep.dry_run else f"WRITTEN -> {rep.out_dir}"
+        plain = (
+            f"Compile-Rules OK ({mode}): {rep.artifact_count} artifacts, "
+            f"{rep.total_bytes} B, sha={rep.constitution_sha256[:12]}"
+        )
+        _emit_output(rep.to_dict(), as_json=as_json, plain_text=plain)
+        return 0
+    except (cc_mod.ConstitutionError, json.JSONDecodeError, OSError) as exc:
+        err = {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
+        _emit_output(err, as_json=as_json, plain_text=f"error: {exc}")
+        return 1
+
+
+# =============================================================================
+# 12. `scan-cache-bench`
+# =============================================================================
+
+
+def cmd_scan_cache_bench(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    fsc_mod = load_vesper_module("vesper_fast_scan_cache", "02_kernel/fast_scan_cache.py")
+    rep = fsc_mod.benchmark(
+        n_files=int(args.files),
+        rounds=int(args.rounds),
+        verify_content_hash=not bool(args.no_content_hash),
+        min_speedup=float(args.min_speedup),
+    )
+    plain = (
+        f"Scan-Cache Bench ({rep['n_files']} files, {rep['rounds']} rounds): "
+        f"cold={rep['cold_median_ms']}ms, warm={rep['warm_median_ms']}ms, "
+        f"speedup={rep['speedup_median']}x (target>={rep['min_speedup_target']}x), "
+        f"equal={rep['output_100pct_equal']}, probes={rep['invalidation_probes_ok']}"
+    )
+    _emit_output(rep, as_json=as_json, plain_text=plain)
+    return 0 if rep["ok"] else 1
+
+
+# =============================================================================
+# 13. `event-tick`
+# =============================================================================
+
+
+def cmd_event_tick(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    ek_mod = load_vesper_module("vesper_event_kernel", "02_kernel/event_kernel.py")
+    db_path = Path(args.db).expanduser().resolve() if args.db else (state_dir / "brain.db")
+
+    with ek_mod.EventKernel(db_path) as kernel:
+        if args.hooks is not None:
+            hooks_path = Path(args.hooks).expanduser().resolve()
+            hooks_data = json.loads(hooks_path.read_text(encoding="utf-8"))
+            kernel.register_hooks_from_config(hooks_data)
+
+        if args.events_json is not None:
+            raw_spec = str(args.events_json).strip()
+            if raw_spec.startswith(("{", "[")):
+                injected = json.loads(raw_spec)
+            else:
+                injected = json.loads(Path(raw_spec).expanduser().resolve().read_text(encoding="utf-8"))
+            injected_list = injected if isinstance(injected, list) else [injected]
+            kernel.register_sensor(
+                "cli_injected",
+                callback=lambda _ts: injected_list,
+                cooldown_sec=float(args.cooldown_sec),
+                dedupe_window_sec=float(args.dedupe_window_sec),
+            )
+
+        if args.hooks is None and args.events_json is None:
+            # Built-in deterministic read-only health sensor: zero-wake when healthy.
+            def _builtin_health_sensor(_ts: float) -> List[Any]:
+                events: List[Any] = []
+                kill_active, kill_paths = _detect_kill_all(state_dir)
+                if kill_active:
+                    events.append(
+                        ek_mod.SensorEvent(
+                            sensor_id="builtin_health",
+                            kind="kill_all_flag",
+                            severity="critical",
+                            summary="KILL_ALL flag active in runtime state directory",
+                            pointer_ref=Path(kill_paths[0]).name,
+                        )
+                    )
+                else:
+                    events.append(
+                        ek_mod.SensorEvent(
+                            sensor_id="builtin_health",
+                            kind="heartbeat",
+                            severity="low",
+                            summary="Kernel health normal",
+                            pointer_ref="kernel://status",
+                        )
+                    )
+                return events
+
+            kernel.register_sensor(
+                "builtin_health",
+                callback=_builtin_health_sensor,
+                cooldown_sec=float(args.cooldown_sec),
+                dedupe_window_sec=float(args.dedupe_window_sec),
+            )
+
+        tick_res = kernel.tick(
+            now=args.now,
+            batch_window_sec=float(args.batch_window),
+            max_wake_bytes=int(args.max_wake_bytes),
+            force_flush=bool(args.force_flush),
+        )
+        payload = {
+            "ok": True,
+            "db_path": str(db_path),
+            **tick_res.to_dict(),
+            "state": kernel.get_state_summary(),
+        }
+
+    plain = (
+        f"Event-Tick: should_wake={tick_res.should_wake} "
+        f"bytes={tick_res.wake_payload_bytes}/{tick_res.max_wake_bytes} "
+        f"woken={tick_res.woken_count} pending={tick_res.pending_batch_count} "
+        f"deduped={tick_res.deduped_count}"
+    )
+    _emit_output(payload, as_json=as_json, plain_text=plain)
+    return 0
 
 
 # =============================================================================
@@ -2059,6 +2487,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_triage.add_argument("--since-hours", type=float, default=24.0, help="审计汇总时间窗口小时数（默认 24）。")
 
+    # 11. compile-rules
+    p_comp = sub.add_parser("compile-rules", help="单源 JSON 宪法编译多端极薄规则壳与身份卡，或验证 1 字节漂移。")
+    _attach_global_flags(p_comp, prefix="sub_")
+    p_comp.add_argument("--source", type=Path, default=None, help="单源 JSON 宪法文件路径。")
+    p_comp.add_argument("--sample", action="store_true", help="使用内置零隐私示例宪法。")
+    p_comp.add_argument("--out", type=Path, default=None, help="编译输出沙盒目录（非 --dry-run 时必填）。")
+    p_comp.add_argument("--dry-run", action="store_true", help="仅内存编译校验并计算 manifest，不写磁盘。")
+    p_comp.add_argument("--verify", type=Path, default=None, help="对指定已编译目录执行 1 字节漂移与未受管文件检测。")
+
+    # 12. scan-cache-bench
+    p_bench = sub.add_parser("scan-cache-bench", help="运行 SQLite WAL 内容寻址增量扫描缓存 1,000 文件压测。")
+    _attach_global_flags(p_bench, prefix="sub_")
+    p_bench.add_argument("--files", type=int, default=1000, help="合成语料文件数（默认 1000）。")
+    p_bench.add_argument("--rounds", type=int, default=5, help="冷热交错轮次（默认 5）。")
+    p_bench.add_argument("--min-speedup", type=float, default=50.0, help="最低热扫描加速比验收线（默认 50.0）。")
+    p_bench.add_argument("--no-content-hash", action="store_true", help="跳过 SHA-256 核验（默认开启防假绿强校验）。")
+
+    # 13. event-tick
+    p_tick = sub.add_parser("event-tick", help="零 LLM 空转统一事件调度内核单次脉冲（状态落入 brain.db）。")
+    _attach_global_flags(p_tick, prefix="sub_")
+    p_tick.add_argument("--db", type=Path, default=None, help="可选自定义 brain.db 路径（默认 state-dir/brain.db）。")
+    p_tick.add_argument("--hooks", type=Path, default=None, help="可选只读命令行传感器钩子 JSON 配置文件。")
+    p_tick.add_argument("--events-json", type=str, default=None, help="可选事件 JSON 文件路径或内联 JSON（用于确定性注入演练）。")
+    p_tick.add_argument("--batch-window", type=float, default=0.0, help="批量聚合时间窗口秒数（默认 0）。")
+    p_tick.add_argument("--cooldown-sec", type=float, default=0.0, help="传感器冷却窗口秒数（默认 0）。")
+    p_tick.add_argument("--dedupe-window-sec", type=float, default=300.0, help="事件指纹去重窗口秒数（默认 300）。")
+    p_tick.add_argument("--max-wake-bytes", type=int, default=500, help="唤醒负载 UTF-8 最大字节数（默认 500）。")
+    p_tick.add_argument("--force-flush", action="store_true", help="强制冲刷待聚合批次。")
+    p_tick.add_argument("--now", type=float, default=None, help="可选确定性 Unix 时间戳（秒）。")
+
     return parser
 
 
@@ -2096,11 +2554,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "doctor": cmd_doctor,
         "privacy-lint": cmd_privacy_lint,
         "triage": cmd_triage,
+        "compile-rules": cmd_compile_rules,
+        "scan-cache-bench": cmd_scan_cache_bench,
+        "event-tick": cmd_event_tick,
     }
     handler = dispatch[args.subcmd]
     try:
         state_dir = _resolve_state_dir(explicit_state_dir)
-        if args.subcmd in {"status", "init-db", "intent", "undo"}:
+        if args.subcmd in {"status", "init-db", "intent", "undo", "event-tick"}:
             if state_dir.exists() and not state_dir.is_dir():
                 raise NotADirectoryError(f"State path is not a directory: {state_dir}")
         if args.subcmd == "triage":
