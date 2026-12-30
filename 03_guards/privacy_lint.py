@@ -27,6 +27,11 @@ SKIP_DIR_NAMES: frozenset[str] = frozenset(
         ".venv",
         "venv",
         "node_modules",
+        "build",
+        "dist",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
     }
 )
 
@@ -242,7 +247,9 @@ def _iter_scannable_files(root: Path) -> Iterable[Path]:
 
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(
-            d for d in dirnames if d not in SKIP_DIR_NAMES and not d.startswith(".git")
+            d
+            for d in dirnames
+            if d not in SKIP_DIR_NAMES and not d.startswith(".git") and not d.endswith(".egg-info")
         )
         for fname in sorted(filenames):
             if fname in SKIP_FILE_NAMES or fname.startswith("._") or fname.endswith(SKIP_SUFFIXES):

@@ -15,12 +15,14 @@ Validates inside a synthetic disposable Git repository:
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from tests._loader import load_vesper_module
 
@@ -431,7 +433,7 @@ class HealArbiterBlindExamTest(unittest.TestCase):
     def test_sandbox_exec_no_network_blocks_socket_and_allows_local_arbiter(self) -> None:
         runner = adapters.MacOsSandboxExecRunner()
         if not runner.is_no_network_supported():
-            self.skipTest("macOS /usr/bin/sandbox-exec unavailable on this platform")
+            self.skipTest("macOS /usr/bin/sandbox-exec unavailable or restricted in nested sandbox")
 
         # 1. Verify sandbox-exec deterministically blocks outbound/local TCP socket creation/connect.
         net_probe = (
@@ -441,10 +443,24 @@ class HealArbiterBlindExamTest(unittest.TestCase):
         )
         res = runner.run(net_probe, cwd=self.repo_dir, timeout_sec=5.0, no_network=True)
         self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("sandbox_apply", res.stderr)
         self.assertTrue(
             "PermissionError" in res.stderr or "Operation not permitted" in res.stderr,
             msg=f"Expected sandbox-exec EPERM network denial, got stderr: {res.stderr}",
         )
+
+        # 1b. Verify hardened Seatbelt profile blocks writing inside ~/.ssh
+        ssh_dir = Path.home().resolve() / ".ssh"
+        if ssh_dir.is_dir():
+            probe_name = ".vesper_seatbelt_write_probe_should_fail"
+            probe_target = ssh_dir / probe_name
+            write_probe = (
+                f"{sys.executable} -B -c "
+                f"'from pathlib import Path; (Path.home() / \".ssh\" / \"{probe_name}\").write_text(\"x\")'"
+            )
+            w_res = runner.run(write_probe, cwd=self.repo_dir, timeout_sec=5.0, no_network=True)
+            self.assertNotEqual(w_res.returncode, 0)
+            self.assertFalse(probe_target.exists())
 
         # 2. Verify HealArbiter with sandbox_no_net=True still adopts a valid pure-local patch.
         p2 = self._build_patch_from_replacement(
@@ -474,6 +490,124 @@ class HealArbiterBlindExamTest(unittest.TestCase):
         self.assertEqual(decision.verdict, "ADOPTED")
         self.assertTrue(decision.sandbox_no_net)
         self._assert_zero_worktree_and_branch_residue()
+
+    def test_v13_sandbox_probe_caching_seatbelt_profile_default_arbiter_and_srt_adapter(self) -> None:
+        # 1. MacOsSandboxExecRunner probe caching on rc=0 and nested-sandbox rc=71
+        runner_ok = adapters.MacOsSandboxExecRunner()
+        with mock.patch.object(adapters.sys, "platform", "darwin"), mock.patch.object(
+            Path, "is_file", return_value=True
+        ), mock.patch.object(
+            adapters.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=b"", stderr=b""),
+        ) as m_run:
+            self.assertTrue(runner_ok.is_no_network_supported())
+            self.assertTrue(runner_ok.is_available())
+            self.assertEqual(m_run.call_count, 1)
+
+        runner_nested = adapters.MacOsSandboxExecRunner()
+        with mock.patch.object(adapters.sys, "platform", "darwin"), mock.patch.object(
+            Path, "is_file", return_value=True
+        ), mock.patch.object(
+            adapters.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(
+                args=[], returncode=71, stdout=b"", stderr=b"sandbox_apply: Operation not permitted"
+            ),
+        ) as m_run2:
+            self.assertFalse(runner_nested.is_no_network_supported())
+            self.assertFalse(runner_nested.is_available())
+            self.assertEqual(m_run2.call_count, 1)
+
+        # 2. Seatbelt profile generation escapes special characters and denies sensitive paths
+        with mock.patch.object(Path, "home", return_value=Path('/tmp/vesper"home\\test')):
+            prof = runner_ok.effective_profile()
+        self.assertIn("(deny network*)", prof)
+        self.assertIn('deny file-write*', prof)
+        self.assertIn('.ssh")', prof)
+        self.assertIn('.aws")', prof)
+        self.assertIn('.gnupg")', prof)
+        self.assertIn('.kube")', prof)
+        self.assertIn('.netrc")', prof)
+        self.assertIn('\\"', prof)
+        self.assertIn("\\\\", prof)
+
+        # 3. HealArbiter default sandbox_no_net=None auto-detection and fail-closed on explicit True
+        class _FakeRunner(adapters.SandboxRunnerAdapter):
+            def __init__(self, supported: bool) -> None:
+                self._supported = supported
+
+            def is_no_network_supported(self) -> bool:
+                return self._supported
+
+            def run(self, cmd, cwd, timeout_sec=30.0, no_network=False, env=None):
+                return adapters.CommandResult(returncode=0, stdout="", stderr="", duration_sec=0.001)
+
+        arb_auto_on = heal_arbiter.HealArbiter(self.repo_dir, sandbox_no_net=None, runner_adapter=_FakeRunner(True))
+        self.assertTrue(arb_auto_on.sandbox_no_net)
+        arb_auto_off = heal_arbiter.HealArbiter(self.repo_dir, sandbox_no_net=None, runner_adapter=_FakeRunner(False))
+        self.assertFalse(arb_auto_off.sandbox_no_net)
+        arb_exempt = heal_arbiter.HealArbiter(self.repo_dir, sandbox_no_net=False, runner_adapter=_FakeRunner(True))
+        self.assertFalse(arb_exempt.sandbox_no_net)
+        with self.assertRaises(RuntimeError):
+            heal_arbiter.HealArbiter(self.repo_dir, sandbox_no_net=True, runner_adapter=_FakeRunner(False))
+
+        # 4. SrtSandboxRunnerAdapter: missing srt -> fail-closed OR fallback_runner; fake srt -> arg passthrough & killpg timeout
+        srt_missing = adapters.SrtSandboxRunnerAdapter(srt_binary="nonexistent_srt_binary_vesper_test")
+        self.assertFalse(srt_missing.is_available())
+        with self.assertRaises(RuntimeError):
+            srt_missing.run(["echo", "hi"], cwd=self.repo_dir)
+
+        fallback_calls = []
+
+        class _CaptureFallback(adapters.SandboxRunnerAdapter):
+            def is_no_network_supported(self) -> bool:
+                return True
+
+            def run(self, cmd, cwd, timeout_sec=30.0, no_network=False, env=None):
+                fallback_calls.append((cmd, no_network))
+                return adapters.CommandResult(returncode=0, stdout="fallback-ok", stderr="", duration_sec=0.001)
+
+        srt_with_fb = adapters.SrtSandboxRunnerAdapter(
+            srt_binary="nonexistent_srt_binary_vesper_test",
+            fallback_runner=_CaptureFallback(),
+        )
+        fb_res = srt_with_fb.run(["echo", "hi"], cwd=self.repo_dir, no_network=True)
+        self.assertEqual(fb_res.stdout, "fallback-ok")
+        self.assertEqual(fallback_calls, [(["echo", "hi"], True)])
+
+        # Executable fake `srt` binary in temp dir
+        fake_srt = self._tmp_root / "fake_srt"
+        fake_settings = self._tmp_root / "srt_settings.json"
+        fake_settings.write_text('{"network": false}\n', encoding="utf-8")
+        fake_srt.write_text(
+            f"#!{sys.executable}\n"
+            "import json, subprocess, sys\n"
+            "argv = sys.argv[1:]\n"
+            "sep = argv.index('--')\n"
+            "srt_flags = argv[:sep]\n"
+            "inner = argv[sep + 1:]\n"
+            "if inner == ['--sleep-test']:\n"
+            "    import time; time.sleep(10)\n"
+            "print(json.dumps({'srt_flags': srt_flags, 'inner': inner}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_srt, 0o755)
+        srt_live = adapters.SrtSandboxRunnerAdapter(srt_binary=str(fake_srt), settings_path=fake_settings)
+        self.assertTrue(srt_live.is_available())
+        self.assertTrue(srt_live.is_no_network_supported())
+        live_res = srt_live.run(["echo", "hello"], cwd=self.repo_dir, no_network=True, timeout_sec=5.0)
+        self.assertEqual(live_res.returncode, 0, msg=live_res.stderr)
+        import json as _json
+        parsed_srt = _json.loads(live_res.stdout)
+        self.assertIn("--no-network", parsed_srt["srt_flags"])
+        self.assertIn("--settings", parsed_srt["srt_flags"])
+        self.assertEqual(parsed_srt["inner"], ["echo", "hello"])
+
+        # Timeout SIGKILL enforcement
+        to_res = srt_live.run(["--sleep-test"], cwd=self.repo_dir, timeout_sec=0.25)
+        self.assertTrue(to_res.timed_out)
+        self.assertEqual(to_res.returncode, 124)
 
     def test_missing_patch_dropped_and_broken_regression_rejected(self) -> None:
         arbiter = heal_arbiter.HealArbiter(repo_dir=self.repo_dir, sandbox_no_net=False)

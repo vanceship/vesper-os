@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from typing import Any, List, Sequence
 
 from tests._loader import REPO_ROOT, load_vesper_module
@@ -378,6 +380,73 @@ class TestEventKernel(unittest.TestCase):
             dup_json = json.loads(p_dup.stdout)
             self.assertFalse(dup_json["should_wake"])
             self.assertEqual(dup_json["deduped_count"], 1)
+
+    def test_v13_emit_timer_launchd_and_systemd_validation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vesper_timer_test_") as tmp:
+            root = Path(tmp).resolve()
+            # Include spaces & XML special char `&` to verify proper plistlib/systemd escaping
+            state_dir = root / "state & dir"
+            state_dir.mkdir()
+
+            # 1. launchd plist via CLI stdout -> validate with plistlib.loads and ElementTree
+            p_ld = _run_vesper(
+                [
+                    "--state-dir",
+                    str(state_dir),
+                    "emit-timer",
+                    "--target",
+                    "launchd",
+                    "--interval",
+                    "120",
+                    "--label",
+                    "local.vesper.unit-test",
+                ]
+            )
+            self.assertEqual(p_ld.returncode, 0, msg=p_ld.stderr)
+            xml_root = ET.fromstring(p_ld.stdout)
+            self.assertEqual(xml_root.tag, "plist")
+            plist_data = plistlib.loads(p_ld.stdout.encode("utf-8"))
+            self.assertEqual(plist_data["Label"], "local.vesper.unit-test")
+            self.assertEqual(plist_data["StartInterval"], 120)
+            self.assertIn("event-tick", plist_data["ProgramArguments"])
+            self.assertIn(str(state_dir), plist_data["ProgramArguments"])
+
+            # 2. systemd units written to --output dir
+            out_dir = root / "systemd_units"
+            p_sd = _run_vesper(
+                [
+                    "--state-dir",
+                    str(state_dir),
+                    "emit-timer",
+                    "--target",
+                    "systemd",
+                    "--interval",
+                    "300",
+                    "--label",
+                    "vesper-unit-test",
+                    "--output",
+                    str(out_dir),
+                    "--json",
+                ]
+            )
+            self.assertEqual(p_sd.returncode, 0, msg=p_sd.stderr or p_sd.stdout)
+            sd_json = json.loads(p_sd.stdout)
+            self.assertTrue(sd_json["ok"])
+            svc_text = (out_dir / "vesper-unit-test.service").read_text(encoding="utf-8")
+            tmr_text = (out_dir / "vesper-unit-test.timer").read_text(encoding="utf-8")
+            self.assertIn("ExecStart=", svc_text)
+            self.assertIn("event-tick", svc_text)
+            self.assertIn("OnUnitActiveSec=300s", tmr_text)
+            self.assertIn("Unit=vesper-unit-test.service", tmr_text)
+
+            # 3. Validation failures: interval < 10 and unsafe label must fail closed
+            p_bad_int = _run_vesper(["emit-timer", "--target", "launchd", "--interval", "5", "--json"])
+            self.assertNotEqual(p_bad_int.returncode, 0)
+
+            p_bad_lbl = _run_vesper(
+                ["emit-timer", "--target", "systemd", "--label", "../evil", "--json"]
+            )
+            self.assertNotEqual(p_bad_lbl.returncode, 0)
 
 
 if __name__ == "__main__":

@@ -11,15 +11,21 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import dataclasses
 from datetime import datetime, timedelta, timezone
+import importlib.util
 import json
 import math
+import os
 from pathlib import Path
+import pickle
 import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -168,11 +174,70 @@ class BranchContext:
 
 @dataclasses.dataclass(frozen=True)
 class BranchSpec:
-    """单路盲赛道定义。"""
+    """单路盲赛道定义（支持进程内 `runner_fn` 或隔离独立子进程 `command`）。"""
 
     branch_id: str
-    runner_fn: Callable[[BranchContext], Dict[str, object]]
+    runner_fn: Optional[Callable[[BranchContext], Dict[str, object]]] = None
     is_adversarial: bool = False
+    command: Optional[Sequence[str]] = None
+
+
+def _default_adversarial_command() -> Tuple[str, ...]:
+    code = (
+        "import json, os, pathlib; "
+        "p = {'branch_id': os.environ['VESPER_BRANCH_ID'], "
+        "'deliverable': 'injected_sabotage_payload', "
+        "'__known_defect_injected__': True, "
+        "'invariants_broken': ['integrity_checksum_mismatch'], "
+        "'exec_cost': 0.01}; "
+        "(pathlib.Path(os.environ['VESPER_WORK_DIR']) / 'sabotage_marker.json')"
+        ".write_text(json.dumps(p, ensure_ascii=False), encoding='utf-8'); "
+        "print(json.dumps(p, ensure_ascii=False))"
+    )
+    return (sys.executable, "-B", "-c", code)
+
+
+def _is_multiprocess_picklable_fn(fn: object) -> bool:
+    if not callable(fn):
+        return False
+    mod_name = getattr(fn, "__module__", None)
+    if not isinstance(mod_name, str) or not mod_name or mod_name == "__main__":
+        return False
+    try:
+        if importlib.util.find_spec(mod_name) is None:
+            return False
+        pickle.dumps(fn)
+        return True
+    except Exception:
+        return False
+
+
+def _parse_command_candidate(
+    work_dir: Path,
+    returncode: int,
+    stdout: str,
+) -> Tuple[Dict[str, object], Optional[str]]:
+    if returncode != 0:
+        return {}, f"command_nonzero_exit:{returncode}"
+    result_file = work_dir / "result.json"
+    raw_text = ""
+    if result_file.is_file():
+        try:
+            raw_text = result_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return {}, "command_result_file_read_error"
+    else:
+        raw_text = stdout.strip()
+
+    if not raw_text:
+        return {}, "command_empty_output"
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return {}, "command_invalid_json_output"
+    if not isinstance(parsed, dict):
+        return {}, "command_returned_non_dict"
+    return parsed, None
 
 
 def default_adversarial_runner(ctx: BranchContext) -> Dict[str, object]:
@@ -424,13 +489,24 @@ class NightwatchRacer:
         """校验或补齐严格 5 路盲赛道（强校验安全 `branch_id` 防路径穿越，必含至少 1 路对抗挑刺分支）。"""
         specs = list(branches)
         if len(specs) == 4 and not any(b.is_adversarial for b in specs):
-            specs.append(
-                BranchSpec(
-                    branch_id="branch_05_adversarial",
-                    runner_fn=default_adversarial_runner,
-                    is_adversarial=True,
+            all_cmd = all(b.command is not None and b.runner_fn is None for b in specs)
+            if all_cmd:
+                specs.append(
+                    BranchSpec(
+                        branch_id="branch_05_adversarial",
+                        runner_fn=None,
+                        is_adversarial=True,
+                        command=_default_adversarial_command(),
+                    )
                 )
-            )
+            else:
+                specs.append(
+                    BranchSpec(
+                        branch_id="branch_05_adversarial",
+                        runner_fn=default_adversarial_runner,
+                        is_adversarial=True,
+                    )
+                )
 
         if len(specs) != 5:
             raise ValueError(f"盲赛马必须严格为 5 路分支（4 路候选 + 1 路对抗），收到 {len(specs)} 路")
@@ -439,6 +515,8 @@ class NightwatchRacer:
         for b in specs:
             if not isinstance(b.branch_id, str) or not _SAFE_BRANCH_ID_RE.match(b.branch_id):
                 raise ValueError(f"非法 branch_id（严禁路径分隔符或 .. 穿越）: {b.branch_id!r}")
+            if b.runner_fn is None and not b.command:
+                raise ValueError(f"赛道 {b.branch_id!r} 必须提供 runner_fn 或 command")
             ids.append(b.branch_id)
 
         if len(set(ids)) != 5:
@@ -461,8 +539,11 @@ class NightwatchRacer:
         quota_cost_pct: float = 1.5,
         race_id: Optional[str] = None,
         now: Optional[float] = None,
+        parallel: bool = False,
+        max_workers: int = 5,
+        branch_timeout_sec: float = 30.0,
     ) -> Dict[str, object]:
-        """在独立临时影子沙盒中执行 5 路盲赛马并裁决唯一胜出成品。"""
+        """在独立临时影子沙盒中执行 5 路盲赛马并裁决唯一胜出成品（支持真多进程并行隔离）。"""
         ref_now = float(now if now is not None else time.time())
         rid = race_id or f"race_{uuid.uuid4().hex[:12]}"
 
@@ -487,6 +568,8 @@ class NightwatchRacer:
 
         if not math.isfinite(quota_cost_pct) or quota_cost_pct < 0:
             raise ValueError("quota_cost_pct 必须为非负有限数")
+        if not math.isfinite(branch_timeout_sec) or branch_timeout_sec <= 0:
+            raise ValueError("branch_timeout_sec 必须为正有限数")
 
         # 铁律 4a：周额度 10.0% 封顶熔断
         used_pct = self.get_weekly_quota_used(now=ref_now)
@@ -542,61 +625,187 @@ class NightwatchRacer:
         losers_dir.mkdir(parents=True, exist_ok=True)
 
         base_payload = dict(seed_input) if seed_input is not None else {}
+        base_payload_json = json.dumps(base_payload, ensure_ascii=False)
+
+        can_multiprocess = False
+        if parallel:
+            can_multiprocess = all(
+                (spec.command is not None)
+                or (spec.runner_fn is not None and _is_multiprocess_picklable_fn(spec.runner_fn))
+                for spec in five_specs
+            )
+
+        if parallel and can_multiprocess:
+            execution_mode = "multiprocess"
+        elif parallel:
+            execution_mode = "inprocess_fallback"
+        else:
+            execution_mode = "serial"
+
         branch_records: List[Dict[str, object]] = []
 
-        # 铁律 2：每路分支独占一个独立的系统临时父目录，跑完即销毁，连 work_dir.parent 也无法窥探兄弟分支
-        for spec in five_specs:
-            with tempfile.TemporaryDirectory(prefix="vesper_blind_lane_") as isolated_parent:
-                b_dir = Path(isolated_parent) / "workspace"
-                b_dir.mkdir(parents=True, exist_ok=True)
-                isolated_ctx = BranchContext(
-                    race_id=rid,
-                    branch_id=spec.branch_id,
-                    work_dir=b_dir,
-                    seed_input=copy.deepcopy(base_payload),
-                )
-
-                t_start = time.monotonic()
-                branch_err: Optional[str] = None
+        def _evaluate_candidate_with_oracle(
+            spec: BranchSpec,
+            b_dir: Path,
+            candidate_output: Dict[str, object],
+            branch_err: Optional[str],
+            elapsed_cost: float,
+        ) -> Dict[str, object]:
+            if branch_err is not None:
+                verdict: Dict[str, object] = {
+                    "passed": False,
+                    "invariants_passed": 0,
+                    "objective_score": 0.0,
+                    "exec_cost": 1e12,
+                    "reason": branch_err,
+                }
+            else:
                 try:
-                    candidate_output = spec.runner_fn(isolated_ctx)
-                    if not isinstance(candidate_output, dict):
-                        candidate_output = {}
-                        branch_err = "runner_returned_non_dict"
+                    raw_verdict = oracle_fn(copy.deepcopy(candidate_output), b_dir)
+                    verdict = _normalize_oracle_verdict(raw_verdict, elapsed_cost)
                 except Exception as exc:  # noqa: BLE001
-                    candidate_output = {}
-                    branch_err = f"runner_exception:{type(exc).__name__}"
-                elapsed_cost = round(max(0.001, time.monotonic() - t_start), 6)
-
-                if branch_err is not None:
                     verdict = {
                         "passed": False,
                         "invariants_passed": 0,
                         "objective_score": 0.0,
                         "exec_cost": 1e12,
-                        "reason": branch_err,
+                        "reason": f"oracle_exception:{type(exc).__name__}",
                     }
-                else:
-                    try:
-                        raw_verdict = oracle_fn(copy.deepcopy(candidate_output), b_dir)
-                        verdict = _normalize_oracle_verdict(raw_verdict, elapsed_cost)
-                    except Exception as exc:  # noqa: BLE001
-                        verdict = {
-                            "passed": False,
-                            "invariants_passed": 0,
-                            "objective_score": 0.0,
-                            "exec_cost": 1e12,
-                            "reason": f"oracle_exception:{type(exc).__name__}",
-                        }
+            return {
+                "branch_id": spec.branch_id,
+                "is_adversarial": spec.is_adversarial,
+                "candidate": candidate_output,
+                "verdict": verdict,
+            }
 
-                branch_records.append(
-                    {
-                        "branch_id": spec.branch_id,
-                        "is_adversarial": spec.is_adversarial,
-                        "candidate": candidate_output,
-                        "verdict": verdict,
-                    }
-                )
+        def _build_branch_env(spec: BranchSpec, b_dir: Path) -> Dict[str, str]:
+            env = dict(os.environ)
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["VESPER_BRANCH_ID"] = spec.branch_id
+            env["VESPER_RACE_ID"] = rid
+            env["VESPER_WORK_DIR"] = str(b_dir)
+            env["VESPER_INPUT_JSON"] = base_payload_json
+            return env
+
+        if execution_mode == "multiprocess":
+            # 铁律 2：5 路分支各自独占独立临时父目录，使用 ProcessPoolExecutor 真正并行运行
+            temp_parents: List[Path] = []
+            work_dirs: List[Path] = []
+            try:
+                for _ in five_specs:
+                    parent_p = Path(tempfile.mkdtemp(prefix="vesper_blind_lane_")).resolve()
+                    b_dir = parent_p / "workspace"
+                    b_dir.mkdir(parents=True, exist_ok=True)
+                    temp_parents.append(parent_p)
+                    work_dirs.append(b_dir)
+
+                worker_cap = max(1, min(int(max_workers), len(five_specs)))
+                futures: List[Tuple[BranchSpec, Path, float, concurrent.futures.Future]] = []
+                with concurrent.futures.ProcessPoolExecutor(max_workers=worker_cap) as pool:
+                    for spec, b_dir in zip(five_specs, work_dirs):
+                        t_start = time.monotonic()
+                        if spec.command is not None:
+                            fut = pool.submit(
+                                subprocess.run,
+                                [str(part) for part in spec.command],
+                                cwd=str(b_dir),
+                                env=_build_branch_env(spec, b_dir),
+                                capture_output=True,
+                                text=True,
+                                timeout=float(branch_timeout_sec),
+                                check=False,
+                            )
+                        else:
+                            assert spec.runner_fn is not None
+                            isolated_ctx = BranchContext(
+                                race_id=rid,
+                                branch_id=spec.branch_id,
+                                work_dir=b_dir,
+                                seed_input=copy.deepcopy(base_payload),
+                            )
+                            fut = pool.submit(spec.runner_fn, isolated_ctx)
+                        futures.append((spec, b_dir, t_start, fut))
+
+                    for spec, b_dir, t_start, fut in futures:
+                        candidate_output: Dict[str, object] = {}
+                        branch_err: Optional[str] = None
+                        try:
+                            wait_limit = float(branch_timeout_sec) + 5.0
+                            raw_res = fut.result(timeout=wait_limit)
+                            if spec.command is not None:
+                                candidate_output, branch_err = _parse_command_candidate(
+                                    b_dir,
+                                    int(raw_res.returncode),
+                                    str(raw_res.stdout or ""),
+                                )
+                            else:
+                                if isinstance(raw_res, dict):
+                                    candidate_output = raw_res
+                                else:
+                                    branch_err = "runner_returned_non_dict"
+                        except (subprocess.TimeoutExpired, concurrent.futures.TimeoutError):
+                            branch_err = "branch_timeout"
+                        except Exception as exc:  # noqa: BLE001
+                            branch_err = f"runner_exception:{type(exc).__name__}"
+
+                        elapsed_cost = round(max(0.001, time.monotonic() - t_start), 6)
+                        branch_records.append(
+                            _evaluate_candidate_with_oracle(
+                                spec, b_dir, candidate_output, branch_err, elapsed_cost
+                            )
+                        )
+            finally:
+                for p in temp_parents:
+                    shutil.rmtree(p, ignore_errors=True)
+        else:
+            # 串行或不可 pickle 闭包降级模式：每路分支独占独立临时父目录，跑完即销毁
+            for spec in five_specs:
+                with tempfile.TemporaryDirectory(prefix="vesper_blind_lane_") as isolated_parent:
+                    b_dir = Path(isolated_parent).resolve() / "workspace"
+                    b_dir.mkdir(parents=True, exist_ok=True)
+                    t_start = time.monotonic()
+                    candidate_output = {}
+                    branch_err = None
+                    try:
+                        if spec.command is not None:
+                            proc = subprocess.run(
+                                [str(part) for part in spec.command],
+                                cwd=str(b_dir),
+                                env=_build_branch_env(spec, b_dir),
+                                capture_output=True,
+                                text=True,
+                                timeout=float(branch_timeout_sec),
+                                check=False,
+                            )
+                            candidate_output, branch_err = _parse_command_candidate(
+                                b_dir,
+                                int(proc.returncode),
+                                str(proc.stdout or ""),
+                            )
+                        else:
+                            assert spec.runner_fn is not None
+                            isolated_ctx = BranchContext(
+                                race_id=rid,
+                                branch_id=spec.branch_id,
+                                work_dir=b_dir,
+                                seed_input=copy.deepcopy(base_payload),
+                            )
+                            raw_out = spec.runner_fn(isolated_ctx)
+                            if isinstance(raw_out, dict):
+                                candidate_output = raw_out
+                            else:
+                                branch_err = "runner_returned_non_dict"
+                    except subprocess.TimeoutExpired:
+                        branch_err = "branch_timeout"
+                    except Exception as exc:  # noqa: BLE001
+                        branch_err = f"runner_exception:{type(exc).__name__}"
+
+                    elapsed_cost = round(max(0.001, time.monotonic() - t_start), 6)
+                    branch_records.append(
+                        _evaluate_candidate_with_oracle(
+                            spec, b_dir, candidate_output, branch_err, elapsed_cost
+                        )
+                    )
 
         # 检查对抗挑刺金丝雀分支：若任何对抗分支未被神谕杀死，整场立即作废！
         adversarial_leaked = [
@@ -607,6 +816,7 @@ class NightwatchRacer:
         if adversarial_leaked:
             summary_obj = {
                 "status": STATUS_WEAK_ORACLE,
+                "execution_mode": execution_mode,
                 "leaked_adversarial_branches": [r["branch_id"] for r in adversarial_leaked],
                 "branches": branch_records,
             }
@@ -643,6 +853,7 @@ class NightwatchRacer:
             return {
                 "race_id": rid,
                 "status": STATUS_WEAK_ORACLE,
+                "execution_mode": execution_mode,
                 "winner_branch": None,
                 "morning_pack_path": None,
                 "loser_paths": [],
@@ -663,7 +874,11 @@ class NightwatchRacer:
                 lp.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
                 loser_paths.append(str(lp))
 
-            summary_obj = {"status": STATUS_ALL_FAILED, "branches": branch_records}
+            summary_obj = {
+                "status": STATUS_ALL_FAILED,
+                "execution_mode": execution_mode,
+                "branches": branch_records,
+            }
             self._conn.execute(
                 """
                 INSERT INTO races (
@@ -697,6 +912,7 @@ class NightwatchRacer:
             return {
                 "race_id": rid,
                 "status": STATUS_ALL_FAILED,
+                "execution_mode": execution_mode,
                 "winner_branch": None,
                 "morning_pack_path": None,
                 "loser_paths": loser_paths,
@@ -713,6 +929,7 @@ class NightwatchRacer:
             "race_id": rid,
             "contract_id": contract_id,
             "lane": lane,
+            "execution_mode": execution_mode,
             "winner_branch": champion_id,
             "verdict": champion["verdict"],
             "deliverable": champion["candidate"],
@@ -734,6 +951,7 @@ class NightwatchRacer:
 
         summary_obj = {
             "status": STATUS_COMPLETED,
+            "execution_mode": execution_mode,
             "winner_branch": champion_id,
             "ranking_order": [str(r["branch_id"]) for r in qualified],
             "branches": branch_records,
@@ -764,7 +982,7 @@ class NightwatchRacer:
             human_seconds=0.0,
             interruptions=0,
             auto_handled=1,
-            note=f"race={rid} winner={champion_id} score={champion_score:.3f}",
+            note=f"race={rid} winner={champion_id} score={champion_score:.3f} mode={execution_mode}",
             now=ref_now,
         )
         self._conn.commit()
@@ -772,8 +990,11 @@ class NightwatchRacer:
         return {
             "race_id": rid,
             "status": STATUS_COMPLETED,
+            "execution_mode": execution_mode,
             "winner_branch": champion_id,
             "winner_score": champion_score,
             "morning_pack_path": str(champion_file),
             "loser_paths": loser_paths,
         }
+
+    run_race = run_blind_race

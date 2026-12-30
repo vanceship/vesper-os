@@ -22,6 +22,8 @@ import hashlib
 import importlib.util
 import json
 import math
+import plistlib
+import re
 import selectors
 from pathlib import Path
 import sqlite3
@@ -815,6 +817,123 @@ class EventKernel:
             "pending_batch_items": pending_batch,
             "flushed_batch_items": flushed_batch,
         }
+
+
+_TIMER_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _validate_timer_params(label: str, interval_sec: int) -> Tuple[str, int]:
+    if not isinstance(label, str) or not _TIMER_LABEL_RE.match(label):
+        raise ValueError(f"Timer label must match [A-Za-z0-9._-]+, got {label!r}")
+    if isinstance(interval_sec, bool) or not isinstance(interval_sec, int) or interval_sec < 10:
+        raise ValueError(f"Timer interval must be an integer >= 10 seconds, got {interval_sec!r}")
+    return label, interval_sec
+
+
+def _systemd_quote_arg(arg: str) -> str:
+    """Safely quote an individual argument for systemd ExecStart."""
+    if not arg or any(ch.isspace() or ch in ('"', "'", "\\", "$", "%", ";") for ch in arg):
+        escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+        return f'"{escaped}"'
+    return arg
+
+
+def render_launchd_plist(
+    *,
+    label: str = "local.vesper.event-tick",
+    interval_sec: int = 300,
+    state_dir: Union[str, Path],
+    python_executable: Optional[str] = None,
+    vesper_script: Optional[Union[str, Path]] = None,
+) -> str:
+    """Render a valid macOS launchd `.plist` XML document using stdlib `plistlib.dumps`."""
+    clean_label, clean_interval = _validate_timer_params(label, interval_sec)
+    py_bin = str(python_executable or sys.executable)
+    script_path = (
+        Path(vesper_script).expanduser().resolve()
+        if vesper_script is not None
+        else (Path(__file__).resolve().parents[1] / "vesper.py").resolve()
+    )
+    state_path = Path(state_dir).expanduser().resolve()
+
+    plist_obj: Dict[str, Any] = {
+        "Label": clean_label,
+        "ProgramArguments": [
+            py_bin,
+            "-B",
+            str(script_path),
+            "--state-dir",
+            str(state_path),
+            "event-tick",
+            "--json",
+        ],
+        "EnvironmentVariables": {
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+        "StartInterval": clean_interval,
+        "RunAtLoad": False,
+    }
+    return plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML, sort_keys=True).decode("utf-8")
+
+
+def render_systemd_units(
+    *,
+    label: str = "vesper-event-tick",
+    interval_sec: int = 300,
+    state_dir: Union[str, Path],
+    python_executable: Optional[str] = None,
+    vesper_script: Optional[Union[str, Path]] = None,
+) -> Dict[str, str]:
+    """Render systemd `.service` and `.timer` unit files with safely quoted ExecStart."""
+    clean_label, clean_interval = _validate_timer_params(label, interval_sec)
+    py_bin = str(python_executable or sys.executable)
+    script_path = (
+        Path(vesper_script).expanduser().resolve()
+        if vesper_script is not None
+        else (Path(__file__).resolve().parents[1] / "vesper.py").resolve()
+    )
+    state_path = Path(state_dir).expanduser().resolve()
+
+    exec_args = [
+        py_bin,
+        "-B",
+        str(script_path),
+        "--state-dir",
+        str(state_path),
+        "event-tick",
+        "--json",
+    ]
+    exec_start = " ".join(_systemd_quote_arg(a) for a in exec_args)
+
+    service_unit = (
+        "[Unit]\n"
+        f"Description=VesperOS Zero-LLM-Idle Event Kernel Tick ({clean_label})\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "Environment=PYTHONDONTWRITEBYTECODE=1\n"
+        f"ExecStart={exec_start}\n"
+    )
+    timer_unit = (
+        "[Unit]\n"
+        f"Description=VesperOS Event Kernel Timer ({clean_label})\n"
+        "\n"
+        "[Timer]\n"
+        "OnBootSec=60s\n"
+        f"OnUnitActiveSec={clean_interval}s\n"
+        "Persistent=true\n"
+        f"Unit={clean_label}.service\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+    return {
+        "label": clean_label,
+        "service_filename": f"{clean_label}.service",
+        "timer_filename": f"{clean_label}.timer",
+        "service": service_unit,
+        "timer": timer_unit,
+    }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

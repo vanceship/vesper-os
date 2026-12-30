@@ -35,6 +35,29 @@
       "default": false,
       "description": "Emergency stop flag; when true, every authorization request is immediately rejected."
     },
+    "sig_alg": {
+      "type": "string",
+      "enum": [
+        "hmac-sha256",
+        "ssh-ed25519"
+      ],
+      "description": "Cryptographic signature algorithm required for G6 protected-path unlock envelopes."
+    },
+    "key_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Identifier or principal name of the signing key."
+    },
+    "signature": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Hex or Base64 cryptographic signature over canonical JSON excluding the signature field."
+    },
+    "nonce": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Non-empty random nonce binding the signed envelope against replay."
+    },
     "grants": {
       "type": "array",
       "minItems": 1,

@@ -111,8 +111,14 @@ ALLOWED_ENVELOPE_TOP_KEYS: frozenset[str] = frozenset(
         "expires_at",
         "kill_all",
         "grants",
+        "sig_alg",
+        "key_id",
+        "signature",
+        "nonce",
     }
 )
+
+SUPPORTED_SIG_ALGS: frozenset[str] = frozenset({"hmac-sha256", "ssh-ed25519"})
 
 _SHA256_RE_CHARS = frozenset("0123456789abcdef")
 
@@ -398,7 +404,7 @@ class UndoJournal:
             and self.vcs_adapter is not None
             and self.repo_dir is not None
         ):
-            vcs_checkpoint_verified = self.vcs_adapter.restore_checkpoint(
+            vcs_checkpoint_verified = self.vcs_adapter.verify_checkpoint(
                 self.repo_dir,
                 checkpoint,
             )
@@ -580,6 +586,19 @@ class MandateEnvelope:
             self._schema_error = "'kill_all' must be a boolean"
             return
         self._envelope_kill_all = raw_kill
+
+        # Optional cryptographic metadata fields (required by redline_guard G6 unlock path).
+        if "sig_alg" in data:
+            sig_alg = data.get("sig_alg")
+            if not isinstance(sig_alg, str) or sig_alg not in SUPPORTED_SIG_ALGS:
+                self._schema_error = f"'sig_alg' must be one of {sorted(SUPPORTED_SIG_ALGS)}"
+                return
+        for sig_field in ("key_id", "signature", "nonce"):
+            if sig_field in data:
+                val = data.get(sig_field)
+                if not isinstance(val, str) or not val.strip():
+                    self._schema_error = f"'{sig_field}' must be a non-empty string"
+                    return
 
         raw_grants = data.get("grants")
         if not isinstance(raw_grants, list) or len(raw_grants) == 0:

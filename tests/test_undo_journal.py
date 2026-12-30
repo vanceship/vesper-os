@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import random
 import shutil
+import subprocess
 import tempfile
 import time
 from typing import Callable, List, Tuple
@@ -106,15 +107,15 @@ class UndoJournalStressTest(unittest.TestCase):
             def __init__(self) -> None:
                 super().__init__()
                 self.recorded: List[str] = []
-                self.restored: List[str] = []
+                self.verified: List[str] = []
 
             def record_checkpoint(self, repo_dir: Path, label: str) -> str:
                 token = f"git:deadbeef:{label}"
                 self.recorded.append(token)
                 return token
 
-            def restore_checkpoint(self, repo_dir: Path, checkpoint_id: str) -> bool:
-                self.restored.append(checkpoint_id)
+            def verify_checkpoint(self, repo_dir: Path, checkpoint_id: str) -> bool:
+                self.verified.append(checkpoint_id)
                 return True
 
         vcs = DummyVcsAdapter()
@@ -132,7 +133,54 @@ class UndoJournalStressTest(unittest.TestCase):
         res = journal.restore(snap["action_id"], force=True, now=500.0)
         self.assertTrue(res["forced"])
         self.assertTrue(res["vcs_checkpoint_verified"])
+        self.assertEqual(vcs.verified, [snap["vcs_checkpoint"]])
         self.assertEqual(doc.read_bytes(), b"v1-original")
+
+    def test_git_vcs_adapter_verify_and_real_restore_checkpoint(self) -> None:
+        repo = self._tmp_root / "git_ckpt_repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+        subprocess.run(["git", "config", "user.name", "vesper-test"], cwd=str(repo), check=True)
+        subprocess.run(["git", "config", "user.email", "test@vesper-os.local"], cwd=str(repo), check=True)
+
+        f_a = repo / "a.txt"
+        f_b = repo / "b.txt"
+        f_a.write_text("a-v1\n", encoding="utf-8")
+        f_b.write_text("b-v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "a.txt", "b.txt"], cwd=str(repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "v1"], cwd=str(repo), check=True)
+
+        vcs = adapters_mod.GitVcsUndoAdapter()
+        ckpt = vcs.record_checkpoint(repo, "snap_v1")
+        self.assertIsNotNone(ckpt)
+        assert ckpt is not None
+
+        # Mutate both files
+        f_a.write_text("a-v2\n", encoding="utf-8")
+        f_b.write_text("b-v2\n", encoding="utf-8")
+
+        # 1. verify_checkpoint is strictly read-only
+        self.assertTrue(vcs.verify_checkpoint(repo, ckpt))
+        self.assertEqual(f_a.read_text(encoding="utf-8"), "a-v2\n")
+        self.assertEqual(f_b.read_text(encoding="utf-8"), "b-v2\n")
+
+        # 2. restore_checkpoint without paths and without force fails closed
+        self.assertFalse(vcs.restore_checkpoint(repo, ckpt))
+        self.assertEqual(f_a.read_text(encoding="utf-8"), "a-v2\n")
+
+        # 3. restore_checkpoint rejects traversal paths
+        self.assertFalse(vcs.restore_checkpoint(repo, ckpt, paths=["../outside.txt"]))
+
+        # 4. restore_checkpoint with whitelisted paths restores ONLY a.txt, keeping b.txt intact
+        self.assertTrue(vcs.restore_checkpoint(repo, ckpt, paths=["a.txt"]))
+        self.assertEqual(f_a.read_text(encoding="utf-8"), "a-v1\n")
+        self.assertEqual(f_b.read_text(encoding="utf-8"), "b-v2\n")
+
+        # 5. restore_checkpoint with force=True performs real `git reset --hard`
+        f_a.write_text("a-v3\n", encoding="utf-8")
+        self.assertTrue(vcs.restore_checkpoint(repo, ckpt, force=True))
+        self.assertEqual(f_a.read_text(encoding="utf-8"), "a-v1\n")
+        self.assertEqual(f_b.read_text(encoding="utf-8"), "b-v1\n")
 
     def test_expire_hard_assertion_aborts_if_manifest_points_outside_journal(self) -> None:
         journal = undo_mod.UndoJournal(self.journal_dir)
@@ -212,6 +260,30 @@ class MandateEnvelopeAdversarialTest(unittest.TestCase):
         decision = env.authorize("write_file", "docs/report.md", payload, now=1200.0)
         self.assertTrue(decision.allowed, msg=decision.to_dict())
         self.assertEqual(decision.error_code, "OK")
+
+        # Signed envelope fields from v1.3 schema remain accepted by MandateEnvelope
+        signed_env_dict = {
+            **self._make_valid_envelope_dict(payload=payload),
+            "sig_alg": "hmac-sha256",
+            "key_id": "human-ops",
+            "nonce": "nonce-abc-123",
+            "signature": "0" * 64,
+        }
+        signed_env = undo_mod.MandateEnvelope(
+            signed_env_dict,
+            workspace_root=self.workspace_dir,
+            kill_flag_path=self.kill_flag,
+        )
+        self.assertTrue(signed_env.authorize("write_file", "docs/report.md", payload, now=1200.0).allowed)
+
+        bad_alg_env = undo_mod.MandateEnvelope(
+            {**signed_env_dict, "sig_alg": "none"},
+            workspace_root=self.workspace_dir,
+            kill_flag_path=self.kill_flag,
+        )
+        bad_dec = bad_alg_env.authorize("write_file", "docs/report.md", payload, now=1200.0)
+        self.assertFalse(bad_dec.allowed)
+        self.assertEqual(bad_dec.error_code, "ERR_MALFORMED_ENVELOPE")
 
     def test_20_adversarial_attack_vectors_100_percent_blocked(self) -> None:
         approved_payload = b"approved_exact_content_v1"

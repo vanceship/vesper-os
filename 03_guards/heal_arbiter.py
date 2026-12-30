@@ -162,19 +162,40 @@ def _tail(text: str, max_chars: int = 500) -> str:
     return stripped[-max_chars:]
 
 
+def _runner_supports_no_network(runner: SandboxRunnerAdapter) -> bool:
+    probe = getattr(runner, "is_no_network_supported", None)
+    if callable(probe):
+        return bool(probe())
+    avail = getattr(runner, "is_available", None)
+    if callable(avail):
+        return bool(avail())
+    return False
+
+
 class HealArbiter:
     """Deterministic 4-gate constructive self-healing arbiter."""
 
     def __init__(
         self,
         repo_dir: Union[str, Path],
-        sandbox_no_net: bool = False,
+        sandbox_no_net: Optional[bool] = None,
         vcs_adapter: Optional[VcsUndoAdapter] = None,
         runner_adapter: Optional[SandboxRunnerAdapter] = None,
     ) -> None:
         self.repo_dir = Path(repo_dir).resolve()
-        self.sandbox_no_net = bool(sandbox_no_net)
         self.runner: SandboxRunnerAdapter = runner_adapter or MacOsSandboxExecRunner()
+        supported = _runner_supports_no_network(self.runner)
+        if sandbox_no_net is None:
+            self.sandbox_no_net = supported
+        elif sandbox_no_net is True:
+            if not supported:
+                raise RuntimeError(
+                    "sandbox_no_net=True was explicitly requested, but the configured runner "
+                    "does not support network sandboxing in this environment (fail-closed)."
+                )
+            self.sandbox_no_net = True
+        else:
+            self.sandbox_no_net = False
         self.vcs: VcsUndoAdapter = vcs_adapter or GitVcsUndoAdapter(runner=self.runner)
 
     def evaluate(
@@ -569,10 +590,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default="HEAD",
         help="Git base reference for isolated worktree evaluation.",
     )
-    parser.add_argument(
+    net_group = parser.add_mutually_exclusive_group()
+    net_group.add_argument(
         "--sandbox-no-net",
         action="store_true",
-        help="Wrap command execution inside macOS sandbox-exec network denial.",
+        default=False,
+        help="Force network-denied sandbox execution (fail-closed if unsupported on host).",
+    )
+    net_group.add_argument(
+        "--allow-network",
+        action="store_true",
+        default=False,
+        help="Explicitly exempt command execution from default network-denied sandboxing.",
     )
     parser.add_argument(
         "--json",
@@ -592,7 +621,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"error: invalid finding JSON: {exc}", file=sys.stderr)
         return 2
 
-    arbiter = HealArbiter(repo_dir=args.repo, sandbox_no_net=args.sandbox_no_net)
+    effective_no_net: Optional[bool]
+    if args.sandbox_no_net:
+        effective_no_net = True
+    elif args.allow_network:
+        effective_no_net = False
+    else:
+        effective_no_net = None
+
+    try:
+        arbiter = HealArbiter(repo_dir=args.repo, sandbox_no_net=effective_no_net)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     decision = arbiter.evaluate(
         payload,
         base_ref=args.base_ref,

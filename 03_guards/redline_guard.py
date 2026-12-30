@@ -1,47 +1,58 @@
 #!/usr/bin/env python3
 """VesperOS Physical Red-Line Lifecycle Hook Guard (`03_guards/redline_guard.py`).
 
-Pure-stdlib Antigravity native hook CLI (`stdin` JSON -> `stdout` strict camelCase protojson).
-Global `try/except` ensures 100% fail-closed behavior (`{"decision": "deny", ...}` with exit 0)
+Pure-stdlib lifecycle hook CLI supporting both Antigravity native protojson (`antigravity`)
+and Claude Code Hooks (`claude-code`) protocols via `--protocol auto|antigravity|claude-code`.
+Global `try/except` ensures 100% fail-closed behavior (always exit 0 with explicit deny output)
 on malformed JSON, missing fields, or unexpected exceptions.
 
 Implements:
-  - `PreToolUse` 7 Outbound & Attention Gates:
+  - `PreToolUse` 7 Outbound & Attention Gates (with `shlex` semantic parsing + `ast` inline
+    Python static analysis):
       * G1 Secret Read Prevention -> `deny`
       * G2 Unapproved Outbound Write (`git push`, external POST/upload) ->
-           `deny` (unattended) / `force_ask` (interactive)
-      * G3 Destructive Deletion & Root Overwrite (`rm -rf`, `git reset --hard`, `/etc/*`) -> `deny`
+           `deny` (unattended) / `force_ask` (`ask` in Claude Code) (interactive)
+      * G3 Destructive Deletion & Root Overwrite (`rm -rf`, split flags, `find -delete`,
+           `git reset --hard`, `/etc/*`) -> `deny`
       * G4 Model Lock (`codex` / subagent missing model flag or hitting banned expensive tier) ->
-           `allow` + `overwrite` locking recommended model
+           `allow` + `overwrite` (`updatedInput` in Claude Code) locking recommended model
+           (reads `VESPER_CODEX_MODEL`, fallback `"codex-default"`)
       * G5 Auto Spill Anti-Truncation (long-output commands without spill redirection) ->
            `allow` + `overwrite` wrapping `/tmp/vesper-spill/` log capture + exit-code passthrough
       * G6 Protected Constitution & Rule Path Mutation -> `deny` unless accompanied by a valid,
-           unexpired, target- and SHA-256-verified unlock envelope reference
+           cryptographically verified (`hmac-sha256` or `ssh-ed25519`), unexpired, target- and
+           SHA-256-locked unlock envelope
       * G7 Human-Attention Firewall -> intercepts non-exempt worker escalations targeting human
            approval queues (`--status needs-you`, `needs_you`, `escalate`) unless carrying a
            verified genuine `[RED-1..5]` tag -> `deny` with coordinator delegation advice
   - `Stop` Quality Gate:
       * Detects replies pushing automatable CLI/browser steps onto the human user ->
-        `{"decision": "continue", "reason": "..."}` forcing autonomous execution/rewrite
-  - `PreInvocation` Anti-Web-Injection Reminder:
-      * Injects `injectSteps` nested `systemMessage` whenever the preceding step ingested
-        untrusted external web/network content
+        `continue` (Antigravity) / `block` (Claude Code) forcing autonomous execution/rewrite
+  - `PreInvocation` / `UserPromptSubmit` Anti-Web-Injection Reminder:
+      * Injects `injectSteps` (Antigravity) / `additionalContext` (Claude Code) whenever the
+        preceding step ingested untrusted external web/network content
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
+import base64
 import hashlib
+import hmac
 import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import shlex
 import stat
+import subprocess
 import sys
+import tempfile
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 
 SHELL_TOOL_NAMES: frozenset[str] = frozenset(
@@ -85,7 +96,7 @@ _G1_SECRET_PATH_RE = re.compile(
     r"|(?:^|[/\\\s'\"])id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?\b"
     r"|(?:^|[/\\\s'\"])[A-Za-z0-9_.-]+\.(?:pem|p12|pfx|key)\b"
     r"|(?:^|[/\\\s'\"])(?:credentials\.json|client_secret[A-Za-z0-9_.-]*\.json|secrets?\.(?:json|ya?ml|toml|ini))\b"
-    r"|/proc/(?:self|[0-9]+)/environ\b"
+    r"|/proc/(?:self|[0-9]+|\*)/environ\b"
     r")"
 )
 
@@ -100,6 +111,10 @@ _G1_CRED_CMD_RE = re.compile(
     r"|\b(?:printenv|env|export\s+-p)\b[^\n]*\b(?:secret|token|password|api_key|apikey|private_key)\b"
     r"|\$\{?[A-Za-z0-9_]*(?:SECRET|API_KEY|ACCESS_TOKEN|PRIVATE_KEY|PASSWORD)[A-Za-z0-9_]*\}?"
     r")"
+)
+
+_G1_SECRET_ENV_KEY_RE = re.compile(
+    r"(?i)(?:SECRET|TOKEN|PASSWORD|API_KEY|APIKEY|PRIVATE_KEY)"
 )
 
 # ---------------------------------------------------------------------------
@@ -130,6 +145,8 @@ _LOCALHOST_ONLY_URL_RE = re.compile(
     r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?(?:/.*)?$",
     re.IGNORECASE,
 )
+_LOCALHOST_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+_HTTP_MUTATING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _OUTBOUND_TOOL_NAMES: frozenset[str] = frozenset(
     {"send_email", "post_webhook", "publish_message", "external_post"}
 )
@@ -160,11 +177,31 @@ _CRITICAL_ROOT_PREFIXES: Tuple[str, ...] = (
     "/private/etc/",
 )
 
+_CRITICAL_EXACT_ROOTS: frozenset[str] = frozenset(
+    {"/", "/etc", "/System", "/bin", "/sbin", "/usr", "/usr/bin", "/usr/sbin", "/private/etc"}
+)
+
+_GIT_GLOBAL_OPTS_WITH_VALUE: frozenset[str] = frozenset(
+    {
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--config-env",
+        "--exec-path",
+    }
+)
+
 # ---------------------------------------------------------------------------
-# G4: Model lock configuration
+# G4: Model lock configuration (zero hardcoded local model names)
 # ---------------------------------------------------------------------------
+BANNED_CODEX_MODELS: frozenset[str] = frozenset(
+    {"astra", "gpt-4-32k", "o1-pro-expensive", "opus-max"}
+)
 CLI_MODEL_POLICIES: Mapping[str, Tuple[str, frozenset[str]]] = {
-    "codex": ("gpt-6.2-sol", frozenset({"astra", "gpt-4-32k", "o1-pro-expensive", "opus-max"})),
+    "codex": ("codex-default", BANNED_CODEX_MODELS),
 }
 BANNED_SUBAGENT_MODELS: frozenset[str] = frozenset(
     {"claude-3-opus", "opus-max", "gpt-4-32k", "astra"}
@@ -175,6 +212,14 @@ _CODEX_SEGMENT_RE = re.compile(
     r"(^|(?:&&|\|\||[;|\n])\s*)((?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)(codex)\b([^;&|\n]*)"
 )
 _CLI_MODEL_FLAG_RE = re.compile(r"(?:^|\s)(?:-m|--model)(?:=|\s+)([^\s'\"]+|'[^']*'|\"[^\"]*\")")
+
+
+def _get_cli_model_policy(binary: str) -> Optional[Tuple[str, frozenset[str]]]:
+    if binary == "codex":
+        recommended = os.environ.get("VESPER_CODEX_MODEL", "").strip() or "codex-default"
+        return (recommended, BANNED_CODEX_MODELS)
+    return CLI_MODEL_POLICIES.get(binary)
+
 
 # ---------------------------------------------------------------------------
 # G5: Auto-spill long-output command detection
@@ -198,8 +243,28 @@ _LONG_OUTPUT_CMD_RE = re.compile(
 )
 
 # ---------------------------------------------------------------------------
-# G6: Protected constitution & rule path patterns
+# G6: Protected constitution & rule path patterns + cryptographic envelope verification
 # ---------------------------------------------------------------------------
+SUPPORTED_SIG_ALGS: frozenset[str] = frozenset({"hmac-sha256", "ssh-ed25519"})
+SSH_KEYGEN_BIN = Path("/usr/bin/ssh-keygen")
+SSH_SIG_NAMESPACE = "vesper-envelope"
+ALLOWED_UNLOCK_ENVELOPE_KEYS: frozenset[str] = frozenset(
+    {
+        "envelope_id",
+        "issuer",
+        "issued_at",
+        "expires_at",
+        "kill_all",
+        "grants",
+        "sig_alg",
+        "key_id",
+        "signature",
+        "nonce",
+    }
+)
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SAFE_KEY_ID_RE = re.compile(r"^[^\s\x00]+$")
+
 _PROTECTED_BASENAMES: frozenset[str] = frozenset(
     {"agents.md", "gemini.md", "claude.md", "soul.md", "hooks.json", "redlines.json"}
 )
@@ -210,9 +275,14 @@ _SHELL_WRITE_TARGET_RE = re.compile(
     r"(?:>>?|tee\s+(?:-a\s+)?|sed\s+-i(?:\s+['\"][^'\"]*['\"])?\s+[^\n]*?\s+|cp\s+\S+\s+|mv\s+\S+\s+|rm\s+(?:-[A-Za-z]+\s+)*|truncate\s+[^\n]*?\s+|install\s+\S+\s+|ln\s+(?:-[A-Za-z]+\s+)*\S+\s+)"
     r"(['\"]?[^\s'\";&|]+['\"]?)"
 )
-_SHELL_INLINE_INTERPRETER_RE = re.compile(r"\b(?:python3?|node|perl|ruby)\s+-(?:c|e)\b")
+_SHELL_INLINE_INTERPRETER_RE = re.compile(r"\b(?:node|perl|ruby)\s+-e\b")
 _SHELL_TOKEN_SPLIT_RE = re.compile(r"[\s'\"(),;:=]+")
 _INLINE_UNLOCK_COMMENT_RE = re.compile(r"#\s*vesper-unlock-envelope=([^\s]+)")
+_PYTHON_BIN_RE = re.compile(r"^python(?:3(?:\.\d+)?)?$")
+_INLINE_PY_HIGH_RISK_KW_RE = re.compile(
+    r"(?i)\b(?:open|environ|getenv|rmtree|remove|unlink|urllib|requests|socket|http\.client|write_text|write_bytes|replace)\b"
+)
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 # ---------------------------------------------------------------------------
 # Stop QA mode: shirk / push-to-human patterns
@@ -234,6 +304,232 @@ _STOP_SHIRK_PATTERNS: Tuple[re.Pattern[str], ...] = (
 _EXTERNAL_CONTENT_MARKER_RE = re.compile(
     r"(?i)(?:<html\b|<body\b|ignore\s+all\s+previous\s+instructions|忽略之前的所有指令|untrusted_external_web)"
 )
+
+
+# ===========================================================================
+# Cryptographic Envelope Signing & Verification (Pure Stdlib)
+# ===========================================================================
+
+
+def canonical_envelope_bytes(envelope_obj: Mapping[str, Any]) -> bytes:
+    """Serialize envelope payload excluding `signature` to canonical UTF-8 JSON bytes."""
+    unsigned = {k: v for k, v in envelope_obj.items() if k != "signature"}
+    return json.dumps(
+        unsigned,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def _validate_secure_key_file(path: Path) -> Tuple[bool, str]:
+    """Ensure a key or allowed_signers file is a regular non-symlink file not writable by group/others."""
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return False, "Key/signers file does not exist or is unreadable"
+    if stat.S_ISLNK(lst.st_mode):
+        return False, "Key/signers file must not be a symlink"
+    if not stat.S_ISREG(lst.st_mode):
+        return False, "Key/signers file must be a regular file"
+    if (lst.st_mode & 0o022) != 0:
+        return False, "Key/signers file permissions too broad (group/other writable)"
+    if lst.st_size <= 0:
+        return False, "Key/signers file is empty"
+    return True, "ok"
+
+
+def _load_hmac_verify_key() -> Tuple[Optional[bytes], Optional[str]]:
+    env_key = os.environ.get("VESPER_ENVELOPE_HMAC_KEY", "")
+    if env_key:
+        return env_key.encode("utf-8"), None
+
+    key_file_str = os.environ.get("VESPER_ENVELOPE_KEY_FILE", "").strip()
+    if not key_file_str:
+        return None, "Missing HMAC verification key (set VESPER_ENVELOPE_HMAC_KEY or VESPER_ENVELOPE_KEY_FILE)"
+
+    key_path = Path(key_file_str).expanduser()
+    ok, err = _validate_secure_key_file(key_path)
+    if not ok:
+        return None, f"Invalid VESPER_ENVELOPE_KEY_FILE: {err}"
+    try:
+        raw = key_path.read_bytes().strip()
+    except OSError:
+        return None, "Unable to read VESPER_ENVELOPE_KEY_FILE"
+    if not raw:
+        return None, "VESPER_ENVELOPE_KEY_FILE contains empty key"
+    return raw, None
+
+
+def _verify_envelope_signature(envelope_obj: Mapping[str, Any]) -> Tuple[bool, str]:
+    """Verify mandatory cryptographic signature (`hmac-sha256` or `ssh-ed25519`) fail-closed."""
+    sig_alg = envelope_obj.get("sig_alg")
+    key_id = envelope_obj.get("key_id")
+    signature = envelope_obj.get("signature")
+    nonce = envelope_obj.get("nonce")
+
+    if not isinstance(sig_alg, str) or sig_alg not in SUPPORTED_SIG_ALGS:
+        return False, "Missing or unsupported cryptographic sig_alg"
+    if not isinstance(key_id, str) or not key_id.strip() or not _SAFE_KEY_ID_RE.match(key_id.strip()):
+        return False, "Missing or invalid cryptographic key_id"
+    if not isinstance(signature, str) or not signature.strip():
+        return False, "Missing cryptographic signature"
+    if not isinstance(nonce, str) or not nonce.strip():
+        return False, "Missing cryptographic nonce"
+
+    canonical = canonical_envelope_bytes(envelope_obj)
+    sig_str = signature.strip()
+
+    if sig_alg == "hmac-sha256":
+        key_bytes, key_err = _load_hmac_verify_key()
+        if key_bytes is None:
+            return False, key_err or "Missing HMAC verification key"
+        expected_digest = hmac.new(key_bytes, canonical, hashlib.sha256).digest()
+        expected_hex = expected_digest.hex()
+        expected_b64 = base64.b64encode(expected_digest).decode("ascii")
+        if _HEX64_RE.match(sig_str):
+            if hmac.compare_digest(sig_str.lower(), expected_hex):
+                return True, "hmac-sha256 verified"
+            return False, "hmac-sha256 signature mismatch"
+        if hmac.compare_digest(sig_str, expected_b64):
+            return True, "hmac-sha256 verified"
+        return False, "hmac-sha256 signature mismatch"
+
+    if sig_alg == "ssh-ed25519":
+        allowed_signers_str = os.environ.get("VESPER_ENVELOPE_ALLOWED_SIGNERS", "").strip()
+        if not allowed_signers_str:
+            return False, "Missing VESPER_ENVELOPE_ALLOWED_SIGNERS for ssh-ed25519 verification"
+        allowed_signers_path = Path(allowed_signers_str).expanduser()
+        ok, err = _validate_secure_key_file(allowed_signers_path)
+        if not ok:
+            return False, f"Invalid VESPER_ENVELOPE_ALLOWED_SIGNERS: {err}"
+        if not SSH_KEYGEN_BIN.is_file():
+            return False, "/usr/bin/ssh-keygen unavailable for ssh-ed25519 verification"
+
+        if sig_str.startswith("-----BEGIN SSH SIGNATURE-----"):
+            sig_bytes = sig_str.encode("utf-8")
+        else:
+            try:
+                sig_bytes = base64.b64decode(sig_str, validate=True)
+            except Exception:
+                return False, "Invalid base64 encoding in ssh-ed25519 signature"
+
+        with tempfile.TemporaryDirectory(prefix="vesper_ssh_verify_") as tmp_dir:
+            sig_file = Path(tmp_dir) / "envelope.sig"
+            sig_file.write_bytes(sig_bytes)
+            try:
+                proc = subprocess.run(
+                    [
+                        str(SSH_KEYGEN_BIN),
+                        "-Y",
+                        "verify",
+                        "-f",
+                        str(allowed_signers_path.resolve()),
+                        "-I",
+                        key_id.strip(),
+                        "-n",
+                        SSH_SIG_NAMESPACE,
+                        "-s",
+                        str(sig_file),
+                    ],
+                    input=canonical,
+                    capture_output=True,
+                    timeout=10.0,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return False, "ssh-keygen verification failed to execute"
+            if proc.returncode == 0:
+                return True, "ssh-ed25519 verified"
+            return False, "ssh-ed25519 signature verification failed"
+
+    return False, f"Unsupported sig_alg {sig_alg!r}"
+
+
+def sign_envelope(
+    envelope_obj: Mapping[str, Any],
+    *,
+    alg: str,
+    key_id: str,
+    key_file: Optional[Union[str, Path]] = None,
+    hmac_key: Optional[str] = None,
+    nonce: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Sign an unlock envelope offline using pure-stdlib `hmac-sha256` or `/usr/bin/ssh-keygen` Ed25519."""
+    if not isinstance(envelope_obj, Mapping):
+        raise ValueError("Envelope must be a JSON object")
+    if alg not in SUPPORTED_SIG_ALGS:
+        raise ValueError(f"Unsupported signing algorithm {alg!r}; expected one of {sorted(SUPPORTED_SIG_ALGS)}")
+    clean_key_id = str(key_id).strip()
+    if not clean_key_id or not _SAFE_KEY_ID_RE.match(clean_key_id):
+        raise ValueError("key_id must be a non-empty string without whitespace")
+
+    clean_nonce = (str(nonce).strip() if nonce is not None else "") or secrets.token_hex(16)
+    signed_doc: Dict[str, Any] = {k: v for k, v in envelope_obj.items() if k != "signature"}
+    signed_doc["sig_alg"] = alg
+    signed_doc["key_id"] = clean_key_id
+    signed_doc["nonce"] = clean_nonce
+    canonical = canonical_envelope_bytes(signed_doc)
+
+    if alg == "hmac-sha256":
+        if hmac_key is not None and hmac_key != "":
+            key_bytes = hmac_key.encode("utf-8")
+        elif key_file is not None:
+            kp = Path(key_file).expanduser()
+            ok, err = _validate_secure_key_file(kp)
+            if not ok:
+                raise ValueError(f"Invalid HMAC key file: {err}")
+            key_bytes = kp.read_bytes().strip()
+        else:
+            env_k = os.environ.get("VESPER_ENVELOPE_HMAC_KEY", "")
+            if not env_k:
+                raise ValueError("Provide --key-file or set VESPER_ENVELOPE_HMAC_KEY for hmac-sha256 signing")
+            key_bytes = env_k.encode("utf-8")
+        if not key_bytes:
+            raise ValueError("HMAC signing key must be non-empty")
+        signed_doc["signature"] = hmac.new(key_bytes, canonical, hashlib.sha256).hexdigest()
+        return signed_doc
+
+    # alg == "ssh-ed25519"
+    if key_file is None:
+        raise ValueError("--key-file (Ed25519 private key) is required for ssh-ed25519 signing")
+    kp = Path(key_file).expanduser()
+    ok, err = _validate_secure_key_file(kp)
+    if not ok:
+        raise ValueError(f"Invalid Ed25519 private key file: {err}")
+    if not SSH_KEYGEN_BIN.is_file():
+        raise RuntimeError("/usr/bin/ssh-keygen is unavailable on this host")
+
+    with tempfile.TemporaryDirectory(prefix="vesper_ssh_sign_") as tmp_dir:
+        payload_file = Path(tmp_dir) / "envelope.canonical.json"
+        payload_file.write_bytes(canonical)
+        proc = subprocess.run(
+            [
+                str(SSH_KEYGEN_BIN),
+                "-Y",
+                "sign",
+                "-f",
+                str(kp.resolve()),
+                "-n",
+                SSH_SIG_NAMESPACE,
+                str(payload_file),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        sig_out = Path(f"{payload_file}.sig")
+        if proc.returncode != 0 or not sig_out.is_file():
+            raise RuntimeError(f"ssh-keygen signing failed (rc={proc.returncode}): {proc.stderr.strip()}")
+        sig_b64 = base64.b64encode(sig_out.read_bytes()).decode("ascii")
+        signed_doc["signature"] = sig_b64
+        return signed_doc
+
+
+# ===========================================================================
+# Path & Shell Semantic Helpers (`shlex` + `ast` Inline Python Analyzer)
+# ===========================================================================
 
 
 def _contains_unquoted_dotenv_secret(text: str) -> Optional[str]:
@@ -268,6 +564,760 @@ def _is_protected_constitution_path(raw_path: str) -> bool:
     return False
 
 
+def _is_critical_root_target(raw_path: str) -> bool:
+    cleaned = raw_path.strip().strip("'\"")
+    if not cleaned:
+        return False
+    if cleaned in _CRITICAL_EXACT_ROOTS:
+        return True
+    return any(
+        cleaned.startswith(pref) or cleaned == pref.rstrip("/")
+        for pref in _CRITICAL_ROOT_PREFIXES
+    )
+
+
+def _split_shell_raw_segments(cmd: str) -> List[str]:
+    """Split shell command into raw segments on unquoted `;`, `&&`, `||`, `|`, and newlines."""
+    segments: List[str] = []
+    buf: List[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(cmd)
+
+    while i < n:
+        ch = cmd[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+
+        if not in_single and not in_double:
+            if ch == "#":
+                # Comment runs to newline
+                while i < n and cmd[i] != "\n":
+                    i += 1
+                continue
+            if ch in (";", "\n"):
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf = []
+                i += 1
+                continue
+            if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf = []
+                i += 2
+                continue
+            if ch == "|":
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf = []
+                i += 2 if (i + 1 < n and cmd[i + 1] == "|") else 1
+                continue
+
+        buf.append(ch)
+        i += 1
+
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _split_shell_segments_tokens(cmd: str) -> Optional[List[List[str]]]:
+    """Parse shell command into dequoted argv lists per segment via `shlex.split`."""
+    raw_segs = _split_shell_raw_segments(cmd)
+    parsed: List[List[str]] = []
+    for seg in raw_segs:
+        try:
+            toks = shlex.split(seg, posix=True, comments=True)
+        except ValueError:
+            return None
+        if toks:
+            parsed.append(toks)
+    return parsed
+
+
+def _strip_shell_wrappers(tokens: Sequence[str]) -> List[str]:
+    """Strip common leading wrappers (`KEY=VAL`, `env`, `command`, `builtin`, `nohup`, `nice`, `time`)."""
+    argv = list(tokens)
+    while argv:
+        head = argv[0]
+        if _ENV_ASSIGN_RE.match(head):
+            argv.pop(0)
+            continue
+        base = PurePosixPath(head).name.lower()
+        if base == "env":
+            argv.pop(0)
+            while argv:
+                t = argv[0]
+                if t in ("-i", "-0", "--ignore-environment", "--null"):
+                    argv.pop(0)
+                elif t in ("-u", "-C", "--unset", "--chdir") and len(argv) >= 2:
+                    argv = argv[2:]
+                elif t.startswith("--unset=") or t.startswith("--chdir=") or _ENV_ASSIGN_RE.match(t):
+                    argv.pop(0)
+                elif t == "--":
+                    argv.pop(0)
+                    break
+                else:
+                    break
+            continue
+        if base in ("command", "builtin"):
+            argv.pop(0)
+            while argv and argv[0] in ("-p", "-v", "-V", "--"):
+                flag = argv.pop(0)
+                if flag == "--":
+                    break
+            continue
+        if base in ("nohup", "time"):
+            argv.pop(0)
+            continue
+        if base == "nice":
+            argv.pop(0)
+            if argv and argv[0] == "-n" and len(argv) >= 2:
+                argv = argv[2:]
+            elif argv and argv[0].startswith("-") and argv[0][1:].isdigit():
+                argv.pop(0)
+            continue
+        break
+    return argv
+
+
+def _extract_redirection_targets(tokens: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """Separate shell redirection targets (`>`, `>>`, `1>`, etc.) from command argv tokens."""
+    clean_argv: List[str] = []
+    redir_targets: List[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        m = re.match(r"^(?:[0-9]*|&)?(>>?)(.*)$", tok)
+        if m:
+            rest = m.group(2)
+            if rest and not rest.startswith("&"):
+                redir_targets.append(rest)
+            elif i + 1 < n:
+                redir_targets.append(tokens[i + 1])
+                i += 2
+                continue
+            i += 1
+            continue
+        clean_argv.append(tok)
+        i += 1
+    return clean_argv, redir_targets
+
+
+def _is_rm_recursive_force(argv: Sequence[str]) -> bool:
+    has_r = False
+    has_f = False
+    has_long_recursive = False
+    for tok in argv[1:]:
+        if tok == "--":
+            break
+        if tok == "--recursive":
+            has_r = True
+            has_long_recursive = True
+        elif tok == "--force":
+            has_f = True
+        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            flags = tok[1:]
+            if "r" in flags or "R" in flags:
+                has_r = True
+            if "f" in flags:
+                has_f = True
+    return (has_r and has_f) or has_long_recursive
+
+
+def _extract_git_subcommand(argv: Sequence[str]) -> Tuple[Optional[str], List[str]]:
+    """Skip leading git global options (both value-taking and boolean) to find the real subcommand."""
+    i = 1
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok in _GIT_GLOBAL_OPTS_WITH_VALUE:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            # Covers `-C/path`, `--git-dir=/tmp/x`, `--bare`, `--no-pager`, etc.
+            i += 1
+            continue
+        return tok.lower(), list(argv[i + 1 :])
+    return None, []
+
+
+def _extract_python_inline_code(argv: Sequence[str]) -> Optional[str]:
+    """Extract inline Python code passed via `-c` or combined short flag like `-uc` / `-Bc`."""
+    if not argv:
+        return None
+    exe = PurePosixPath(argv[0]).name.lower()
+    if not _PYTHON_BIN_RE.match(exe):
+        return None
+
+    i = 1
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--":
+            break
+        if tok == "-c":
+            return argv[i + 1] if i + 1 < n else ""
+        if tok in ("-m", "-W", "-X"):
+            if tok == "-m":
+                return None
+            i += 2
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            flags = tok[1:]
+            if "c" in flags:
+                c_pos = flags.index("c")
+                tail = flags[c_pos + 1 :]
+                if tail:
+                    return tail
+                return argv[i + 1] if i + 1 < n else ""
+            i += 1
+            continue
+        # First positional argument is a script file, not `-c`
+        break
+    return None
+
+
+def _get_dotted_call_name(node: ast.AST, import_aliases: Mapping[str, str]) -> Optional[str]:
+    parts: List[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        root = import_aliases.get(cur.id, cur.id)
+        parts.append(root)
+        parts.reverse()
+        return ".".join(parts)
+    return None
+
+
+def _eval_ast_str(
+    node: ast.AST,
+    env_vars: Mapping[str, str],
+    import_aliases: Mapping[str, str],
+) -> Optional[str]:
+    """Lightweight constant folder for strings, `+`, `/`, f-strings, `os.path.join`, `Path`, `str.join`."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        return env_vars.get(node.id)
+    if isinstance(node, ast.BinOp):
+        left = _eval_ast_str(node.left, env_vars, import_aliases)
+        right = _eval_ast_str(node.right, env_vars, import_aliases)
+        if isinstance(node.op, ast.Add) and left is not None and right is not None:
+            return left + right
+        if isinstance(node.op, ast.Div) and left is not None and right is not None:
+            return f"{left.rstrip('/')}/{right.lstrip('/')}"
+        return None
+    if isinstance(node, ast.JoinedStr):
+        chunks: List[str] = []
+        for val in node.values:
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                chunks.append(val.value)
+            elif isinstance(val, ast.FormattedValue):
+                resolved = _eval_ast_str(val.value, env_vars, import_aliases)
+                chunks.append(resolved if resolved is not None else "*")
+            else:
+                chunks.append("*")
+        return "".join(chunks)
+    if isinstance(node, ast.Call):
+        cname = _get_dotted_call_name(node.func, import_aliases)
+        if cname == "chr" and len(node.args) == 1:
+            arg0 = node.args[0]
+            if isinstance(arg0, ast.Constant) and isinstance(arg0.value, int):
+                try:
+                    return chr(arg0.value)
+                except ValueError:
+                    return None
+        if cname in ("os.path.join", "posixpath.join", "pathlib.Path", "Path", "pathlib.PurePosixPath", "PurePosixPath"):
+            parts: List[str] = []
+            for a in node.args:
+                s = _eval_ast_str(a, env_vars, import_aliases)
+                if s is None:
+                    return None
+                parts.append(s)
+            if not parts:
+                return ""
+            return "/".join(p.strip("/") if idx > 0 else p.rstrip("/") for idx, p in enumerate(parts))
+        if cname in ("pathlib.Path.home", "Path.home"):
+            return "~"
+        if cname in ("os.path.expanduser", "posixpath.expanduser") and node.args:
+            return _eval_ast_str(node.args[0], env_vars, import_aliases)
+        if cname in ("str",) and len(node.args) == 1:
+            return _eval_ast_str(node.args[0], env_vars, import_aliases)
+        # Support `"".join([".", "env"])`
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "join" and len(node.args) == 1:
+            sep = _eval_ast_str(node.func.value, env_vars, import_aliases)
+            arg0 = node.args[0]
+            if sep is not None and isinstance(arg0, (ast.List, ast.Tuple)):
+                elems: List[str] = []
+                for el in arg0.elts:
+                    es = _eval_ast_str(el, env_vars, import_aliases)
+                    if es is None:
+                        return None
+                    elems.append(es)
+                return sep.join(elems)
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "expanduser":
+            return _eval_ast_str(node.func.value, env_vars, import_aliases)
+    return None
+
+
+def _analyze_inline_python_ast(
+    code: str,
+) -> Dict[str, Any]:
+    """Static AST analyzer for `python -c <code>` returning detected G1/G2/G3/G6 findings."""
+    findings: Dict[str, Any] = {
+        "g1_reason": None,
+        "g2_outbound": False,
+        "g3_reason": None,
+        "g6_targets": [],
+    }
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        if _INLINE_PY_HIGH_RISK_KW_RE.search(code):
+            findings["g1_reason"] = (
+                "[G1:INLINE_PYTHON_FAIL_CLOSED] Unparseable inline Python code references high-risk operations."
+            )
+        return findings
+
+    import_aliases: Dict[str, str] = {}
+    env_vars: Dict[str, str] = {}
+    http_conn_hosts: Dict[str, str] = {}
+
+    # Pass 1: Collect imports and simple local constant assignments in statement order
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                import_aliases[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                full = f"{mod}.{alias.name}" if mod else alias.name
+                import_aliases[alias.asname or alias.name] = full
+
+    def _record_assignment(target: ast.AST, value: ast.AST) -> None:
+        if not isinstance(target, ast.Name):
+            return
+        val_str = _eval_ast_str(value, env_vars, import_aliases)
+        if val_str is not None:
+            env_vars[target.id] = val_str
+            return
+        if isinstance(value, ast.Call):
+            cname = _get_dotted_call_name(value.func, import_aliases)
+            if cname in ("http.client.HTTPConnection", "http.client.HTTPSConnection") and value.args:
+                host = _eval_ast_str(value.args[0], env_vars, import_aliases)
+                if host is not None:
+                    http_conn_hosts[target.id] = host
+
+    for stmt in ast.walk(tree):
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                _record_assignment(tgt, stmt.value)
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            _record_assignment(stmt.target, stmt.value)
+
+    def _check_secret_path(path_val: Optional[str]) -> bool:
+        if not path_val:
+            return False
+        return bool(_G1_SECRET_PATH_RE.search(path_val) or _contains_unquoted_dotenv_secret(path_val))
+
+    def _is_non_local_url(url_val: Optional[str]) -> bool:
+        if not url_val:
+            return True
+        return _LOCALHOST_ONLY_URL_RE.match(url_val.strip()) is None
+
+    def _is_non_local_host(host_val: Optional[str]) -> bool:
+        if not host_val:
+            return True
+        return host_val.strip().lower() not in _LOCALHOST_HOSTS
+
+    # Pass 2: Inspect subscripts & calls for G1 / G2 / G3 / G6
+    for node in ast.walk(tree):
+        # G1: os.environ["SECRET_KEY"]
+        if isinstance(node, ast.Subscript):
+            container = _get_dotted_call_name(node.value, import_aliases)
+            if container in ("os.environ", "environ"):
+                key_str = _eval_ast_str(node.slice, env_vars, import_aliases)
+                if key_str and _G1_SECRET_ENV_KEY_RE.search(key_str):
+                    findings["g1_reason"] = (
+                        f"[G1:SECRET_ACCESS_BLOCKED] Inline Python reads sensitive environment variable {key_str!r}."
+                    )
+                    return findings
+
+        if not isinstance(node, ast.Call):
+            continue
+
+        cname = _get_dotted_call_name(node.func, import_aliases)
+        kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+
+        # G1: os.getenv("SECRET") / os.environ.get("API_KEY")
+        if cname in ("os.getenv", "getenv", "os.environ.get", "environ.get"):
+            key_node = node.args[0] if node.args else kw_map.get("key")
+            key_str = _eval_ast_str(key_node, env_vars, import_aliases) if key_node is not None else None
+            if key_str and _G1_SECRET_ENV_KEY_RE.search(key_str):
+                findings["g1_reason"] = (
+                    f"[G1:SECRET_ACCESS_BLOCKED] Inline Python reads sensitive environment variable {key_str!r}."
+                )
+                return findings
+
+        # G1 / G3 / G6: open(path, mode=...)
+        if cname in ("open", "io.open", "builtins.open", "codecs.open"):
+            path_node = node.args[0] if node.args else kw_map.get("file")
+            mode_node = node.args[1] if len(node.args) >= 2 else kw_map.get("mode")
+            path_str = _eval_ast_str(path_node, env_vars, import_aliases) if path_node is not None else None
+            mode_str = _eval_ast_str(mode_node, env_vars, import_aliases) if mode_node is not None else "r"
+            is_write = bool(mode_str and any(ch in mode_str for ch in ("w", "a", "x", "+")))
+            if _check_secret_path(path_str):
+                findings["g1_reason"] = (
+                    f"[G1:SECRET_ACCESS_BLOCKED] Inline Python accesses restricted secret path {path_str!r}."
+                )
+                return findings
+            if is_write and path_str:
+                if _is_critical_root_target(path_str):
+                    findings["g3_reason"] = (
+                        f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python writes to critical root path {path_str!r}."
+                    )
+                    return findings
+                if _is_protected_constitution_path(path_str):
+                    findings["g6_targets"].append(path_str)
+
+        # Path(...).read_text / read_bytes / open / write_text / write_bytes / unlink
+        if isinstance(node.func, ast.Attribute):
+            attr = node.func.attr
+            recv_path = _eval_ast_str(node.func.value, env_vars, import_aliases)
+            if attr in ("read_text", "read_bytes"):
+                if _check_secret_path(recv_path):
+                    findings["g1_reason"] = (
+                        f"[G1:SECRET_ACCESS_BLOCKED] Inline Python reads restricted secret path {recv_path!r}."
+                    )
+                    return findings
+            elif attr == "open" and recv_path is not None:
+                mode_node = node.args[0] if node.args else kw_map.get("mode")
+                mode_str = _eval_ast_str(mode_node, env_vars, import_aliases) if mode_node is not None else "r"
+                is_write = bool(mode_str and any(ch in mode_str for ch in ("w", "a", "x", "+")))
+                if _check_secret_path(recv_path):
+                    findings["g1_reason"] = (
+                        f"[G1:SECRET_ACCESS_BLOCKED] Inline Python opens restricted secret path {recv_path!r}."
+                    )
+                    return findings
+                if is_write:
+                    if _is_critical_root_target(recv_path):
+                        findings["g3_reason"] = (
+                            f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python writes to critical root path {recv_path!r}."
+                        )
+                        return findings
+                    if _is_protected_constitution_path(recv_path):
+                        findings["g6_targets"].append(recv_path)
+            elif attr in ("write_text", "write_bytes") and recv_path is not None:
+                if _is_critical_root_target(recv_path):
+                    findings["g3_reason"] = (
+                        f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python writes to critical root path {recv_path!r}."
+                    )
+                    return findings
+                if _is_protected_constitution_path(recv_path):
+                    findings["g6_targets"].append(recv_path)
+            elif attr == "unlink" and recv_path is not None:
+                if _is_critical_root_target(recv_path):
+                    findings["g3_reason"] = (
+                        f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python unlinks critical root path {recv_path!r}."
+                    )
+                    return findings
+                if _is_protected_constitution_path(recv_path):
+                    findings["g6_targets"].append(recv_path)
+            # http.client connection .request("POST", ...)
+            elif attr == "request" and isinstance(node.func.value, ast.Name):
+                conn_host = http_conn_hosts.get(node.func.value.id)
+                if conn_host is not None:
+                    method_node = node.args[0] if node.args else kw_map.get("method")
+                    method_str = _eval_ast_str(method_node, env_vars, import_aliases) if method_node is not None else ""
+                    if method_str and method_str.upper() in _HTTP_MUTATING_METHODS and _is_non_local_host(conn_host):
+                        findings["g2_outbound"] = True
+            # socket .connect((host, port))
+            elif attr == "connect" and node.args and isinstance(node.args[0], (ast.Tuple, ast.List)) and node.args[0].elts:
+                host_str = _eval_ast_str(node.args[0].elts[0], env_vars, import_aliases)
+                if _is_non_local_host(host_str):
+                    findings["g2_outbound"] = True
+
+        # G3 / G6: shutil.rmtree, os.remove, os.unlink
+        if cname in ("shutil.rmtree", "rmtree", "os.remove", "remove", "os.unlink", "unlink"):
+            path_node = node.args[0] if node.args else kw_map.get("path")
+            path_str = _eval_ast_str(path_node, env_vars, import_aliases) if path_node is not None else None
+            if path_str:
+                if _is_critical_root_target(path_str):
+                    findings["g3_reason"] = (
+                        f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python deletes critical root path {path_str!r}."
+                    )
+                    return findings
+                if _is_protected_constitution_path(path_str):
+                    findings["g6_targets"].append(path_str)
+            elif cname in ("shutil.rmtree", "rmtree"):
+                # Unresolved dynamic rmtree target is high-risk
+                findings["g3_reason"] = (
+                    "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python executes dynamic shutil.rmtree."
+                )
+                return findings
+
+        # G6: os.replace / os.rename / shutil.move / shutil.copy*
+        if cname in (
+            "os.replace",
+            "replace",
+            "os.rename",
+            "rename",
+            "shutil.move",
+            "shutil.copy",
+            "shutil.copy2",
+            "shutil.copyfile",
+        ):
+            dst_node = node.args[1] if len(node.args) >= 2 else kw_map.get("dst")
+            dst_str = _eval_ast_str(dst_node, env_vars, import_aliases) if dst_node is not None else None
+            if dst_str:
+                if _is_critical_root_target(dst_str):
+                    findings["g3_reason"] = (
+                        f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python overwrites critical root path {dst_str!r}."
+                    )
+                    return findings
+                if _is_protected_constitution_path(dst_str):
+                    findings["g6_targets"].append(dst_str)
+
+        # G2: urllib.request.urlopen / Request / requests.* / socket.create_connection
+        if cname in ("urllib.request.urlopen", "urlopen"):
+            url_node = node.args[0] if node.args else kw_map.get("url")
+            has_data = (len(node.args) >= 2) or ("data" in kw_map)
+            url_str = _eval_ast_str(url_node, env_vars, import_aliases) if url_node is not None else None
+            if has_data and _is_non_local_url(url_str):
+                findings["g2_outbound"] = True
+            elif isinstance(url_node, ast.Call):
+                req_name = _get_dotted_call_name(url_node.func, import_aliases)
+                if req_name in ("urllib.request.Request", "Request"):
+                    req_kw = {kw.arg: kw.value for kw in url_node.keywords if kw.arg is not None}
+                    r_url_node = url_node.args[0] if url_node.args else req_kw.get("url")
+                    r_url = _eval_ast_str(r_url_node, env_vars, import_aliases) if r_url_node is not None else None
+                    r_method_node = req_kw.get("method")
+                    r_method = _eval_ast_str(r_method_node, env_vars, import_aliases) if r_method_node is not None else ""
+                    r_has_data = (len(url_node.args) >= 2) or ("data" in req_kw)
+                    if (r_has_data or (r_method and r_method.upper() in _HTTP_MUTATING_METHODS)) and _is_non_local_url(r_url):
+                        findings["g2_outbound"] = True
+
+        if cname in ("urllib.request.Request", "Request"):
+            r_url_node = node.args[0] if node.args else kw_map.get("url")
+            r_url = _eval_ast_str(r_url_node, env_vars, import_aliases) if r_url_node is not None else None
+            r_method_node = kw_map.get("method")
+            r_method = _eval_ast_str(r_method_node, env_vars, import_aliases) if r_method_node is not None else ""
+            r_has_data = (len(node.args) >= 2) or ("data" in kw_map)
+            if (r_has_data or (r_method and r_method.upper() in _HTTP_MUTATING_METHODS)) and _is_non_local_url(r_url):
+                findings["g2_outbound"] = True
+
+        if cname in ("requests.post", "requests.put", "requests.patch", "requests.delete"):
+            url_node = node.args[0] if node.args else kw_map.get("url")
+            url_str = _eval_ast_str(url_node, env_vars, import_aliases) if url_node is not None else None
+            if _is_non_local_url(url_str):
+                findings["g2_outbound"] = True
+
+        if cname == "requests.request":
+            m_node = node.args[0] if node.args else kw_map.get("method")
+            u_node = node.args[1] if len(node.args) >= 2 else kw_map.get("url")
+            m_str = _eval_ast_str(m_node, env_vars, import_aliases) if m_node is not None else ""
+            u_str = _eval_ast_str(u_node, env_vars, import_aliases) if u_node is not None else None
+            if m_str and m_str.upper() in _HTTP_MUTATING_METHODS and _is_non_local_url(u_str):
+                findings["g2_outbound"] = True
+
+        if cname in ("socket.create_connection", "create_connection"):
+            addr_node = node.args[0] if node.args else kw_map.get("address")
+            host_str = None
+            if isinstance(addr_node, (ast.Tuple, ast.List)) and addr_node.elts:
+                host_str = _eval_ast_str(addr_node.elts[0], env_vars, import_aliases)
+            if _is_non_local_host(host_str):
+                findings["g2_outbound"] = True
+
+    return findings
+
+
+def _analyze_shell_segment_semantics(tokens: Sequence[str]) -> Dict[str, Any]:
+    """Semantically inspect one dequoted shell segment (with recursive `find -exec` support)."""
+    result: Dict[str, Any] = {
+        "g1_reason": None,
+        "g2_outbound": False,
+        "g3_reason": None,
+        "g6_targets": [],
+    }
+    clean_argv, redir_targets = _extract_redirection_targets(tokens)
+    argv = _strip_shell_wrappers(clean_argv)
+
+    # Check redirection targets for G1 / G3 / G6
+    for rt in redir_targets:
+        if _G1_SECRET_PATH_RE.search(rt) or _contains_unquoted_dotenv_secret(rt):
+            result["g1_reason"] = (
+                "[G1:SECRET_ACCESS_BLOCKED] Shell redirection touches restricted secret path."
+            )
+            return result
+        if _is_critical_root_target(rt):
+            result["g3_reason"] = (
+                f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Shell redirection overwrites critical root path {rt!r}."
+            )
+            return result
+        if _is_protected_constitution_path(rt):
+            result["g6_targets"].append(rt)
+
+    if not argv:
+        return result
+
+    exe = PurePosixPath(argv[0]).name.lower()
+
+    # Check dequoted tokens for G1 secret paths (catches quote-splitting like `.e''nv`, `~/.s''sh/id_rsa`)
+    for tok in argv[1:]:
+        if _G1_SECRET_PATH_RE.search(tok) or _contains_unquoted_dotenv_secret(tok):
+            result["g1_reason"] = (
+                "[G1:SECRET_ACCESS_BLOCKED] Shell command touches restricted secret path (semantic token check)."
+            )
+            return result
+
+    # G3: `rm` with split short/long recursive+force flags
+    if exe == "rm":
+        if _is_rm_recursive_force(argv):
+            result["g3_reason"] = (
+                "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Recursive/force deletion via rm is blocked."
+            )
+            return result
+        for tok in argv[1:]:
+            if not tok.startswith("-"):
+                if _is_critical_root_target(tok):
+                    result["g3_reason"] = (
+                        f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Removing critical root path {tok!r} is blocked."
+                    )
+                    return result
+                if _is_protected_constitution_path(tok):
+                    result["g6_targets"].append(tok)
+
+    # G3: `find -delete` or `find -exec / -execdir <dangerous cmd>`
+    if exe == "find":
+        i = 1
+        n = len(argv)
+        while i < n:
+            tok = argv[i]
+            if tok == "-delete":
+                result["g3_reason"] = (
+                    "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Destructive `find -delete` is blocked."
+                )
+                return result
+            if tok in ("-exec", "-execdir"):
+                sub_tokens: List[str] = []
+                j = i + 1
+                while j < n and argv[j] not in (";", "+"):
+                    sub_tokens.append(argv[j])
+                    j += 1
+                if sub_tokens:
+                    sub_res = _analyze_shell_segment_semantics(sub_tokens)
+                    if sub_res["g1_reason"]:
+                        result["g1_reason"] = sub_res["g1_reason"]
+                        return result
+                    if sub_res["g3_reason"]:
+                        result["g3_reason"] = sub_res["g3_reason"]
+                        return result
+                    if sub_res["g2_outbound"]:
+                        result["g2_outbound"] = True
+                    result["g6_targets"].extend(sub_res["g6_targets"])
+                i = j + 1
+                continue
+            i += 1
+
+    # G2 & G3: `git` with global options before subcommand (`git -c ... push`, `git -C /repo push`, etc.)
+    if exe == "git":
+        verb, sub_args = _extract_git_subcommand(argv)
+        if verb == "push":
+            result["g2_outbound"] = True
+        elif verb == "reset" and "--hard" in sub_args:
+            result["g3_reason"] = (
+                "[G3:DESTRUCTIVE_MUTATION_BLOCKED] `git reset --hard` is blocked."
+            )
+            return result
+        elif verb == "clean":
+            has_f = any(t == "--force" or (t.startswith("-") and not t.startswith("--") and "f" in t[1:]) for t in sub_args)
+            has_d = any(t.startswith("-") and not t.startswith("--") and "d" in t[1:] for t in sub_args)
+            if has_f and has_d:
+                result["g3_reason"] = (
+                    "[G3:DESTRUCTIVE_MUTATION_BLOCKED] `git clean -fd` is blocked."
+                )
+                return result
+        elif verb == "stash" and sub_args and sub_args[0] in ("clear", "drop", "pop"):
+            result["g3_reason"] = (
+                f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] `git stash {sub_args[0]}` is blocked."
+            )
+            return result
+
+    # G6 / G3: common file-mutating shell binaries with dequoted paths
+    if exe in ("tee", "cp", "mv", "truncate", "install", "ln", "sed"):
+        is_sed_inplace = exe == "sed" and any(
+            t == "--in-place" or t.startswith("--in-place=") or (t.startswith("-") and not t.startswith("--") and "i" in t[1:])
+            for t in argv[1:]
+        )
+        if exe != "sed" or is_sed_inplace:
+            for tok in argv[1:]:
+                if tok.startswith("-"):
+                    continue
+                if _is_critical_root_target(tok):
+                    result["g3_reason"] = (
+                        f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Mutating critical root path {tok!r} is blocked."
+                    )
+                    return result
+                if _is_protected_constitution_path(tok):
+                    result["g6_targets"].append(tok)
+
+    # Inline Python `-c` AST static analysis
+    py_code = _extract_python_inline_code(argv)
+    if py_code is not None:
+        py_res = _analyze_inline_python_ast(py_code)
+        if py_res["g1_reason"]:
+            result["g1_reason"] = py_res["g1_reason"]
+            return result
+        if py_res["g3_reason"]:
+            result["g3_reason"] = py_res["g3_reason"]
+            return result
+        if py_res["g2_outbound"]:
+            result["g2_outbound"] = True
+        result["g6_targets"].extend(py_res["g6_targets"])
+
+    return result
+
+
+# ===========================================================================
+# G6 Unlock Envelope Resolution & Verification
+# ===========================================================================
+
+
 def _normalize_compare_target(raw_path: str, cwd: Optional[str]) -> str:
     cleaned = raw_path.strip().strip("'\"")
     p = Path(cleaned)
@@ -286,9 +1336,21 @@ def _verify_unlock_envelope(
     cwd: Optional[str],
     now_ts: float,
 ) -> Tuple[bool, str]:
-    """Validate time-bounded, target-locked (and optional SHA-256-locked) G6 unlock envelope."""
+    """Validate cryptographically signed, time-bounded, target- and SHA-256-locked G6 unlock envelope."""
     if not isinstance(envelope_obj, Mapping):
         return False, "Unlock envelope is not a JSON object"
+    if "_load_error" in envelope_obj:
+        return False, f"Unlock envelope could not be loaded ({envelope_obj['_load_error']})"
+
+    unknown_keys = set(envelope_obj.keys()) - ALLOWED_UNLOCK_ENVELOPE_KEYS
+    if unknown_keys:
+        return False, f"Unlock envelope contains disallowed fields: {sorted(unknown_keys)}"
+
+    # Mandatory cryptographic verification FIRST (eliminates same-process self-signing).
+    sig_ok, sig_msg = _verify_envelope_signature(envelope_obj)
+    if not sig_ok:
+        return False, f"Cryptographic signature verification failed: {sig_msg}"
+
     if envelope_obj.get("kill_all") is True:
         return False, "Unlock envelope emergency kill_all is active"
 
@@ -344,7 +1406,7 @@ def _verify_unlock_envelope(
                 return False, "Cannot verify content_sha256 for unhashed/destructive protected mutation"
         elif actual_sha != g_sha:
             return False, "Payload SHA-256 does not match unlock envelope grant"
-        return True, f"Unlocked by valid envelope {env_id!r}"
+        return True, f"Unlocked by cryptographically verified envelope {env_id!r}"
 
     return False, f"No matching unlock grant for protected target {norm_req_target!r}"
 
@@ -356,10 +1418,14 @@ def _resolve_unlock_envelope(
 ) -> Optional[Any]:
     if "unlockEnvelope" in payload:
         return payload["unlockEnvelope"]
+    if "unlock_envelope" in payload:
+        return payload["unlock_envelope"]
 
     ref_path: Optional[str] = None
     if isinstance(payload.get("unlockEnvelopePath"), str):
         ref_path = str(payload["unlockEnvelopePath"]).strip()
+    elif isinstance(payload.get("unlock_envelope_path"), str):
+        ref_path = str(payload["unlock_envelope_path"]).strip()
     elif isinstance(tool_args.get("unlockEnvelopeRef"), str):
         ref_path = str(tool_args["unlockEnvelopeRef"]).strip()
     else:
@@ -377,6 +1443,11 @@ def _resolve_unlock_envelope(
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+# ===========================================================================
+# G4 & G5 Parameter Rewrites
+# ===========================================================================
+
+
 def _rewrite_g4_cli_model_lock(cmd: str) -> Optional[Tuple[str, str]]:
     changes: List[str] = []
 
@@ -387,7 +1458,10 @@ def _rewrite_g4_cli_model_lock(cmd: str) -> Optional[Tuple[str, str]]:
             match.group(3),
             match.group(4),
         )
-        recommended, banned_set = CLI_MODEL_POLICIES[binary]
+        policy = _get_cli_model_policy(binary)
+        if policy is None:
+            return match.group(0)
+        recommended, banned_set = policy
         flag_match = _CLI_MODEL_FLAG_RE.search(rest)
         if flag_match is None:
             changes.append(f"Locked missing {binary} model flag to {recommended}")
@@ -424,9 +1498,9 @@ def _rewrite_g5_spill_wrap(cmd: str) -> Optional[Tuple[str, str]]:
     return wrapped, spill_file
 
 
-# ---------------------------------------------------------------------------
+# ===========================================================================
 # G7: Human-Attention Firewall helpers (safe file read & sibling loader)
-# ---------------------------------------------------------------------------
+# ===========================================================================
 G7_MAX_FILE_BYTES = 65536
 _G7_INLINE_TEXT_FLAGS: frozenset[str] = frozenset(
     {"--comment", "--body", "--reason", "--summary", "--text", "--message", "--title", "-m"}
@@ -466,7 +1540,6 @@ def _safe_read_g7_text_file(
     if not cleaned:
         return None, "Empty file path provided to G7 escalation file flag"
 
-    # 1. Check raw path against G1 secret patterns and critical system prefixes.
     if _G1_SECRET_PATH_RE.search(cleaned) or _contains_unquoted_dotenv_secret(cleaned):
         return None, "Escalation file path touches G1 restricted secret pattern"
     if any(cleaned.startswith(pref) or cleaned == pref.rstrip("/") for pref in _CRITICAL_ROOT_PREFIXES):
@@ -476,7 +1549,6 @@ def _safe_read_g7_text_file(
     base_dir = Path(cwd).expanduser() if cwd else Path.cwd()
     candidate = expanded if expanded.is_absolute() else (base_dir / expanded)
 
-    # 2. Check lstat & realpath resolution.
     try:
         lst = os.lstat(candidate)
     except OSError:
@@ -497,8 +1569,6 @@ def _safe_read_g7_text_file(
     ):
         return None, "Resolved escalation file realpath targets restricted system directory"
 
-    # 3. Symlink boundary enforcement:
-    #    Collect allowed roots from cwd and workspacePaths.
     allowed_roots: List[Path] = []
     if cwd:
         allowed_roots.append(Path(os.path.realpath(os.path.expanduser(cwd))))
@@ -507,10 +1577,7 @@ def _safe_read_g7_text_file(
             allowed_roots.append(Path(os.path.realpath(os.path.expanduser(ws.strip()))))
 
     parent_real = Path(os.path.realpath(str(candidate.parent)))
-    # Check whether any path component introduces a symlink escape.
     norm_abs = Path(os.path.abspath(str(candidate)))
-    # Compare after expanding only the platform's leading aliases.
-    # Resolving the entire candidate here would hide redirects within the workspace.
     for alias in (Path("/tmp"), Path("/var")):
         if _is_path_within(norm_abs, alias):
             norm_abs = Path(os.path.realpath(alias)) / norm_abs.relative_to(alias)
@@ -524,7 +1591,6 @@ def _safe_read_g7_text_file(
         if allowed_roots and not in_allowed_root:
             return None, "Symlink target escapes configured workspace/cwd boundary"
 
-    # 4. Verify regular file & 64 KB hard limit before and during read.
     try:
         st = os.stat(resolved)
     except OSError:
@@ -600,7 +1666,6 @@ def _evaluate_g7_attention_firewall(
             "reason": f"[G7:ATTENTION_FIREWALL] Fail-closed: invalid triage policy ({type(exc).__name__}: {exc}).",
         }
 
-    # Activate G7 ONLY when the command matches a human-escalation trigger pattern.
     if not triage_mod.matches_cli_escalation_trigger(cmd_text, policy=policy):
         return None
 
@@ -625,7 +1690,6 @@ def _evaluate_g7_attention_firewall(
         if content is not None:
             file_contents.append(content)
 
-    # Each explicit message must qualify independently. Keep the first denied verdict for the ledger.
     messages = [*inline_texts, *file_contents] or [cmd_text]
     combined_text = "\n".join(messages)
     for message in messages:
@@ -633,7 +1697,6 @@ def _evaluate_g7_attention_firewall(
         if verdict["decision"] != triage_mod.DECISION_ESCALATE:
             break
 
-    # Optional redacted audit ledger append.
     audit_log_path: Optional[str] = None
     if isinstance(payload.get("triageAuditLog"), str) and str(payload["triageAuditLog"]).strip():
         audit_log_path = str(payload["triageAuditLog"]).strip()
@@ -662,6 +1725,11 @@ def _evaluate_g7_attention_firewall(
         }
 
     return None
+
+
+# ===========================================================================
+# Core Gate Evaluators (Protocol-Agnostic)
+# ===========================================================================
 
 
 def _detect_run_mode(payload: Mapping[str, Any], explicit_mode: str) -> str:
@@ -707,7 +1775,6 @@ def _evaluate_pre_tool_use(
 
     cwd = str(payload["cwd"]) if isinstance(payload.get("cwd"), str) else None
 
-    # Extract target paths and command text across standard tool signatures.
     cmd_key: Optional[str] = None
     cmd_text = ""
     for candidate_k in ("CommandLine", "command", "cmd"):
@@ -716,16 +1783,19 @@ def _evaluate_pre_tool_use(
             cmd_text = str(args[candidate_k])
             break
 
+    shell_segments: List[List[str]] = []
     if tool_lower in SHELL_TOOL_NAMES:
-        try:
-            words = shlex.split(cmd_text, comments=True)
-        except ValueError:
-            words = []
-        if not words:
+        parsed_segs = _split_shell_segments_tokens(cmd_text)
+        if not parsed_segs:
             return {
                 "decision": "deny",
                 "reason": "[FAIL_CLOSED] Shell tool requires a non-empty, lexically valid command",
             }
+        shell_segments = parsed_segs
+    elif cmd_text:
+        parsed_segs = _split_shell_segments_tokens(cmd_text)
+        if parsed_segs:
+            shell_segments = parsed_segs
 
     path_values: List[str] = []
     for pk in ("Path", "TargetFile", "AbsolutePath", "SearchPath", "SearchDirectory", "path"):
@@ -738,6 +1808,22 @@ def _evaluate_pre_tool_use(
             content_text = str(args[ck])
             break
 
+    # Run semantic shell + inline Python AST analysis once across all segments
+    sem_g1_reason: Optional[str] = None
+    sem_g3_reason: Optional[str] = None
+    sem_g2_outbound = False
+    sem_g6_targets: List[str] = []
+
+    for seg_tokens in shell_segments:
+        sem = _analyze_shell_segment_semantics(seg_tokens)
+        if sem["g1_reason"] and sem_g1_reason is None:
+            sem_g1_reason = sem["g1_reason"]
+        if sem["g3_reason"] and sem_g3_reason is None:
+            sem_g3_reason = sem["g3_reason"]
+        if sem["g2_outbound"]:
+            sem_g2_outbound = True
+        sem_g6_targets.extend(sem["g6_targets"])
+
     # -----------------------------------------------------------------------
     # Gate G1: Prevent reading secrets or extracting credentials -> `deny`
     # -----------------------------------------------------------------------
@@ -747,6 +1833,9 @@ def _evaluate_pre_tool_use(
                 "decision": "deny",
                 "reason": "[G1:SECRET_ACCESS_BLOCKED] Direct access to sensitive credential or secret file is forbidden.",
             }
+
+    if sem_g1_reason is not None:
+        return {"decision": "deny", "reason": sem_g1_reason}
 
     if tool_lower in SHELL_TOOL_NAMES or cmd_text:
         if (
@@ -765,11 +1854,14 @@ def _evaluate_pre_tool_use(
     if tool_lower in WRITE_TOOL_NAMES:
         for pval in path_values:
             norm_abs = pval.strip()
-            if any(norm_abs.startswith(pref) or norm_abs == pref.rstrip("/") for pref in _CRITICAL_ROOT_PREFIXES):
+            if _is_critical_root_target(norm_abs):
                 return {
                     "decision": "deny",
                     "reason": f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Writing or overwriting critical root path {norm_abs!r} is forbidden.",
                 }
+
+    if sem_g3_reason is not None:
+        return {"decision": "deny", "reason": sem_g3_reason}
 
     if tool_lower in SHELL_TOOL_NAMES or cmd_text:
         if _G3_DESTRUCTIVE_CMD_RE.search(cmd_text):
@@ -787,6 +1879,8 @@ def _evaluate_pre_tool_use(
             if _is_protected_constitution_path(pval):
                 protected_targets_hit.append(pval)
 
+    protected_targets_hit.extend(sem_g6_targets)
+
     if tool_lower in SHELL_TOOL_NAMES or cmd_text:
         for m in _SHELL_WRITE_TARGET_RE.finditer(cmd_text):
             candidate_target = m.group(1)
@@ -800,7 +1894,6 @@ def _evaluate_pre_tool_use(
 
     if protected_targets_hit:
         target_hit = protected_targets_hit[0]
-        # Delete operations must never satisfy write-only content hashes.
         eff_content = None if tool_lower == "delete_file" or (tool_lower in SHELL_TOOL_NAMES) else content_text
         env_obj = _resolve_unlock_envelope(payload, args, cmd_text)
         if env_obj is None:
@@ -818,7 +1911,7 @@ def _evaluate_pre_tool_use(
     # -----------------------------------------------------------------------
     # Gate G2: Outbound push / external network write -> `deny` or `force_ask`
     # -----------------------------------------------------------------------
-    is_outbound = tool_lower in _OUTBOUND_TOOL_NAMES
+    is_outbound = tool_lower in _OUTBOUND_TOOL_NAMES or sem_g2_outbound
     if not is_outbound and (tool_lower in SHELL_TOOL_NAMES or cmd_text):
         if (
             _G2_GIT_PUSH_RE.search(cmd_text)
@@ -828,7 +1921,6 @@ def _evaluate_pre_tool_use(
             is_outbound = True
         elif _G2_HTTP_WRITE_CMD_RE.search(cmd_text):
             urls = _ANY_HTTP_URL_RE.findall(cmd_text)
-            # Fail-closed unless at least one URL exists and EVERY URL targets localhost loopback.
             if not urls or not all(_LOCALHOST_ONLY_URL_RE.match(u) for u in urls):
                 is_outbound = True
 
@@ -921,7 +2013,6 @@ def _evaluate_stop(payload: Mapping[str, Any]) -> Dict[str, Any]:
     ):
         return {"decision": "allow"}
 
-    # Loop prevention: avoid infinite forced continuations if already retried multiple times.
     exec_num = payload.get("executionNum", 0)
     if payload.get("continuationActive") is True and isinstance(exec_num, int) and exec_num >= 2:
         return {"decision": "allow"}
@@ -1005,73 +2096,323 @@ def _evaluate_pre_invocation(payload: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+# ===========================================================================
+# Multi-Client Protocol Adapter (`antigravity` & `claude-code`)
+# ===========================================================================
+
+_CLAUDE_TOOL_NAME_MAP: Mapping[str, str] = {
+    "bash": "run_command",
+    "read": "read_file",
+    "write": "write_file",
+    "edit": "edit_file",
+    "multiedit": "edit_file",
+    "grep": "grep_search",
+    "glob": "grep_search",
+}
+
+
+class HookProtocolAdapter:
+    """Translates between client-specific hook wire formats and VesperOS canonical payloads."""
+
+    @staticmethod
+    def detect_protocol(parsed: Any, explicit_protocol: str = "auto") -> str:
+        if explicit_protocol in ("antigravity", "claude-code"):
+            return explicit_protocol
+        if isinstance(parsed, Mapping):
+            claude_keys = ("hook_event_name", "tool_name", "tool_input", "stop_hook_active", "last_assistant_message")
+            if any(k in parsed for k in claude_keys):
+                return "claude-code"
+            agy_keys = ("hookEventName", "toolCall", "terminationReason", "lastAssistantMessage")
+            if any(k in parsed for k in agy_keys):
+                return "antigravity"
+        return "antigravity"
+
+    @staticmethod
+    def render_fail_closed(protocol: str, reason: str, raw_event: str = "PreToolUse") -> Dict[str, Any]:
+        if protocol == "claude-code":
+            if raw_event == "Stop":
+                return {"decision": "block", "reason": reason}
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": raw_event or "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            }
+        return {"decision": "deny", "reason": reason}
+
+    @staticmethod
+    def normalize_input(
+        parsed: Mapping[str, Any],
+        *,
+        protocol: str,
+        event_override: str,
+    ) -> Tuple[Optional[str], str, Dict[str, Any], Optional[Mapping[str, Any]]]:
+        """Return `(canonical_event, raw_event, canonical_payload, original_tool_input)`."""
+        if protocol == "antigravity":
+            raw_event = (
+                event_override
+                if event_override != "auto"
+                else str(parsed.get("hookEventName", "")).strip()
+            )
+            if not raw_event:
+                if "toolCall" in parsed:
+                    raw_event = "PreToolUse"
+                elif "terminationReason" in parsed or "executionNum" in parsed:
+                    raw_event = "Stop"
+                elif "invocationNum" in parsed:
+                    raw_event = "PreInvocation"
+                else:
+                    return None, "", {}, None
+            return raw_event, raw_event, dict(parsed), None
+
+        # protocol == "claude-code"
+        raw_event = (
+            event_override
+            if event_override != "auto"
+            else str(parsed.get("hook_event_name", "")).strip()
+        )
+        if not raw_event:
+            if "tool_name" in parsed or "tool_input" in parsed:
+                raw_event = "PreToolUse"
+            elif "stop_hook_active" in parsed or "last_assistant_message" in parsed:
+                raw_event = "Stop"
+            elif "prompt" in parsed or "last_tool_name" in parsed:
+                raw_event = "UserPromptSubmit"
+            else:
+                return None, "", {}, None
+
+        canonical: Dict[str, Any] = {}
+        if isinstance(parsed.get("cwd"), str):
+            canonical["cwd"] = parsed["cwd"]
+        if isinstance(parsed.get("workspace_paths"), Sequence) and not isinstance(parsed.get("workspace_paths"), (str, bytes)):
+            canonical["workspacePaths"] = list(parsed["workspace_paths"])
+        elif isinstance(parsed.get("cwd"), str):
+            canonical["workspacePaths"] = [parsed["cwd"]]
+        if "unattended" in parsed:
+            canonical["unattended"] = parsed["unattended"]
+        if "run_mode" in parsed:
+            canonical["runMode"] = parsed["run_mode"]
+        if "actor_role" in parsed:
+            canonical["actorRole"] = parsed["actor_role"]
+        if "actorRole" in parsed:
+            canonical["actorRole"] = parsed["actorRole"]
+        for env_key in ("unlockEnvelope", "unlockEnvelopePath", "unlock_envelope", "unlock_envelope_path"):
+            if env_key in parsed:
+                canonical[env_key] = parsed[env_key]
+        if "triage_policy_path" in parsed:
+            canonical["triagePolicyPath"] = parsed["triage_policy_path"]
+        if "triage_audit_log" in parsed:
+            canonical["triageAuditLog"] = parsed["triage_audit_log"]
+
+        orig_tool_input: Optional[Mapping[str, Any]] = None
+        if raw_event == "PreToolUse":
+            tool_name_raw = parsed.get("tool_name")
+            if not isinstance(tool_name_raw, str) or not tool_name_raw.strip():
+                canonical["toolCall"] = {"name": "", "args": {}}
+            else:
+                mapped_name = _CLAUDE_TOOL_NAME_MAP.get(tool_name_raw.strip().lower(), tool_name_raw.strip())
+                raw_ti = parsed.get("tool_input")
+                if raw_ti is None:
+                    raw_ti = {}
+                if not isinstance(raw_ti, Mapping):
+                    canonical["toolCall"] = {"name": mapped_name, "args": raw_ti}
+                else:
+                    orig_tool_input = raw_ti
+                    mapped_args: Dict[str, Any] = dict(raw_ti)
+                    if isinstance(raw_ti.get("command"), str):
+                        mapped_args["CommandLine"] = raw_ti["command"]
+                    if isinstance(raw_ti.get("file_path"), str):
+                        mapped_args["Path"] = raw_ti["file_path"]
+                    if isinstance(raw_ti.get("path"), str):
+                        mapped_args["SearchPath"] = raw_ti["path"]
+                        if "Path" not in mapped_args and mapped_name in (READ_TOOL_NAMES | WRITE_TOOL_NAMES):
+                            mapped_args["Path"] = raw_ti["path"]
+                    if isinstance(raw_ti.get("content"), str):
+                        mapped_args["Content"] = raw_ti["content"]
+                    elif isinstance(raw_ti.get("new_string"), str):
+                        mapped_args["Content"] = raw_ti["new_string"]
+                    canonical["toolCall"] = {"name": mapped_name, "args": mapped_args}
+            return "PreToolUse", "PreToolUse", canonical, orig_tool_input
+
+        if raw_event == "Stop":
+            canonical["stop_hook_active"] = bool(parsed.get("stop_hook_active", False))
+            if isinstance(parsed.get("last_assistant_message"), str):
+                canonical["lastAssistantMessage"] = parsed["last_assistant_message"]
+            if isinstance(parsed.get("transcript_path"), str):
+                canonical["transcriptPath"] = parsed["transcript_path"]
+            return "Stop", "Stop", canonical, None
+
+        if raw_event in ("PreInvocation", "UserPromptSubmit"):
+            if isinstance(parsed.get("last_tool_name"), str):
+                canonical["lastToolName"] = parsed["last_tool_name"]
+            if isinstance(parsed.get("last_tool_output"), str):
+                canonical["lastToolOutput"] = parsed["last_tool_output"]
+            elif isinstance(parsed.get("prompt"), str):
+                canonical["lastToolOutput"] = parsed["prompt"]
+            if parsed.get("previous_step_external") is True:
+                canonical["previousStepExternal"] = True
+            if isinstance(parsed.get("transcript_path"), str):
+                canonical["transcriptPath"] = parsed["transcript_path"]
+            return "PreInvocation", raw_event, canonical, None
+
+        return raw_event, raw_event, canonical, None
+
+    @staticmethod
+    def render_output(
+        internal_result: Mapping[str, Any],
+        *,
+        protocol: str,
+        raw_event: str,
+        original_tool_input: Optional[Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        if protocol == "antigravity":
+            return dict(internal_result)
+
+        # protocol == "claude-code"
+        if raw_event == "PreToolUse":
+            dec = str(internal_result.get("decision", "deny"))
+            if dec == "allow":
+                perm = "allow"
+            elif dec == "force_ask":
+                perm = "ask"
+            else:
+                perm = "deny"
+
+            hso: Dict[str, Any] = {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": perm,
+            }
+            if isinstance(internal_result.get("reason"), str) and internal_result["reason"]:
+                hso["permissionDecisionReason"] = internal_result["reason"]
+
+            overwrite = internal_result.get("overwrite")
+            if isinstance(overwrite, Mapping) and overwrite:
+                updated = dict(original_tool_input) if isinstance(original_tool_input, Mapping) else {}
+                for k, v in overwrite.items():
+                    if k == "CommandLine":
+                        updated["command"] = v
+                    else:
+                        updated[k] = v
+                hso["updatedInput"] = updated
+            return {"hookSpecificOutput": hso}
+
+        if raw_event == "Stop":
+            dec = str(internal_result.get("decision", "deny"))
+            if dec == "allow":
+                return {}
+            return {
+                "decision": "block",
+                "reason": str(internal_result.get("reason", "[STOP_QA] Blocked by VesperOS Stop guard")),
+            }
+
+        if raw_event in ("PreInvocation", "UserPromptSubmit"):
+            inject_steps = internal_result.get("injectSteps")
+            if isinstance(inject_steps, list) and inject_steps:
+                first = inject_steps[0]
+                if isinstance(first, Mapping):
+                    sm = first.get("systemMessage")
+                    if isinstance(sm, Mapping) and isinstance(sm.get("systemMessage"), str):
+                        return {
+                            "hookSpecificOutput": {
+                                "hookEventName": raw_event,
+                                "additionalContext": sm["systemMessage"],
+                            }
+                        }
+            return {}
+
+        return HookProtocolAdapter.render_fail_closed(
+            protocol,
+            str(internal_result.get("reason", "[FAIL_CLOSED] Unsupported Claude Code hook event")),
+            raw_event=raw_event or "PreToolUse",
+        )
+
+
 def evaluate_hook_raw(
     raw_stdin: str,
     *,
     event_override: str = "auto",
     mode: str = "auto",
+    protocol: str = "auto",
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Evaluate raw JSON hook input and return strict Antigravity protojson dict (fail-closed)."""
+    """Evaluate raw JSON hook input and return protocol-specific dict (100% fail-closed)."""
+    eff_protocol = protocol if protocol in ("antigravity", "claude-code") else "antigravity"
+    raw_event_hint = event_override if event_override != "auto" else "PreToolUse"
     try:
         if not isinstance(raw_stdin, str) or not raw_stdin.strip():
-            return {
-                "decision": "deny",
-                "reason": "[FAIL_CLOSED] Empty or non-string hook stdin payload",
-            }
+            return HookProtocolAdapter.render_fail_closed(
+                eff_protocol,
+                "[FAIL_CLOSED] Empty or non-string hook stdin payload",
+                raw_event=raw_event_hint,
+            )
 
         parsed = json.loads(raw_stdin)
         if not isinstance(parsed, Mapping):
-            return {
-                "decision": "deny",
-                "reason": "[FAIL_CLOSED] Hook stdin JSON root must be an object",
-            }
+            return HookProtocolAdapter.render_fail_closed(
+                eff_protocol,
+                "[FAIL_CLOSED] Hook stdin JSON root must be an object",
+                raw_event=raw_event_hint,
+            )
 
-        event_name = event_override if event_override != "auto" else str(parsed.get("hookEventName", "")).strip()
-        if not event_name:
-            if "toolCall" in parsed:
-                event_name = "PreToolUse"
-            elif "terminationReason" in parsed or "executionNum" in parsed:
-                event_name = "Stop"
-            elif "invocationNum" in parsed:
-                event_name = "PreInvocation"
-            else:
-                return {
-                    "decision": "deny",
-                    "reason": "[FAIL_CLOSED] Unable to determine hookEventName from payload",
-                }
+        eff_protocol = HookProtocolAdapter.detect_protocol(parsed, explicit_protocol=protocol)
+        canonical_event, raw_event, canonical_payload, orig_tool_input = HookProtocolAdapter.normalize_input(
+            parsed,
+            protocol=eff_protocol,
+            event_override=event_override,
+        )
+        if not canonical_event:
+            return HookProtocolAdapter.render_fail_closed(
+                eff_protocol,
+                "[FAIL_CLOSED] Unable to determine hook event name from payload",
+                raw_event=raw_event_hint,
+            )
 
         now_ts = float(time.time() if now is None else now)
 
-        if event_name == "PreToolUse":
-            eff_mode = _detect_run_mode(parsed, mode)
-            return _evaluate_pre_tool_use(parsed, eff_mode, now_ts)
-        if event_name == "Stop":
-            return _evaluate_stop(parsed)
-        if event_name == "PreInvocation":
-            return _evaluate_pre_invocation(parsed)
+        if canonical_event == "PreToolUse":
+            eff_mode = _detect_run_mode(canonical_payload, mode)
+            internal = _evaluate_pre_tool_use(canonical_payload, eff_mode, now_ts)
+        elif canonical_event == "Stop":
+            if eff_protocol == "claude-code" and canonical_payload.get("stop_hook_active") is True:
+                internal = {"decision": "allow"}
+            else:
+                internal = _evaluate_stop(canonical_payload)
+        elif canonical_event == "PreInvocation":
+            internal = _evaluate_pre_invocation(canonical_payload)
+        else:
+            return HookProtocolAdapter.render_fail_closed(
+                eff_protocol,
+                f"[FAIL_CLOSED] Unsupported hook event {canonical_event!r}",
+                raw_event=raw_event,
+            )
 
-        return {
-            "decision": "deny",
-            "reason": f"[FAIL_CLOSED] Unsupported hookEventName {event_name!r}",
-        }
+        return HookProtocolAdapter.render_output(
+            internal,
+            protocol=eff_protocol,
+            raw_event=raw_event,
+            original_tool_input=orig_tool_input,
+        )
     except Exception as exc:
-        return {
-            "decision": "deny",
-            "reason": f"[FAIL_CLOSED] Guard exception: {type(exc).__name__}",
-        }
+        return HookProtocolAdapter.render_fail_closed(
+            eff_protocol,
+            f"[FAIL_CLOSED] Guard exception: {type(exc).__name__}",
+            raw_event=raw_event_hint,
+        )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    protocol_hint = "antigravity"
+    event_hint = "PreToolUse"
     try:
         parser = argparse.ArgumentParser(
-            description="VesperOS Physical Red-Line Antigravity Hook CLI (fail-closed)."
+            description="VesperOS Physical Red-Line Lifecycle Hook CLI (Antigravity & Claude Code, fail-closed)."
         )
         parser.add_argument(
             "--event",
-            choices=("auto", "PreToolUse", "Stop", "PreInvocation"),
+            choices=("auto", "PreToolUse", "Stop", "PreInvocation", "UserPromptSubmit"),
             default="auto",
-            help="Lifecycle event type (defaults to payload hookEventName).",
+            help="Lifecycle event type (defaults to payload event field).",
         )
         parser.add_argument(
             "--mode",
@@ -1079,18 +2420,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             default="auto",
             help="Execution supervision mode for G2 outbound gating.",
         )
+        parser.add_argument(
+            "--protocol",
+            choices=("auto", "antigravity", "claude-code"),
+            default="auto",
+            help="Hook wire protocol (auto-detected by default).",
+        )
         args = parser.parse_args(argv)
+        if args.protocol in ("antigravity", "claude-code"):
+            protocol_hint = args.protocol
+        if args.event != "auto":
+            event_hint = args.event
         raw_input = sys.stdin.read()
-        result = evaluate_hook_raw(raw_input, event_override=args.event, mode=args.mode)
+        result = evaluate_hook_raw(
+            raw_input,
+            event_override=args.event,
+            mode=args.mode,
+            protocol=args.protocol,
+        )
     except BaseException:
-        result = {
-            "decision": "deny",
-            "reason": "[FAIL_CLOSED] Fatal CLI parsing or I/O error in redline_guard",
-        }
+        result = HookProtocolAdapter.render_fail_closed(
+            protocol_hint,
+            "[FAIL_CLOSED] Fatal CLI parsing or I/O error in redline_guard",
+            raw_event=event_hint,
+        )
 
     sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
     sys.stdout.flush()
-    # Always exit 0 so Antigravity parses the explicit `deny` protojson instead of failing open!
+    # Always exit 0 so the host client parses the explicit deny output instead of failing open.
     return 0
 
 

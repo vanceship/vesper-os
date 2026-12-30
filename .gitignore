@@ -20,3 +20,9 @@ __pycache__/
 # Runtime undo journals & ephemeral worktrees
 .vesper_journal/
 .vesper_worktrees/
+
+# Build, packaging & test caches
+build/
+dist/
+*.egg-info/
+.pytest_cache/

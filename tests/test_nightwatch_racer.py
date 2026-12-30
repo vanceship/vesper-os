@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 import tempfile
+import time
 import unittest
 from typing import Dict, List
 
@@ -462,6 +464,110 @@ class NightwatchRacerTest(unittest.TestCase):
                 self.assertEqual(parent_entries_seen[0], ["workspace"])
             finally:
                 racer2.close()
+
+    def test_v13_multiprocess_parallel_isolation_timeout_and_closure_fallback(self) -> None:
+        """V1.3: 验证 5 路子进程真并行耗时显著小于串行、单路超时/崩溃故障隔离、父目录隔离与不可 pickle 闭包降级。"""
+        with tempfile.TemporaryDirectory(prefix="vesper_mp_race_") as tmp:
+            tmp_dir = Path(tmp).resolve()
+            racer = racer_mod.NightwatchRacer(tmp_dir / "brain.db")
+            try:
+                # 1. 5 路子进程各 sleep(0.25) -> 并行耗时显著低于串行 (>=1.25s)
+                def _cmd_branch(qual: float, inv: int, poison: bool = False) -> List[str]:
+                    code = (
+                        "import json, os, pathlib, time; "
+                        "time.sleep(0.25); "
+                        "wd = pathlib.Path(os.environ['VESPER_WORK_DIR']); "
+                        "(wd / 'lane.txt').write_text(os.environ['VESPER_BRANCH_ID'], encoding='utf-8'); "
+                        "parent_items = [p.name for p in wd.parent.iterdir()]; "
+                        f"out = {{'branch_id': os.environ['VESPER_BRANCH_ID'], 'invariants_ok': {inv}, "
+                        f"'quality': {qual}, 'exec_cost': 0.5, 'parent_items': parent_items, "
+                        f"'__known_defect_injected__': {poison!r}}}; "
+                        "print(json.dumps(out))"
+                    )
+                    return [sys.executable, "-B", "-c", code]
+
+                mp_branches = [
+                    racer_mod.BranchSpec("mp_01", command=_cmd_branch(0.81, 3)),
+                    racer_mod.BranchSpec("mp_02", command=_cmd_branch(0.95, 4)),  # expected winner
+                    racer_mod.BranchSpec("mp_03", command=_cmd_branch(0.88, 3)),
+                    racer_mod.BranchSpec("mp_04", command=_cmd_branch(0.79, 2)),
+                    racer_mod.BranchSpec("mp_05_adv", command=_cmd_branch(0.99, 5, poison=True), is_adversarial=True),
+                ]
+
+                t0 = time.monotonic()
+                res_mp = racer.run_race(
+                    contract_id="ctr_mp_01",
+                    lane="infra_ops",
+                    branches=mp_branches,
+                    oracle_fn=_make_standard_oracle,
+                    output_root=tmp_dir / "out_mp",
+                    quota_cost_pct=1.0,
+                    race_id="race_mp_01",
+                    parallel=True,
+                    max_workers=5,
+                    branch_timeout_sec=10.0,
+                )
+                elapsed_mp = time.monotonic() - t0
+                self.assertEqual(res_mp["status"], "COMPLETED")
+                self.assertEqual(res_mp["execution_mode"], "multiprocess")
+                self.assertEqual(res_mp["winner_branch"], "mp_02")
+                self.assertLess(elapsed_mp, 0.95, msg=f"Parallel 5x0.25s race took {elapsed_mp:.3f}s")
+
+                # Verify persisted summary_json records execution_mode == multiprocess & isolated parent dirs
+                row = racer.conn.execute(
+                    "SELECT summary_json FROM races WHERE race_id = 'race_mp_01'"
+                ).fetchone()
+                summary = json.loads(row["summary_json"])
+                self.assertEqual(summary["execution_mode"], "multiprocess")
+                for br in summary["branches"]:
+                    self.assertEqual(br["candidate"]["parent_items"], ["workspace"])
+
+                # 2. Fault isolation: 1 branch times out & 1 branch crashes nonzero -> healthy branches still win
+                timeout_cmd = [sys.executable, "-B", "-c", "import time; time.sleep(5.0)"]
+                crash_cmd = [sys.executable, "-B", "-c", "import sys; sys.exit(42)"]
+                fault_branches = [
+                    racer_mod.BranchSpec("f_timeout", command=timeout_cmd),
+                    racer_mod.BranchSpec("f_crash", command=crash_cmd),
+                    racer_mod.BranchSpec("f_ok_a", command=_cmd_branch(0.85, 3)),
+                    racer_mod.BranchSpec("f_ok_b", command=_cmd_branch(0.92, 4)),
+                    racer_mod.BranchSpec("f_adv", command=_cmd_branch(0.99, 5, poison=True), is_adversarial=True),
+                ]
+                res_fault = racer.run_race(
+                    contract_id="ctr_mp_fault",
+                    lane="infra_ops",
+                    branches=fault_branches,
+                    oracle_fn=_make_standard_oracle,
+                    output_root=tmp_dir / "out_fault",
+                    quota_cost_pct=1.0,
+                    race_id="race_mp_fault",
+                    parallel=True,
+                    max_workers=5,
+                    branch_timeout_sec=0.4,
+                )
+                self.assertEqual(res_fault["status"], "COMPLETED")
+                self.assertEqual(res_fault["execution_mode"], "multiprocess")
+                self.assertEqual(res_fault["winner_branch"], "f_ok_b")
+
+                # 3. Closure/lambda with parallel=True smoothly falls back to `inprocess_fallback`
+                closure_branches = _build_four_isolated_candidates([])
+                res_fb = racer.run_race(
+                    contract_id="ctr_mp_fb",
+                    lane="work_ops",
+                    branches=closure_branches,
+                    oracle_fn=_make_standard_oracle,
+                    output_root=tmp_dir / "out_fb",
+                    quota_cost_pct=1.0,
+                    race_id="race_mp_fb",
+                    parallel=True,
+                )
+                self.assertEqual(res_fb["status"], "COMPLETED")
+                self.assertEqual(res_fb["execution_mode"], "inprocess_fallback")
+                row_fb = racer.conn.execute(
+                    "SELECT summary_json FROM races WHERE race_id = 'race_mp_fb'"
+                ).fetchone()
+                self.assertEqual(json.loads(row_fb["summary_json"])["execution_mode"], "inprocess_fallback")
+            finally:
+                racer.close()
 
 
 if __name__ == "__main__":

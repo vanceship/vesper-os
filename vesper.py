@@ -29,6 +29,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -740,7 +741,14 @@ def cmd_arbitrate(args: argparse.Namespace, state_dir: Path, as_json: bool) -> i
         _emit_output(err, as_json=as_json, plain_text=f"error: {err['error']}")
         return 2
 
-    arbiter = ha_mod.HealArbiter(repo_dir=repo_dir, sandbox_no_net=args.sandbox_no_net)
+    if args.sandbox_no_net:
+        eff_no_net: Optional[bool] = True
+    elif args.allow_network:
+        eff_no_net = False
+    else:
+        eff_no_net = None
+
+    arbiter = ha_mod.HealArbiter(repo_dir=repo_dir, sandbox_no_net=eff_no_net)
     decision = arbiter.evaluate(
         payload,
         base_ref=args.base_ref,
@@ -822,12 +830,6 @@ def _write_synthetic_demo_atoms(atoms_dir: Path) -> None:
 
 def _run_synthetic_heal_arbiter_demo(ha_mod: ModuleType, adapters_mod: ModuleType) -> Dict[str, Any]:
     """在一次性临时合成 Git 仓中执行真实 4 关建设性自愈仲裁，并在退出时 100% 物理销毁临时仓。"""
-    runner = adapters_mod.MacOsSandboxExecRunner()
-    probe_no_net = False
-    if runner.is_no_network_supported():
-        probe_res = runner.run(["/usr/bin/true"], cwd=Path(tempfile.gettempdir()), timeout_sec=5.0, no_network=True)
-        probe_no_net = probe_res.returncode == 0
-
     temp_repo_holder: Optional[Path] = None
     with tempfile.TemporaryDirectory(prefix="vesper_synth_git_") as tmp_root:
         root_path = Path(tmp_root).resolve()
@@ -910,7 +912,7 @@ def _run_synthetic_heal_arbiter_demo(ha_mod: ModuleType, adapters_mod: ModuleTyp
             "timeout_sec": 15.0,
         }
 
-        arbiter = ha_mod.HealArbiter(repo_dir=repo_dir, sandbox_no_net=probe_no_net)
+        arbiter = ha_mod.HealArbiter(repo_dir=repo_dir, sandbox_no_net=None)
         decision = arbiter.evaluate(finding_payload, finding_base_dir=root_path)
 
     cleaned = temp_repo_holder is not None and not temp_repo_holder.exists()
@@ -1977,16 +1979,8 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     git_bin = shutil.which("git")
     say_bin = "/usr/bin/say" if Path("/usr/bin/say").is_file() else shutil.which("say")
     sb_runner = adapters_mod.MacOsSandboxExecRunner()
-    sb_supported = sb_runner.is_no_network_supported()
-    sb_usable = False
-    if sb_supported:
-        probe = sb_runner.run(
-            ["/usr/bin/true"],
-            cwd=Path(tempfile.gettempdir()),
-            timeout_sec=5.0,
-            no_network=True,
-        )
-        sb_usable = probe.returncode == 0
+    sb_bin_exists = sys.platform == "darwin" and sb_runner.SANDBOX_BIN.is_file()
+    sb_usable = sb_runner.is_no_network_supported()
 
     jj_adapter = adapters_mod.JjVcsUndoAdapter()
     srt_adapter = adapters_mod.SrtSandboxRunnerAdapter()
@@ -2003,22 +1997,23 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             "binary": say_bin,
         },
         "sandbox-exec": {
-            "available": sb_supported,
+            "available": sb_usable,
+            "binary_present": sb_bin_exists,
             "usable_in_current_env": sb_usable,
             "required": False,
-            "binary": str(sb_runner.SANDBOX_BIN) if sb_supported else None,
+            "binary": str(sb_runner.SANDBOX_BIN) if sb_bin_exists else None,
         },
         "jj": {
             "available": jj_adapter.is_available(),
             "required": False,
-            "phase": "phase3_optional",
+            "status": "experimental_reserved",
             "binary": shutil.which(jj_adapter.jj_binary),
         },
         "srt": {
             "available": srt_adapter.is_available(),
             "required": False,
-            "phase": "phase3_optional",
-            "binary": shutil.which(srt_adapter.srt_binary),
+            "status": "ready_optional",
+            "binary": srt_adapter._resolve_binary(),
         },
     }
 
@@ -2354,6 +2349,352 @@ def cmd_event_tick(args: argparse.Namespace, state_dir: Path, as_json: bool) -> 
 
 
 # =============================================================================
+# 14. `sign-envelope`
+# =============================================================================
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp_", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(text.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(path))
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def cmd_sign_envelope(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    rg_mod = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
+    in_path = Path(args.input).expanduser().resolve()
+    if not in_path.is_file():
+        err = {"ok": False, "error": f"Input envelope JSON not found: {in_path}"}
+        _emit_output(err, as_json=as_json, plain_text=f"error: {err['error']}")
+        return 2
+
+    try:
+        raw_obj = json.loads(in_path.read_text(encoding="utf-8"))
+        signed = rg_mod.sign_envelope(
+            raw_obj,
+            alg=args.alg,
+            key_id=args.key_id,
+            key_file=args.key_file,
+            nonce=args.nonce,
+        )
+    except (ValueError, RuntimeError, OSError, json.JSONDecodeError) as exc:
+        err = {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
+        _emit_output(err, as_json=as_json, plain_text=f"error: {exc}")
+        return 1
+
+    signed_json = json.dumps(signed, ensure_ascii=False, indent=2) + "\n"
+    if args.output is not None:
+        out_path = Path(args.output).expanduser().resolve()
+        _atomic_write_text(out_path, signed_json)
+        meta = {
+            "ok": True,
+            "output_path": str(out_path),
+            "envelope_id": signed.get("envelope_id"),
+            "sig_alg": signed.get("sig_alg"),
+            "key_id": signed.get("key_id"),
+            "nonce": signed.get("nonce"),
+        }
+        _emit_output(
+            meta,
+            as_json=as_json,
+            plain_text=f"Signed envelope ({meta['sig_alg']}, key_id={meta['key_id']}) -> {out_path}",
+        )
+        return 0
+
+    # No --output specified: emit signed envelope JSON directly (never echoes secret key material).
+    sys.stdout.write(signed_json)
+    sys.stdout.flush()
+    return 0
+
+
+# =============================================================================
+# 15. `install-hooks`
+# =============================================================================
+
+
+def _build_hooks_config(
+    *,
+    client: str,
+    protocol: str,
+    mode: Optional[str],
+    guard_path: Path,
+    python_bin: str,
+) -> Dict[str, Any]:
+    eff_protocol = client if protocol == "auto" else protocol
+    py_q = shlex.quote(python_bin)
+    guard_q = shlex.quote(str(guard_path))
+    mode_suffix = f" --mode {mode}" if mode else ""
+
+    def _cmd(event_name: str) -> str:
+        return (
+            f"PYTHONDONTWRITEBYTECODE=1 {py_q} -B {guard_q} "
+            f"--protocol {eff_protocol} --event {event_name}{mode_suffix}"
+        )
+
+    if client == "antigravity":
+        return {
+            "vesper-redline-guard": {
+                "enabled": True,
+                "PreToolUse": [
+                    {
+                        "matcher": "*",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": _cmd("PreToolUse"),
+                                "timeout": 10,
+                            }
+                        ],
+                    }
+                ],
+                "PreInvocation": [
+                    {
+                        "type": "command",
+                        "command": _cmd("PreInvocation"),
+                        "timeout": 5,
+                    }
+                ],
+                "Stop": [
+                    {
+                        "type": "command",
+                        "command": _cmd("Stop"),
+                        "timeout": 5,
+                    }
+                ],
+            }
+        }
+
+    # client == "claude-code"
+    return {
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": _cmd("PreToolUse"),
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ],
+            "Stop": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": _cmd("Stop"),
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ],
+            "UserPromptSubmit": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": _cmd("UserPromptSubmit"),
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ],
+        }
+    }
+
+
+def _is_vesper_hook_entry(entry: Any) -> bool:
+    if not isinstance(entry, Mapping):
+        return False
+    hooks_list = entry.get("hooks")
+    if isinstance(hooks_list, list):
+        for h in hooks_list:
+            if isinstance(h, Mapping) and "redline_guard.py" in str(h.get("command", "")):
+                return True
+    if "redline_guard.py" in str(entry.get("command", "")):
+        return True
+    return False
+
+
+def cmd_install_hooks(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    guard_path = (REPO_ROOT / "03_guards" / "redline_guard.py").resolve()
+    if not guard_path.is_file():
+        err = {"ok": False, "error": f"redline_guard.py not found at {guard_path}"}
+        _emit_output(err, as_json=as_json, plain_text=f"error: {err['error']}")
+        return 1
+
+    generated = _build_hooks_config(
+        client=args.client,
+        protocol=args.protocol,
+        mode=args.mode,
+        guard_path=guard_path,
+        python_bin=sys.executable,
+    )
+
+    # Never touch ~/.gemini/ or ~/.claude/ automatically; without --output, behave as --dry-run.
+    if args.dry_run or args.output is None:
+        sys.stdout.write(json.dumps(generated, ensure_ascii=False, indent=2) + "\n")
+        sys.stdout.flush()
+        return 0
+
+    out_path = Path(args.output).expanduser().resolve()
+    merged: Dict[str, Any]
+    if out_path.exists():
+        raw_existing = json.loads(out_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_existing, dict):
+            raise ValueError(f"Existing hooks config must be a JSON object: {out_path}")
+        merged = dict(raw_existing)
+        if args.client == "antigravity":
+            merged["vesper-redline-guard"] = generated["vesper-redline-guard"]
+        else:
+            existing_hooks = merged.get("hooks")
+            if existing_hooks is None:
+                existing_hooks = {}
+            if not isinstance(existing_hooks, dict):
+                raise ValueError("Existing 'hooks' field must be a JSON object")
+            new_hooks = dict(existing_hooks)
+            for ev_name, ev_entries in generated["hooks"].items():
+                prev_list = new_hooks.get(ev_name)
+                if prev_list is None:
+                    prev_list = []
+                if not isinstance(prev_list, list):
+                    raise ValueError(f"Existing hooks.{ev_name} must be a JSON list")
+                preserved = [item for item in prev_list if not _is_vesper_hook_entry(item)]
+                new_hooks[ev_name] = [*preserved, *ev_entries]
+            merged["hooks"] = new_hooks
+    else:
+        merged = generated
+
+    _atomic_write_text(out_path, json.dumps(merged, ensure_ascii=False, indent=2) + "\n")
+    res = {
+        "ok": True,
+        "client": args.client,
+        "output_path": str(out_path),
+        "guard_path": str(guard_path),
+        "merged": True,
+    }
+    _emit_output(
+        res,
+        as_json=as_json,
+        plain_text=f"Installed {args.client} VesperOS hooks -> {out_path}",
+    )
+    return 0
+
+
+# =============================================================================
+# 16. `emit-timer`
+# =============================================================================
+
+
+def cmd_emit_timer(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    ek_mod = load_vesper_module("vesper_event_kernel", "02_kernel/event_kernel.py")
+    vesper_script = (REPO_ROOT / "vesper.py").resolve()
+    target = args.target
+    interval = int(args.interval)
+    default_label = "local.vesper.event-tick" if target == "launchd" else "vesper-event-tick"
+    label = str(args.label).strip() if args.label else default_label
+
+    if target == "launchd":
+        plist_xml = ek_mod.render_launchd_plist(
+            label=label,
+            interval_sec=interval,
+            state_dir=state_dir,
+            python_executable=sys.executable,
+            vesper_script=vesper_script,
+        )
+        if args.output is not None:
+            out_path = Path(args.output).expanduser().resolve()
+            _atomic_write_text(out_path, plist_xml)
+            payload = {
+                "ok": True,
+                "target": "launchd",
+                "label": label,
+                "interval_sec": interval,
+                "output_path": str(out_path),
+            }
+            _emit_output(payload, as_json=as_json, plain_text=f"Wrote launchd plist -> {out_path}")
+            return 0
+        if as_json:
+            _emit_output(
+                {
+                    "ok": True,
+                    "target": "launchd",
+                    "label": label,
+                    "interval_sec": interval,
+                    "plist": plist_xml,
+                },
+                as_json=True,
+            )
+        else:
+            sys.stdout.write(plist_xml)
+            sys.stdout.flush()
+        return 0
+
+    # target == "systemd"
+    units = ek_mod.render_systemd_units(
+        label=label,
+        interval_sec=interval,
+        state_dir=state_dir,
+        python_executable=sys.executable,
+        vesper_script=vesper_script,
+    )
+    if args.output is not None:
+        out_dir = Path(args.output).expanduser().resolve()
+        if out_dir.exists() and not out_dir.is_dir():
+            raise NotADirectoryError(f"--output for systemd must be a directory: {out_dir}")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        svc_path = out_dir / units["service_filename"]
+        tmr_path = out_dir / units["timer_filename"]
+        _atomic_write_text(svc_path, units["service"])
+        _atomic_write_text(tmr_path, units["timer"])
+        payload = {
+            "ok": True,
+            "target": "systemd",
+            "label": label,
+            "interval_sec": interval,
+            "service_path": str(svc_path),
+            "timer_path": str(tmr_path),
+        }
+        _emit_output(
+            payload,
+            as_json=as_json,
+            plain_text=f"Wrote systemd units -> {svc_path} & {tmr_path}",
+        )
+        return 0
+
+    if as_json:
+        _emit_output(
+            {
+                "ok": True,
+                "target": "systemd",
+                "label": label,
+                "interval_sec": interval,
+                **units,
+            },
+            as_json=True,
+        )
+    else:
+        combined = (
+            f"# --- {units['service_filename']} ---\n{units['service']}\n"
+            f"# --- {units['timer_filename']} ---\n{units['timer']}"
+        )
+        sys.stdout.write(combined)
+        sys.stdout.flush()
+    return 0
+
+
+# =============================================================================
 # Argument Parser Construction
 # =============================================================================
 
@@ -2454,7 +2795,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_arb.add_argument("--repo", type=Path, default=Path("."), help="目标 Git 仓库路径。")
     p_arb.add_argument("--finding", type=str, required=True, help="finding.json 文件路径或内联 JSON 字符串。")
     p_arb.add_argument("--base-ref", type=str, default="HEAD", help="基准 Git 引用（默认 HEAD）。")
-    p_arb.add_argument("--sandbox-no-net", action="store_true", help="启用 macOS sandbox-exec 断网沙盒执行门禁命令。")
+    arb_net = p_arb.add_mutually_exclusive_group()
+    arb_net.add_argument("--sandbox-no-net", action="store_true", default=False, help="强制启用断网沙盒（宿主不支持时 fail-closed 报错）。")
+    arb_net.add_argument("--allow-network", action="store_true", default=False, help="显式豁免默认断网沙盒，允许门禁命令访问网络。")
 
     # 7. nightwatch-demo
     p_demo = sub.add_parser("nightwatch-demo", help="串联全 5 层跑通完整合成端到端夜航闭环演练。")
@@ -2519,6 +2862,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_tick.add_argument("--force-flush", action="store_true", help="强制冲刷待聚合批次。")
     p_tick.add_argument("--now", type=float, default=None, help="可选确定性 Unix 时间戳（秒）。")
 
+    # 14. sign-envelope
+    p_sign = sub.add_parser("sign-envelope", help="离线对 G6 解锁信封执行密码学签名（hmac-sha256 / ssh-ed25519）。")
+    _attach_global_flags(p_sign, prefix="sub_")
+    p_sign.add_argument("--input", type=Path, required=True, help="待签发的解锁信封 JSON 文件路径。")
+    p_sign.add_argument("--alg", choices=("hmac-sha256", "ssh-ed25519"), required=True, help="密码学签名算法。")
+    p_sign.add_argument("--key-id", type=str, required=True, help="签名密钥标识或 SSH principal 名称。")
+    p_sign.add_argument("--key-file", type=Path, default=None, help="Ed25519 私钥路径或 HMAC 密钥文件路径（HMAC 亦可读 VESPER_ENVELOPE_HMAC_KEY）。")
+    p_sign.add_argument("--nonce", type=str, default=None, help="可选自定义随机 nonce（省略则自动生成 128-bit 随机串）。")
+    p_sign.add_argument("--output", type=Path, default=None, help="可选签名信封输出路径（省略则直接输出 JSON 到 stdout）。")
+
+    # 15. install-hooks
+    p_hooks = sub.add_parser("install-hooks", help="生成或安全合并 Antigravity / Claude Code 物理红线钩子配置。")
+    _attach_global_flags(p_hooks, prefix="sub_")
+    p_hooks.add_argument("--client", choices=("antigravity", "claude-code"), required=True, help="目标客户端类型。")
+    p_hooks.add_argument("--output", type=Path, default=None, help="可选输出 JSON 路径（省略则仅输出到 stdout，绝不自动改写用户家目录）。")
+    p_hooks.add_argument("--dry-run", action="store_true", help="仅向 stdout 打印合法配置 JSON，不写磁盘。")
+    p_hooks.add_argument("--mode", choices=("interactive", "unattended"), default=None, help="可选固定运行监督模式。")
+    p_hooks.add_argument("--protocol", choices=("auto", "antigravity", "claude-code"), default="auto", help="钩子协议模式（默认随 --client 匹配）。")
+
+    # 16. emit-timer
+    p_timer = sub.add_parser("emit-timer", help="生成 launchd (.plist) 或 systemd (.service + .timer) 零空转脉冲调度模板。")
+    _attach_global_flags(p_timer, prefix="sub_")
+    p_timer.add_argument("--target", choices=("launchd", "systemd"), required=True, help="目标调度器类型。")
+    p_timer.add_argument("--interval", type=int, default=300, help="定时脉冲间隔秒数（必须 >= 10，默认 300）。")
+    p_timer.add_argument("--label", type=str, default=None, help="任务标签（仅限 [A-Za-z0-9._-]+）。")
+    p_timer.add_argument("--output", type=Path, default=None, help="可选输出路径（launchd 为文件路径，systemd 为输出目录；省略则仅输出到 stdout）。")
+
     return parser
 
 
@@ -2559,6 +2929,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "compile-rules": cmd_compile_rules,
         "scan-cache-bench": cmd_scan_cache_bench,
         "event-tick": cmd_event_tick,
+        "sign-envelope": cmd_sign_envelope,
+        "install-hooks": cmd_install_hooks,
+        "emit-timer": cmd_emit_timer,
     }
     handler = dispatch[args.subcmd]
     try:
@@ -2571,7 +2944,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not parent.is_dir():
                 raise NotADirectoryError(f"State path is not a directory: {parent}")
         return handler(args, state_dir=state_dir, as_json=as_json)
-    except (OSError, sqlite3.Error, ValueError, OverflowError) as exc:
+    except (OSError, sqlite3.Error, ValueError, OverflowError, RuntimeError) as exc:
         error = {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
         _emit_output(error, as_json=as_json, plain_text=f"error: {exc}")
         return 1
