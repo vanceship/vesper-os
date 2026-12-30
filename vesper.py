@@ -2766,6 +2766,9 @@ def cmd_emit_timer(args: argparse.Namespace, state_dir: Path, as_json: bool) -> 
 # 17. `jit`, 18. `tournament`, 19. `evolve` (Thin Standalone Module Dispatch)
 # =============================================================================
 
+# Subcommands whose success output is always JSON: their errors must be JSON too.
+_ALWAYS_JSON_SUBCMDS = frozenset({"jit", "tournament", "evolve"})
+
 
 def cmd_jit(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     jit_mod = load_vesper_module("vesper_jit_crystallizer", "05_engines/jit_crystallizer.py")
@@ -2836,7 +2839,16 @@ def cmd_tournament(args: argparse.Namespace, state_dir: Path, as_json: bool) -> 
     bank = arena_mod.ImmunityBank(bank_path)
     if act == "immunity-list":
         seeds = bank.list_seeds()
-        _emit_output({"ok": True, "bank": str(bank_path), "count": len(seeds), "seeds": seeds}, as_json=True)
+        _emit_output(
+            {
+                "ok": True,
+                "bank": str(bank_path),
+                "count": len(seeds),
+                "corrupt_lines": int(getattr(bank, "last_corrupt_lines", 0)),
+                "seeds": seeds,
+            },
+            as_json=True,
+        )
         return 0
     code_text = Path(args.test_file).expanduser().read_text(encoding="utf-8") if args.test_file else None
     cmd_val = json.loads(args.command_json) if args.command_json else None
@@ -3257,7 +3269,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return handler(args, state_dir=state_dir, as_json=as_json)
     except (OSError, sqlite3.Error, ValueError, OverflowError, RuntimeError) as exc:
         error = {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
-        _emit_output(error, as_json=as_json, plain_text=f"error: {exc}")
+        _emit_output(error, as_json=as_json or args.subcmd in _ALWAYS_JSON_SUBCMDS, plain_text=f"error: {exc}")
+        return 1
+    except Exception as exc:  # module-specific errors (e.g. JitCrystallizerError, TournamentArenaError, KeyError)
+        error = {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
+        _emit_output(error, as_json=as_json or args.subcmd in _ALWAYS_JSON_SUBCMDS, plain_text=f"error: {exc}")
         return 1
 
 

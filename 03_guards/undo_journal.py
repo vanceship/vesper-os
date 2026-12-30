@@ -875,6 +875,15 @@ class UndoJournal:
         ts = float(time.time() if now is None else now)
 
         # Lock 6: Restore Collision Guard
+        # `original_path` was recorded fully resolved, so any symlink now present on an existing
+        # ancestor was planted after tombstoning: refuse instead of writing through it.
+        for ancestor in orig_path.parents:
+            if os.path.lexists(ancestor) and stat.S_ISLNK(os.lstat(ancestor).st_mode):
+                raise TombstoneError(
+                    "SYMLINK_REFUSED",
+                    f"Restore destination has a symlinked ancestor directory: {ancestor}",
+                    details={"symlink_component": str(ancestor)},
+                )
         if os.path.lexists(orig_path):
             lst = os.lstat(orig_path)
             if stat.S_ISLNK(lst.st_mode):
@@ -965,15 +974,34 @@ class UndoJournal:
     def tombstone_prune(self, *, now: Optional[float] = None) -> Dict[str, Any]:
         """Purge expired tombstone vault files strictly inside `journal_dir/tombstones`."""
         self._ensure_tombstone_vault()
+        if now is not None and (isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(float(now))):
+            raise TombstoneError("INVALID_NOW", f"tombstone_prune now must be a finite number (got {now!r})")
         ts = float(time.time() if now is None else now)
         state = self._read_tombstone_state()
         pruned_ids: List[str] = []
         remaining_count = 0
 
+        # Validate every active record BEFORE deleting anything (fail closed on tampered ledgers).
+        min_ttl_sec = MIN_TOMBSTONE_TTL_DAYS * 86400.0
+        expiry_by_id: Dict[str, float] = {}
+        for tid, rec in state.items():
+            if rec.get("status") != "TOMBSTONED":
+                continue
+            vals = [rec.get("expires_at"), rec.get("created_at"), rec.get("ttl_days")]
+            if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in vals):
+                raise TombstoneError("TOMBSTONE_INTEGRITY_ERROR", f"Tombstone {tid!r} has non-numeric expiry fields")
+            exp_f, created_f, ttl_f = (float(v) for v in vals)
+            if ttl_f < MIN_TOMBSTONE_TTL_DAYS or exp_f + 1e-6 < created_f + min_ttl_sec:
+                raise TombstoneError(
+                    "TOMBSTONE_INTEGRITY_ERROR",
+                    f"Tombstone {tid!r} expiry violates the {MIN_TOMBSTONE_TTL_DAYS}-day minimum retention",
+                )
+            expiry_by_id[tid] = exp_f
+
         for tid, rec in sorted(state.items()):
             if rec.get("status") != "TOMBSTONED":
                 continue
-            expires_at = float(rec["expires_at"])
+            expires_at = expiry_by_id[tid]
             if ts <= expires_at:
                 remaining_count += 1
                 continue

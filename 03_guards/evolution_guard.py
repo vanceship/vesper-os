@@ -59,12 +59,32 @@ FROZEN_HOT_PATHS: frozenset[str] = frozenset(
 )
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# Mirrors `04_cockpit/decision_card.py` half-baked placeholder + multiple-choice constraints exactly.
 _HALF_BAKED_RE = re.compile(
-    r"(?:\bTODO\b|\bTBD\b|\bFIXME\b|\bWIP\b|<placeholder>|\.{3,})",
+    r"(?:\bTODO\b|\bTBD\b|\bFIXME\b|\bWIP\b|<placeholder>|\[待填\]|待补充|待定|未完成|半成品|暂缺|\.{3,}|…{2,})",
     re.IGNORECASE,
 )
-_MULTIPLE_CHOICE_RE = re.compile(r"\boption\s*[a1]\b.*\boption\s*[b2]\b", re.IGNORECASE)
+_CHOICE_LABEL = r"[A-Za-z1-9一二三四五六七八九甲乙丙丁]"
+_MULTIPLE_CHOICE_PATTERNS: Tuple["re.Pattern[str]", ...] = (
+    re.compile(rf"请(?:选|挑|定)\s*{_CHOICE_LABEL}\s*(?:或|还是|或者|/)\s*{_CHOICE_LABEL}", re.IGNORECASE),
+    re.compile(rf"选\s*{_CHOICE_LABEL}\s*(?:还是|或者|或|/)\s*{_CHOICE_LABEL}", re.IGNORECASE),
+    re.compile(
+        rf"(?:方案|选项|路径|策略)\s*{_CHOICE_LABEL}.*(?:方案|选项|路径|策略)\s*{_CHOICE_LABEL}",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\boption\s*[a1]\b.*\boption\s*[b2]\b", re.IGNORECASE),
+    re.compile(
+        r"(?:二选一|三选一|多选一|请从以下.*选择|由你决定(?:选|用)?哪个|请决定(?:选|用)?哪个|请问(?:选|用)哪个|请选择方案|自行选择)"
+    ),
+    re.compile(r"[A-C]\s*/\s*[B-D]\s*选"),
+)
+_MULTIPLE_CHOICE_RE = _MULTIPLE_CHOICE_PATTERNS[3]
 _LINE_SEP_RE = re.compile(r"[\r\n\t\u0085\u2028\u2029]+")
+
+FROZEN_UNLOCK_ACTION = "modify_frozen_path"
+# macOS APFS/HFS+ are case-insensitive by default: compare frozen paths case-insensitively.
+_FROZEN_BY_CASEFOLD: Dict[str, str] = {p.casefold(): p for p in FROZEN_HOT_PATHS}
+_DEFAULT_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _VENDOR_PREFIX_RULES: Tuple[Tuple[str, str], ...] = (
     ("openai", "openai"),
@@ -394,6 +414,30 @@ def normalize_repo_rel_path(raw_path: str) -> Optional[str]:
     return norm
 
 
+def _canonical_frozen_path(norm_rel: Optional[str]) -> Optional[str]:
+    """Return the canonical frozen hot path matching `norm_rel` case-insensitively, else `None`."""
+    if not norm_rel:
+        return None
+    return _FROZEN_BY_CASEFOLD.get(norm_rel.casefold())
+
+
+def _resolve_repo_alias(repo_root: Path, norm_rel: str) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve symlinked file/parent components of `norm_rel` under `repo_root`.
+
+    Returns `(resolved_rel_posix, error_code)`; a symlink escaping the repository is an error.
+    """
+    try:
+        root_res = repo_root.resolve()
+        resolved = (root_res / norm_rel).resolve()
+    except (OSError, RuntimeError):
+        return None, "UNRESOLVABLE_DIFF_PATH"
+    try:
+        rel = resolved.relative_to(root_res)
+    except ValueError:
+        return None, "DIFF_PATH_ESCAPES_REPO"
+    return rel.as_posix(), None
+
+
 def _canonical_envelope_bytes(envelope_obj: Mapping[str, Any]) -> bytes:
     unsigned = {k: v for k, v in envelope_obj.items() if k != "signature"}
     return json.dumps(unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -509,15 +553,19 @@ def check_diff_paths(
     nonce_db_path: Optional[Union[str, Path]] = None,
     hmac_key: Optional[str] = None,
     now: Optional[float] = None,
+    repo_root: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Inspect a mapping of `{rel_path: new_content_sha256}` against frozen hot paths.
 
     Any touched frozen hot path returns `RED_ESCALATE` unless authorized by a valid,
     unexpired, single-use human-signed unlock envelope binding exact path + exact new SHA-256.
+    Paths are matched case-insensitively and symlinked aliases are resolved under `repo_root`
+    (defaults to this VesperOS checkout).
     """
     if not isinstance(touched_files, Mapping):
         return _verdict(DECISION_RED_ESCALATE, "MALFORMED_DIFF_MAP", "touched_files must be a mapping")
 
+    alias_root = Path(repo_root).expanduser() if repo_root is not None else _DEFAULT_REPO_ROOT
     frozen_hits: Dict[str, str] = {}
     normalized_all: List[str] = []
     for raw_path, raw_sha in touched_files.items():
@@ -529,15 +577,29 @@ def check_diff_paths(
                 f"Rejected unsafe or traversal path in diff: {raw_path!r}",
             )
         normalized_all.append(norm)
-        if norm in FROZEN_HOT_PATHS:
+        resolved_rel, alias_err = _resolve_repo_alias(alias_root, norm)
+        if alias_err is not None:
+            return _verdict(
+                DECISION_RED_ESCALATE,
+                alias_err,
+                f"Diff path {norm!r} resolves outside the repository or cannot be resolved",
+            )
+        canon = _canonical_frozen_path(norm) or _canonical_frozen_path(resolved_rel)
+        if canon is not None:
             clean_sha = str(raw_sha).strip().lower()
             if not _is_sha256_hex(clean_sha):
                 return _verdict(
                     DECISION_RED_ESCALATE,
                     "INVALID_NEW_SHA256",
-                    f"Frozen path {norm!r} missing valid 64-hex new SHA-256",
+                    f"Frozen path {canon!r} missing valid 64-hex new SHA-256",
                 )
-            frozen_hits[norm] = clean_sha
+            if canon in frozen_hits and frozen_hits[canon] != clean_sha:
+                return _verdict(
+                    DECISION_RED_ESCALATE,
+                    "CONFLICTING_FROZEN_DIGESTS",
+                    f"Frozen path {canon!r} appears with conflicting new SHA-256 digests",
+                )
+            frozen_hits[canon] = clean_sha
 
     if not frozen_hits:
         return _verdict(
@@ -558,6 +620,8 @@ def check_diff_paths(
     if unlock_envelope.get("kill_all") is True:
         return _verdict(DECISION_RED_ESCALATE, "ENVELOPE_KILL_ALL", "Unlock envelope has kill_all=true")
 
+    if now is not None and (isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(float(now))):
+        return _verdict(DECISION_RED_ESCALATE, "INVALID_NOW", "now must be a finite number")
     ts = float(time.time() if now is None else now)
     issued_at = unlock_envelope.get("issued_at")
     expires_at = unlock_envelope.get("expires_at")
@@ -600,7 +664,11 @@ def check_diff_paths(
     for g in grants:
         if not isinstance(g, Mapping):
             continue
-        g_target = normalize_repo_rel_path(str(g.get("target", "")))
+        # Bind the grant action: G6 redline envelopes (or any foreign action) never unlock frozen paths.
+        if str(g.get("action", "")).strip() != FROZEN_UNLOCK_ACTION:
+            continue
+        g_norm = normalize_repo_rel_path(str(g.get("target", "")))
+        g_target = _canonical_frozen_path(g_norm) or g_norm
         g_sha = str(g.get("content_sha256", "")).strip().lower()
         if g_target and _is_sha256_hex(g_sha):
             grant_map.setdefault(g_target, set()).add(g_sha)
@@ -692,7 +760,8 @@ def compute_target_fingerprint(
         norm = normalize_repo_rel_path(str(raw))
         if norm is None:
             raise ValueError(f"Invalid target path for circuit breaker: {raw!r}")
-        norm_paths.append(norm)
+        # Case-fold so `Demo.py` vs `demo.py` (same file on case-insensitive volumes) never resets the breaker.
+        norm_paths.append(norm.casefold())
     unique_sorted = sorted(set(norm_paths))
     if not unique_sorted:
         raise ValueError("target_paths must contain at least one valid path")
@@ -894,11 +963,24 @@ def _clean_single_line(text: str, max_len: int = 160) -> str:
     cleaned = _LINE_SEP_RE.sub(" ", str(text))
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     cleaned = _HALF_BAKED_RE.sub("recorded", cleaned)
-    if _MULTIPLE_CHOICE_RE.search(cleaned):
+    if any(pat.search(cleaned) for pat in _MULTIPLE_CHOICE_PATTERNS):
         cleaned = "single prioritized escalation item"
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip()
     return cleaned
+
+
+def _safe_priority(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else 0
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return 0
 
 
 def generate_morning_digest(
@@ -919,10 +1001,16 @@ def generate_morning_digest(
     if red_escalations:
         ranked = sorted(
             [dict(item) for item in red_escalations if isinstance(item, Mapping)],
-            key=lambda item: (-int(item.get("priority", 0)), str(item.get("id", ""))),
+            key=lambda item: (-_safe_priority(item.get("priority", 0)), str(item.get("id", ""))),
         )
         if ranked:
-            top_escalation = ranked[0]
+            raw_top = ranked[0]
+            # Whitelist + sanitize: never echo arbitrary escalation fields (tokens, paths, payloads).
+            top_escalation = {
+                "id": _clean_single_line(str(raw_top.get("id", "RED-ITEM")), 40),
+                "priority": _safe_priority(raw_top.get("priority", 0)),
+                "summary": _clean_single_line(str(raw_top.get("summary", "Protected path change")), 96),
+            }
 
     line1 = _clean_single_line(
         f"1. Gains: {int(crystallized_count)} crystallized, {int(tournament_wins)} arena wins; "
@@ -946,7 +1034,13 @@ def generate_morning_digest(
     lines = [line1, line2, line3]
     compatible = (
         len(lines) == 3
-        and all(bool(ln) and "\n" not in ln and not _HALF_BAKED_RE.search(ln) and not _MULTIPLE_CHOICE_RE.search(ln) for ln in lines)
+        and all(
+            bool(ln)
+            and "\n" not in ln
+            and not _HALF_BAKED_RE.search(ln)
+            and not any(pat.search(ln) for pat in _MULTIPLE_CHOICE_PATTERNS)
+            for ln in lines
+        )
     )
     markdown = "\n".join(lines)
 

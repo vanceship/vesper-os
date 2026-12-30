@@ -17,12 +17,14 @@ Pure-stdlib deterministic trajectory crystallization and zero-token receipt cach
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -124,6 +126,62 @@ def _sha256_file_safe(path: Union[str, Path]) -> Tuple[Optional[str], Optional[s
     except OSError:
         return None, "FILE_UNREADABLE"
     return digest.hexdigest(), None
+
+
+def _read_regular_file_nofollow(path: Union[str, Path]) -> Tuple[Optional[bytes], int, Optional[str]]:
+    """Read a regular non-symlink file through one `O_NOFOLLOW` descriptor; returns `(data, st_mode, error_code)`."""
+    raw = str(path)
+    if "\x00" in raw:
+        return None, 0, "INVALID_PATH_NUL"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(raw, flags)
+    except FileNotFoundError:
+        return None, 0, "FILE_MISSING"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or os.path.islink(raw):
+            return None, 0, "SYMLINK_REFUSED"
+        return None, 0, "FILE_UNREADABLE"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, 0, "NOT_REGULAR_FILE"
+        chunks: List[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except OSError:
+        return None, 0, "FILE_UNREADABLE"
+    finally:
+        os.close(fd)
+    return b"".join(chunks), int(st.st_mode), None
+
+
+def _coerce_now(now: Optional[float]) -> float:
+    """Return a finite wall-clock timestamp; rejects `bool`, `NaN`, and infinities fail-closed."""
+    if now is None:
+        return float(time.time())
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(float(now)):
+        raise ValueError("now must be a finite number (bool/NaN/inf are rejected)")
+    return float(now)
+
+
+def _kill_process_group(proc: "subprocess.Popen[bytes]") -> None:
+    """SIGKILL the whole session/process group of `proc` so no grandchild outlives the run."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        except OSError:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 def _assert_not_symlink(path: Path, label: str) -> None:
@@ -295,10 +353,12 @@ def _run_bounded_subprocess(
     env: Mapping[str, str],
     timeout_sec: float,
     max_output_bytes: int,
-) -> Tuple[Optional[int], bytes, bytes, bool, bool]:
+) -> Tuple[Optional[int], bytes, bytes, bool, bool, bool]:
     """Execute a subprocess with `shell=False`, strict timeout, and memory-bounded output capture.
 
-    Returns `(returncode, stdout_bytes, stderr_bytes, timed_out, truncated)`.
+    The child runs in its own session so the entire process group (including any
+    backgrounded grandchildren) is killed on timeout and reaped after exit.
+    Returns `(returncode, stdout_bytes, stderr_bytes, timed_out, truncated, stdout_truncated)`.
     """
     proc = subprocess.Popen(
         list(cmd),
@@ -308,6 +368,7 @@ def _run_bounded_subprocess(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         shell=False,
+        start_new_session=(os.name == "posix"),
     )
     out_buf = bytearray()
     err_buf = bytearray()
@@ -332,14 +393,22 @@ def _run_bounded_subprocess(
         proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
         timed_out = True
-        proc.kill()
+    finally:
+        _kill_process_group(proc)
         proc.wait()
 
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
 
     truncated = bool(out_trunc[0] or err_trunc[0])
-    return (None if timed_out else proc.returncode), bytes(out_buf), bytes(err_buf), timed_out, truncated
+    return (
+        (None if timed_out else proc.returncode),
+        bytes(out_buf),
+        bytes(err_buf),
+        timed_out,
+        truncated,
+        bool(out_trunc[0]),
+    )
 
 
 def _row_to_receipt(row: sqlite3.Row) -> Dict[str, Any]:
@@ -459,7 +528,7 @@ class JitCrystallizer:
         if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)) or not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be a finite number > 0")
 
-        ts = float(time.time() if now is None else now)
+        ts = _coerce_now(now)
         expires_at = ts + float(ttl_seconds)
 
         norm_tool_path: Optional[str] = None
@@ -608,7 +677,7 @@ class JitCrystallizer:
             raise JitCrystallizerError(f"Invalid tool_path ({tool_err}): {raw_tp}")
         norm_tool_path = str(raw_tp.resolve())
 
-        ts = float(time.time() if now is None else now)
+        ts = _coerce_now(now)
 
         self.conn.execute("BEGIN IMMEDIATE;")
         try:
@@ -647,8 +716,13 @@ class JitCrystallizer:
 
             eff_expires = float(row["expires_at"])
             if ttl_seconds is not None:
-                if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)) or ttl_seconds <= 0:
-                    raise ValueError("ttl_seconds must be > 0")
+                if (
+                    isinstance(ttl_seconds, bool)
+                    or not isinstance(ttl_seconds, (int, float))
+                    or not math.isfinite(float(ttl_seconds))
+                    or ttl_seconds <= 0
+                ):
+                    raise ValueError("ttl_seconds must be a finite number > 0")
                 eff_expires = ts + float(ttl_seconds)
 
             self.conn.execute(
@@ -694,7 +768,6 @@ class JitCrystallizer:
     ) -> Dict[str, Any]:
         """Fail-closed incremental receipt check returning `REUSE_RECEIPT` or `MISS_RECOMPUTE`."""
         tk = str(task_key).strip()
-        ts = float(time.time() if now is None else now)
 
         def _miss(code: str, reason: str, receipt: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             return {
@@ -706,6 +779,10 @@ class JitCrystallizer:
                 "receipt": receipt,
             }
 
+        try:
+            ts = _coerce_now(now)
+        except ValueError:
+            return _miss("MISS_INVALID_NOW", "now must be a finite number (bool/NaN/inf rejected)")
         if not tk:
             return _miss("MISS_INVALID_TASK_KEY", "task_key must be non-empty")
         ih = str(input_hash).strip().lower()
@@ -730,6 +807,12 @@ class JitCrystallizer:
             return _miss("MISS_DEOPTED", f"Task {tk!r} is deopted and requires recomputation", receipt)
         if status != STATUS_CRYSTALLIZED:
             return _miss("MISS_NOT_CRYSTALLIZED", f"Task {tk!r} status is {status!r}, not crystallized", receipt)
+        if receipt["success_count"] < DEFAULT_MIN_SUCCESSES:
+            return _miss(
+                "MISS_INSUFFICIENT_SUCCESSES",
+                f"Crystallized receipt records only {receipt['success_count']} verified successes",
+                receipt,
+            )
         if receipt["input_hash"] != ih:
             return _miss("MISS_INPUT_HASH_MISMATCH", "input_hash differs from crystallized receipt", receipt)
         if receipt["operator_version"] != ov:
@@ -787,7 +870,7 @@ class JitCrystallizer:
             raise ValueError("task_key must be non-empty")
         rc = str(reason_code).strip() or "DEOPT_FAILURE"
         detail = str(reason).strip() or rc
-        ts = float(time.time() if now is None else now)
+        ts = _coerce_now(now)
 
         tool_path_for_seed: Optional[str] = None
         eff_input_hash = input_hash
@@ -881,12 +964,17 @@ class JitCrystallizer:
     ) -> Dict[str, Any]:
         """Run a verified crystallized tool in a scrubbed subprocess, auto-deopting on any failure."""
         tk, ih, ov, rv = self._validate_core_args(task_key, input_hash, operator_version, rule_version)
-        if timeout_sec <= 0 or not math.isfinite(timeout_sec):
+        if (
+            isinstance(timeout_sec, bool)
+            or not isinstance(timeout_sec, (int, float))
+            or not math.isfinite(float(timeout_sec))
+            or timeout_sec <= 0
+        ):
             raise ValueError("timeout_sec must be a finite number > 0")
-        if max_output_bytes <= 0:
-            raise ValueError("max_output_bytes must be > 0")
+        if isinstance(max_output_bytes, bool) or not isinstance(max_output_bytes, int) or max_output_bytes <= 0:
+            raise ValueError("max_output_bytes must be an integer > 0")
 
-        ts = float(time.time() if now is None else now)
+        ts = _coerce_now(now)
 
         row = self.conn.execute("SELECT * FROM jit_receipts WHERE task_key = ?", (tk,)).fetchone()
         if row is None:
@@ -918,7 +1006,16 @@ class JitCrystallizer:
                 immunity_bank_path=immunity_bank_path,
                 now=ts,
             )
-        if ts >= receipt["expires_at"]:
+        if receipt["success_count"] < DEFAULT_MIN_SUCCESSES:
+            return self.record_failure(
+                task_key=tk,
+                reason_code="DEOPT_INSUFFICIENT_SUCCESSES",
+                reason="Crystallized receipt lacks the minimum verified success count",
+                input_hash=ih,
+                immunity_bank_path=immunity_bank_path,
+                now=ts,
+            )
+        if not math.isfinite(receipt["expires_at"]) or ts >= receipt["expires_at"]:
             return self.record_failure(
                 task_key=tk,
                 reason_code="DEOPT_EXPIRED",
@@ -940,7 +1037,10 @@ class JitCrystallizer:
                 now=ts,
             )
 
-        live_tool_sha, tool_err = _sha256_file_safe(rec_tool_path)
+        # TOCTOU-safe: read the tool bytes once through an O_NOFOLLOW descriptor, verify that exact
+        # payload, and execute a private copy of the verified bytes (never the mutable original path).
+        tool_bytes, tool_mode, tool_err = _read_regular_file_nofollow(rec_tool_path)
+        live_tool_sha = _sha256_bytes(tool_bytes) if tool_bytes is not None else None
         if tool_err is not None or live_tool_sha != rec_tool_sha:
             return self.record_failure(
                 task_key=tk,
@@ -953,17 +1053,28 @@ class JitCrystallizer:
 
         tool_file = Path(rec_tool_path)
         str_args = [str(a) for a in tool_args]
-        if tool_file.suffix == ".py":
-            cmd = [sys.executable, "-B", str(tool_file), *str_args]
-        else:
-            cmd = [str(tool_file), *str_args]
 
         t0 = time.perf_counter()
         with tempfile.TemporaryDirectory(prefix="vesper_jit_run_") as sandbox_tmp:
             tmp_path = Path(sandbox_tmp).resolve()
+            verified_tool = tmp_path / ("vesper_jit_tool" + tool_file.suffix)
+            exec_bits = 0o700 if (tool_mode & 0o111) else 0o600
+            vfd = os.open(
+                str(verified_tool),
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                exec_bits,
+            )
+            try:
+                os.write(vfd, tool_bytes if tool_bytes is not None else b"")
+            finally:
+                os.close(vfd)
+            if tool_file.suffix == ".py":
+                cmd = [sys.executable, "-B", str(verified_tool), *str_args]
+            else:
+                cmd = [str(verified_tool), *str_args]
             env = _build_scrubbed_env(tmp_path)
             try:
-                rc, out_bytes, err_bytes, timed_out, truncated = _run_bounded_subprocess(
+                rc, out_bytes, err_bytes, timed_out, truncated, out_truncated = _run_bounded_subprocess(
                     cmd,
                     cwd=tmp_path,
                     env=env,
@@ -996,6 +1107,15 @@ class JitCrystallizer:
                 task_key=tk,
                 reason_code="DEOPT_NONZERO_EXIT",
                 reason=f"Crystallized tool exited with rc={rc}: {err_preview}",
+                input_hash=ih,
+                immunity_bank_path=immunity_bank_path,
+                now=ts,
+            )
+        if out_truncated:
+            return self.record_failure(
+                task_key=tk,
+                reason_code="DEOPT_OUTPUT_TRUNCATED",
+                reason=f"Crystallized tool stdout exceeded max_output_bytes={max_output_bytes}; truncated output is never accepted",
                 input_hash=ih,
                 immunity_bank_path=immunity_bank_path,
                 now=ts,

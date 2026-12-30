@@ -19,10 +19,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -38,6 +40,7 @@ DEFAULT_MAX_OUTPUT_BYTES = 65536
 
 _UNITTEST_RAN_RE = re.compile(r"\bRan\s+(\d+)\s+test(?:s)?\s+in\b")
 _TESTS_RUN_RE = re.compile(r"\btests_run\s*[:=]\s*(\d+)\b", re.IGNORECASE)
+_UNITTEST_SKIPPED_RE = re.compile(r"\bskipped=(\d+)\b")
 
 
 class TournamentArenaError(Exception):
@@ -231,6 +234,7 @@ def _run_scrubbed(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         shell=False,
+        start_new_session=(os.name == "posix"),
     )
     if stdin_bytes is not None and proc.stdin is not None:
         try:
@@ -262,7 +266,18 @@ def _run_scrubbed(
         proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
         timed_out = True
-        proc.kill()
+    finally:
+        # Kill the whole session/process group so no grandchild outlives the oracle run.
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
         proc.wait()
 
     t_out.join(timeout=2.0)
@@ -296,6 +311,26 @@ def _detect_test_count(stdout: str, stderr: str) -> int:
     return 0
 
 
+def _parse_unittest_summary(stderr: str) -> Tuple[int, int]:
+    """Parse `(tests_run, skipped)` from the LAST unittest runner summary written to stderr.
+
+    Candidate code shares the oracle process and may print spoofed `Ran N tests` banners on
+    stdout (or earlier on stderr); only the final runner summary on stderr is trusted.
+    """
+    matches = list(_UNITTEST_RAN_RE.finditer(stderr))
+    if not matches:
+        return 0, 0
+    last = matches[-1]
+    skipped = 0
+    for line in stderr[last.end():].splitlines():
+        status = line.strip()
+        if status.startswith(("OK", "FAILED", "NO TESTS RAN")):
+            m_sk = _UNITTEST_SKIPPED_RE.search(status)
+            skipped = int(m_sk.group(1)) if m_sk else 0
+            break
+    return int(last.group(1)), skipped
+
+
 class ImmunityBank:
     """Persistent JSONL store of deduplicated historical failure replay seeds."""
 
@@ -304,23 +339,32 @@ class ImmunityBank:
         if os.path.lexists(raw) and os.path.islink(raw):
             raise SymlinkRefusedError(f"Refusing symlink immunity bank: {raw}")
         self.path = raw.parent.resolve() / raw.name
+        self.last_corrupt_lines = 0
 
     def list_seeds(self) -> List[Dict[str, Any]]:
         if os.path.lexists(self.path) and os.path.islink(self.path):
             raise SymlinkRefusedError(f"Refusing symlink immunity bank: {self.path}")
+        self.last_corrupt_lines = 0
         if not self.path.is_file():
             return []
         seeds: List[Dict[str, Any]] = []
-        for raw_line in self.path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
+        for raw_bytes in self.path.read_bytes().splitlines():
+            try:
+                line = raw_bytes.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                self.last_corrupt_lines += 1
+                continue
             if not line:
                 continue
             try:
                 rec = json.loads(line)
-                if isinstance(rec, Mapping):
-                    seeds.append(dict(rec))
             except json.JSONDecodeError:
+                self.last_corrupt_lines += 1
                 continue
+            if isinstance(rec, Mapping):
+                seeds.append(dict(rec))
+            else:
+                self.last_corrupt_lines += 1
         return seeds
 
     def add_seed(
@@ -405,6 +449,15 @@ class TournamentArena:
         force_copytree: bool = False,
     ) -> None:
         self.sandbox_root = Path(sandbox_root).expanduser().resolve() if sandbox_root else None
+        if (
+            isinstance(timeout_sec, bool)
+            or not isinstance(timeout_sec, (int, float))
+            or not math.isfinite(float(timeout_sec))
+            or float(timeout_sec) <= 0
+        ):
+            raise ValueError("timeout_sec must be a finite number > 0")
+        if isinstance(max_output_bytes, bool) or not isinstance(max_output_bytes, int) or max_output_bytes <= 0:
+            raise ValueError("max_output_bytes must be an integer > 0")
         self.timeout_sec = float(timeout_sec)
         self.max_output_bytes = int(max_output_bytes)
         self.force_copytree = bool(force_copytree)
@@ -476,7 +529,10 @@ class TournamentArena:
                 timeout_sec=self.timeout_sec,
                 max_output_bytes=self.max_output_bytes,
             )
-            tests_run = _detect_test_count(stdout, stderr)
+            if suite_dir_raw is not None:
+                tests_run, skipped = _parse_unittest_summary(stderr)
+            else:
+                tests_run, skipped = _detect_test_count(stdout, stderr), 0
             if timed_out:
                 passed = False
                 reason = "ORACLE_TIMEOUT"
@@ -489,6 +545,12 @@ class TournamentArena:
             elif tests_run <= 0:
                 passed = False
                 reason = "VACUOUS_ORACLE_ZERO_TESTS"
+            elif skipped >= tests_run:
+                passed = False
+                reason = "VACUOUS_ORACLE_ALL_SKIPPED"
+            elif skipped > 0:
+                passed = False
+                reason = "ORACLE_TESTS_SKIPPED"
             else:
                 passed = True
                 reason = "PASS"
@@ -500,6 +562,7 @@ class TournamentArena:
                 "returncode": rc,
                 "timed_out": timed_out,
                 "tests_run": tests_run,
+                "tests_skipped": skipped,
                 "runtime_ms": elapsed_ms,
                 "sandbox_mode": sandbox_mode,
                 "reason": reason,
@@ -575,6 +638,12 @@ class TournamentArena:
                 max_output_bytes=self.max_output_bytes,
             )
             passed = (not timed_out) and (rc == 0)
+            reason = "PASS" if passed else ("IMMUNITY_TIMEOUT" if timed_out else f"IMMUNITY_FAILED_RC_{rc}")
+            if passed and isinstance(test_code, str) and test_code.strip():
+                seed_run, seed_skipped = _parse_unittest_summary(stderr)
+                if seed_run <= 0 or seed_skipped > 0:
+                    passed = False
+                    reason = "IMMUNITY_VACUOUS_OR_SKIPPED"
             res = {
                 "seed_id": seed_id,
                 "passed": passed,
@@ -583,7 +652,7 @@ class TournamentArena:
                 "timed_out": timed_out,
                 "runtime_ms": elapsed_ms,
                 "sandbox_mode": sandbox_mode,
-                "reason": "PASS" if passed else ("IMMUNITY_TIMEOUT" if timed_out else f"IMMUNITY_FAILED_RC_{rc}"),
+                "reason": reason,
                 "error_preview": (stderr.strip() or stdout.strip())[-240:] if not passed else "",
             }
         finally:
@@ -620,12 +689,40 @@ class TournamentArena:
         existing_seeds = bank.list_seeds() if bank is not None else []
         base_path = Path(base_dir).expanduser().resolve() if base_dir is not None else None
 
+        if bank is not None and bank.last_corrupt_lines > 0:
+            # Fail closed: an unparseable seed is an unverifiable regression gate.
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "status": "NO_WINNER",
+                "winner_id": "NO_WINNER",
+                "reason_code": "IMMUNITY_BANK_CORRUPT",
+                "immunity_corrupt_lines": bank.last_corrupt_lines,
+                "candidates_matrix": [],
+                "oracle_disagreements": [],
+                "immunity_added": [],
+                "source_integrity_verified": True,
+                "sandbox_modes_used": [],
+            }
+
         # Pre-snapshot every candidate source directory to prove zero source mutation.
         pre_fingerprints: Dict[str, Dict[str, Tuple[int, str]]] = {}
         for cand in candidates:
             cid = str(cand["candidate_id"])
             cdir = Path(cand["dir_path"]).expanduser()
             pre_fingerprints[cid] = _snapshot_tree_fingerprint(cdir)
+
+        # Also watch oracle suites and diff bases: a candidate (which runs unsandboxed code)
+        # must not be able to weaken an oracle for later candidates or skew diff_bytes.
+        watched_dirs: Dict[str, Path] = {}
+        for oracle in oracles:
+            if oracle.get("suite_dir") is not None:
+                o_dir = Path(oracle["suite_dir"]).expanduser()
+                watched_dirs[f"oracle:{o_dir.resolve()}"] = o_dir
+        for b_raw in [base_path, *[c.get("base_dir") for c in candidates]]:
+            if b_raw:
+                b_dir = Path(b_raw).expanduser()
+                watched_dirs[f"base:{b_dir.resolve()}"] = b_dir
+        pre_watched = {key: _snapshot_tree_fingerprint(p) for key, p in watched_dirs.items()}
 
         matrix: List[Dict[str, Any]] = []
         disagreements: List[Dict[str, Any]] = []
@@ -715,6 +812,9 @@ class TournamentArena:
             cdir = Path(cand["dir_path"]).expanduser()
             post_fp = _snapshot_tree_fingerprint(cdir)
             if post_fp != pre_fingerprints[cid]:
+                source_integrity_verified = False
+        for key, w_dir in watched_dirs.items():
+            if _snapshot_tree_fingerprint(w_dir) != pre_watched[key]:
                 source_integrity_verified = False
 
         if not source_integrity_verified:
