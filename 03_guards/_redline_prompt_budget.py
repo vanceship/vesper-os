@@ -14,6 +14,7 @@ overhead when unset). Enforces:
 
 from __future__ import annotations
 
+import fcntl
 import fnmatch
 import hashlib
 import json
@@ -314,6 +315,8 @@ def _compute_closure_bytes(
     cwd_real: Path,
     custom_policy: Mapping[str, Any],
     virtual_overrides: Mapping[str, Tuple[str, bytes]],
+    *,
+    include_missing: bool = False,
 ) -> Tuple[int, Set[str]]:
     """Compute SHA-256-deduplicated UTF-8 byte total across transitive prompt closure.
 
@@ -325,6 +328,7 @@ def _compute_closure_bytes(
 
     queue: List[str] = list(root_rels)
     visited: Set[str] = set()
+    missing: Set[str] = set()
     unique_sha_sizes: Dict[str, int] = {}
 
     while queue and len(visited) < _MAX_CLOSURE_FILES:
@@ -335,7 +339,7 @@ def _compute_closure_bytes(
         if not rel_norm or rel_norm.startswith("..") or rel_norm.startswith("/"):
             continue
         rel_low = rel_norm.lower()
-        if rel_low in visited:
+        if rel_low in visited or rel_low in missing:
             continue
 
         raw_bytes: Optional[bytes] = None
@@ -344,6 +348,8 @@ def _compute_closure_bytes(
         else:
             abs_p = cwd_real / rel_norm
             data, err = _read_regular_file_confined(abs_p, cwd_real)
+            if include_missing and err == "MISSING":
+                missing.add(rel_low)
             if err is not None or data is None:
                 continue
             raw_bytes = data
@@ -368,7 +374,7 @@ def _compute_closure_bytes(
             if joined.lower() not in visited:
                 queue.append(joined)
 
-    return sum(unique_sha_sizes.values()), visited
+    return sum(unique_sha_sizes.values()), visited | missing
 
 
 def _compute_policy_hash(custom_policy: Mapping[str, Any]) -> str:
@@ -432,25 +438,31 @@ def _read_bounce_state(state_path: Path) -> Tuple[Optional[Dict[str, int]], Opti
 
 
 def _write_bounce_state_atomic(state_path: Path, state: Mapping[str, int]) -> Optional[str]:
+    tmp_name: Optional[str] = None
     try:
         parent = state_path.parent
-        parent.mkdir(parents=True, exist_ok=True)
         if os.path.lexists(state_path):
             lst = os.lstat(state_path)
             if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
                 return "Bounce state target is a symlink or non-regular file"
         payload = json.dumps(dict(sorted(state.items())), indent=2, sort_keys=True).encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(prefix=".vesper_bounce_", suffix=".tmp", dir=str(parent))
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, payload)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(tmp_name, str(state_path))
+        tmp_name = None
         return None
     except OSError as exc:
         return f"Unable to persist bounce state: {exc}"
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def _update_bounce_counter(
@@ -461,20 +473,32 @@ def _update_bounce_counter(
 ) -> Tuple[int, Optional[str]]:
     if state_path is None:
         return (1 if increment else 0), None
-    state, err = _read_bounce_state(state_path)
-    if err is not None or state is None:
-        return 0, err or "Bounce state unreadable"
-    if increment:
-        new_val = state.get(key, 0) + 1
+    parent = state_path.parent
+    try:
+        if increment:
+            parent.mkdir(parents=True, exist_ok=True)
+        # The directory inode stays stable when the JSON file is replaced.
+        lock_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError as exc:
+        return 0, f"Unable to open bounce state directory: {exc}" if increment else None
+    except OSError as exc:
+        return 0, f"Unable to open bounce state directory: {exc}"
+
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        state, err = _read_bounce_state(state_path)
+        if err is not None or state is None:
+            return 0, err or "Bounce state unreadable"
+        old_val = state.get(key, 0)
+        new_val = old_val + 1 if increment else 0
+        if new_val == old_val:
+            return new_val, None
         state[key] = new_val
-        w_err = _write_bounce_state_atomic(state_path, state)
-        return new_val, w_err
-    else:
-        if state.get(key, 0) != 0:
-            state[key] = 0
-            w_err = _write_bounce_state_atomic(state_path, state)
-            return 0, w_err
-        return 0, None
+        return new_val, _write_bounce_state_atomic(state_path, state)
+    except OSError as exc:
+        return 0, f"Unable to lock bounce state directory: {exc}"
+    finally:
+        os.close(lock_fd)
 
 
 def _load_active_rule_ledger(
@@ -866,10 +890,13 @@ def evaluate_prompt_budget_gate(
 
     # 1. Shell mutations targeting budgeted / closure / ledger-tracked prompt files
     if is_shell and cmd_text.strip():
-        live_closure_files: Set[str] = set()
+        closure_targets: Set[str] = set()
         old_closure_bytes: Optional[int] = None
         if cwd_real is not None and closure_budget is not None:
-            old_closure_bytes, live_closure_files = _compute_closure_bytes(cwd_real, custom_policy, {})
+            # A shell write can create a file that an existing prompt already references.
+            old_closure_bytes, closure_targets = _compute_closure_bytes(
+                cwd_real, custom_policy, {}, include_missing=True
+            )
 
         def _is_prompt_target(raw_p: str) -> bool:
             _, rel_disp, rel_low = _normalize_target_rel(raw_p, cwd)
@@ -877,7 +904,7 @@ def evaluate_prompt_budget_gate(
                 return False
             if _match_file_budget(rel_low, prompt_budgets) is not None:
                 return True
-            if rel_low in live_closure_files or rel_low in ledger_source_files:
+            if rel_low in closure_targets or rel_low in ledger_source_files:
                 return True
             closure_patterns = custom_policy.get("prompt_closure_files") or ()
             if closure_patterns and _matches_closure_pattern(rel_disp, closure_patterns):

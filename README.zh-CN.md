@@ -273,7 +273,7 @@ vesper --state-dir /path/to/vesper-state undo tombstone-list --json
 
 ## 本地验收、持续集成与贡献
 
-GitHub Actions 持续集成覆盖 **`ubuntu-latest` 与 `macos-latest` × Python `3.9`、`3.11`、`3.12`**（`.github/workflows/ci.yml`），自动验证全量单测、`privacy_lint`、`vesper doctor`、离线零依赖 wheel 安装、英文文档/CLI 门禁以及 Linux `systemd` 单元生成。
+GitHub Actions 在 `ubuntu-24.04` 上测试 Python `3.9`，在 `ubuntu-latest` 上测试 Python `3.11` 和 `3.12`。门禁覆盖全量单测、`privacy_lint`、`vesper doctor`、离线零依赖 wheel 安装、英文文档和 CLI 帮助，以及 Linux `systemd` 单元生成。详见 [CI 工作流](.github/workflows/ci.yml)。
 
 ```sh
 # 1. 运行全量单元与红队回归测试（零 .pyc 残留）

@@ -273,7 +273,7 @@ vesper --state-dir /path/to/vesper-state undo tombstone-list --json
 
 ## Local Verification, CI & Contributing
 
-Continuous integration runs across **`ubuntu-latest` and `macos-latest` × Python `3.9`, `3.11`, `3.12`** (`.github/workflows/ci.yml`), verifying the full unit suite, `privacy_lint`, `vesper doctor`, offline zero-dependency wheel install, English-only doc/CLI lint, and Linux `systemd` unit generation.
+Continuous integration runs Python `3.9` on `ubuntu-24.04` and Python `3.11` and `3.12` on `ubuntu-latest`. The workflow verifies the full unit suite, `privacy_lint`, `vesper doctor`, offline zero-dependency wheel install, English-only doc/CLI lint, and Linux `systemd` unit generation. See [the CI workflow](.github/workflows/ci.yml).
 
 ```sh
 # 1. Run full unit & red-team regression suite (zero .pyc residue)

@@ -98,29 +98,15 @@ def _is_noop_stmt(stmt: ast.stmt) -> bool:
     return False
 
 
-def _is_pure_constant_expr(expr: Optional[ast.expr]) -> bool:
-    if expr is None:
-        return True
-    if isinstance(expr, ast.Constant):
-        return True
-    if isinstance(expr, (ast.Tuple, ast.List)):
-        return all(_is_pure_constant_expr(el) for el in expr.elts)
-    return False
-
-
-def _is_const_bool_or_none_return(stmt: ast.stmt) -> bool:
+def _is_constant_return(stmt: ast.stmt) -> bool:
     if not isinstance(stmt, ast.Return):
         return False
-    val = stmt.value
-    if val is None:
-        return True
-    if isinstance(val, ast.Constant) and (val.value is None or isinstance(val.value, bool)):
-        return True
-    if isinstance(val, ast.Tuple) and val.elts and isinstance(val.elts[0], ast.Constant):
-        first = val.elts[0].value
-        if (first is None or isinstance(first, bool)) and all(_is_pure_constant_expr(el) for el in val.elts):
-            return True
-    return False
+    if stmt.value is not None:
+        try:
+            ast.literal_eval(stmt.value)
+        except (TypeError, ValueError, SyntaxError):
+            return False
+    return True
 
 
 def _has_meaningful_logic(node: ast.AST) -> bool:
@@ -174,8 +160,8 @@ def lint_validator_ast(validator_path: Union[str, Path]) -> Dict[str, Any]:
             if not eff or all(_is_noop_stmt(s) for s in eff):
                 reasons.append(f"Hollow stub function '{node.name}' at line {node.lineno} contains only pass/ellipsis.")
             elif (
-                all(_is_const_bool_or_none_return(s) or _is_noop_stmt(s) for s in eff)
-                and any(_is_const_bool_or_none_return(s) for s in eff)
+                all(_is_constant_return(s) or _is_noop_stmt(s) for s in eff)
+                and any(_is_constant_return(s) for s in eff)
                 and not _has_meaningful_logic(node)
             ):
                 reasons.append(
@@ -187,7 +173,7 @@ def lint_validator_ast(validator_path: Union[str, Path]) -> Dict[str, Any]:
             is_broad = isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException")
             if is_bare or is_broad:
                 eff_h = _effective_body(node.body)
-                if not eff_h or all(_is_noop_stmt(s) or _is_const_bool_or_none_return(s) for s in eff_h):
+                if not eff_h or all(_is_noop_stmt(s) or _is_constant_return(s) for s in eff_h):
                     kind_label = "bare 'except:'" if is_bare else f"broad 'except {getattr(node.type, 'id', 'Exception')}:'"
                     reasons.append(
                         f"Exception-swallowing {kind_label} handler at line {node.lineno} silently ignores failures."

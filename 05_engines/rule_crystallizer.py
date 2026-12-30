@@ -13,6 +13,7 @@ strictly defaulting to `HOLD / NO-AUTO-MERGE`.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import importlib.util
 import json
@@ -979,7 +980,7 @@ def gate_ledger(
 # Deterministic Prompt-to-Code Scanner, Declarative Compiler & Savings Reporter
 # =============================================================================
 
-_FENCE_LINE_RE = re.compile(r"^\s*(```|~~~)")
+_FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _LIST_ITEM_RE = re.compile(r"^(\s*)(?:[-*+]|\d+[.)])\s+(.*)$")
 _BACKTICK_RE = re.compile(r"`([^`]+)`")
@@ -1128,14 +1129,19 @@ def scan_prompt_rules(
     raw_pf = Path(prompt_file)
     if repo_dir is not None:
         repo_root = Path(repo_dir).expanduser().resolve()
-        if not raw_pf.is_absolute():
-            pf_abs = (repo_root / raw_pf).resolve()
-        else:
-            pf_abs = raw_pf.resolve()
+        lexical_root = _lexical_abs_path(repo_dir)
         try:
-            display_file = pf_abs.relative_to(repo_root).as_posix()
-        except ValueError:
-            display_file = str(pf_abs)
+            if raw_pf.is_absolute():
+                base = lexical_root if lexical_root in raw_pf.parents else repo_root
+                raw_pf = raw_pf.relative_to(base)
+        except ValueError as exc:
+            raise ValueError(f"Prompt file must be inside repository: {prompt_file}") from exc
+        display_file = raw_pf.as_posix()
+        pf_abs, code, detail = _resolve_repo_file(repo_root, display_file)
+        if code == "MISSING_FILE":
+            raise FileNotFoundError(detail)
+        if pf_abs is None:
+            raise ValueError(detail)
     else:
         pf_abs = raw_pf.expanduser().resolve()
         display_file = raw_pf.as_posix()
@@ -1149,8 +1155,7 @@ def scan_prompt_rules(
     lines = text.splitlines()
 
     clauses: List[Dict[str, Any]] = []
-    in_fence = False
-    fence_char = ""
+    fence = ""
     current_heading = ""
     i = 0
     n = len(lines)
@@ -1187,16 +1192,18 @@ def scan_prompt_rules(
         line = lines[i]
         fm = _FENCE_LINE_RE.match(line)
         if fm:
-            marker = fm.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_char = marker[0]
-            elif marker[0] == fence_char:
-                in_fence = False
-                fence_char = ""
-            i += 1
-            continue
-        if in_fence:
+            marker, suffix = fm.groups()
+            if fence:
+                if marker[0] == fence[0] and len(marker) >= len(fence) and not suffix.strip():
+                    fence = ""
+            elif marker[0] == "~" or "`" not in suffix:
+                fence = marker
+                i += 1
+                continue
+            if not fence and not suffix.strip():
+                i += 1
+                continue
+        if fence:
             i += 1
             continue
 
@@ -1356,6 +1363,24 @@ def _render_compiled_artifacts(
         all_invalid = list(dict.fromkeys([str(x) for x in invalid_ex] + syn_invalid))
         all_valid = list(dict.fromkeys([str(x) for x in valid_ex] + ["src/clean_module.py", "docs/safe_guide.md"]))
 
+        relative_pattern = "fnmatch.fnmatchcase(low, pat) or low == clean_pat or low.startswith(clean_pat + '/')"
+        basename_pattern = "fnmatch.fnmatchcase(base, clean_pat) or clean_pat in segs"
+        rejection = "return False, f'Forbidden path matched {pat!r}: {norm}'\n"
+        uses_relative = any("/" in pat.rstrip("/") for pat in norm_pats)
+        uses_basename = any("/" not in pat.rstrip("/") for pat in norm_pats)
+        if uses_relative and uses_basename:
+            match_code = (
+                "        if '/' in clean_pat:\n"
+                f"            if {relative_pattern}:\n"
+                f"                {rejection}"
+                "        else:\n"
+                f"            if {basename_pattern}:\n"
+                f"                {rejection}"
+            )
+        else:
+            condition = relative_pattern if uses_relative else basename_pattern
+            match_code = f"        if {condition}:\n            {rejection}"
+
         val_src = (
             '"""Auto-compiled VesperOS zero-dependency validator (forbid_path)."""\n\n'
             "from __future__ import annotations\n\n"
@@ -1374,12 +1399,7 @@ def _render_compiled_artifacts(
             "    segs = low.split('/')\n"
             "    for pat in FORBIDDEN_PATTERNS:\n"
             "        clean_pat = pat.rstrip('/')\n"
-            "        if '/' in clean_pat:\n"
-            "            if fnmatch.fnmatchcase(low, pat) or low == clean_pat or low.startswith(clean_pat + '/'):\n"
-            "                return False, f'Forbidden path matched {pat!r}: {norm}'\n"
-            "        else:\n"
-            "            if fnmatch.fnmatchcase(base, clean_pat) or clean_pat in segs:\n"
-            "                return False, f'Forbidden path matched {pat!r}: {norm}'\n"
+            f"{match_code}"
             "    return True, 'ok'\n\n\n"
             "def main(argv: Optional[Sequence[str]] = None) -> int:\n"
             "    args = list(sys.argv[1:] if argv is None else argv)\n"
@@ -1571,7 +1591,7 @@ def _render_compiled_artifacts(
         max_b = params.get("max_bytes")
         if isinstance(max_b, bool) or not isinstance(max_b, int) or max_b < 1:
             raise ValueError("max_file_bytes requires integer params.max_bytes >= 1")
-        raw_paths = params.get("paths") or []
+        raw_paths = params.get("paths", [])
         if not isinstance(raw_paths, list) or not all(isinstance(x, str) and x.strip() for x in raw_paths):
             raise ValueError("max_file_bytes params.paths must be a list of non-empty strings")
         target_paths = [p.strip().replace("\\", "/").lstrip("./") for p in raw_paths] or ["AGENTS.md"]
@@ -1662,16 +1682,30 @@ def _render_compiled_artifacts(
             raise ValueError("forbid_regex_in_files requires non-empty string array params.patterns")
         for p in raw_pats:
             re.compile(p)
-        include_globs = params.get("include_globs") or ["**/*"]
+        include_globs = params.get("include_globs", ["**/*"])
         if not isinstance(include_globs, list) or not include_globs or not all(isinstance(x, str) and x.strip() for x in include_globs):
             raise ValueError("forbid_regex_in_files params.include_globs must be a non-empty string array")
         syn_invalid = [_synthesize_regex_sample(p) for p in raw_pats]
         all_invalid = list(dict.fromkeys([str(x) for x in invalid_ex] + syn_invalid))
         all_valid = list(dict.fromkeys([str(x) for x in valid_ex] + ["clean verified content\n"]))
-        # Determine matching sample filename for include_globs[0]
-        first_glob = include_globs[0].strip()
-        ext_m = re.search(r"(\.[A-Za-z0-9]+)$", first_glob)
-        sample_fname = "sample" + (ext_m.group(1) if ext_m else ".txt")
+        first_glob = include_globs[0]
+        sample_glob = first_glob[3:] if first_glob.startswith("**/") else first_glob
+
+        def glob_token_sample(match: re.Match[str]) -> str:
+            token = match.group(0)
+            if not token.startswith("["):
+                return "sample" if token.startswith("*") else "x"
+            for char in token[1:-1] + "abcxyz012_-.":
+                if char not in "/\x00" and fnmatch.fnmatchcase(char, token):
+                    return char
+            return "x"
+
+        sample_file = re.sub(r"\[[^]]+\]|\*+|\?", glob_token_sample, sample_glob)
+        sample_parts = PurePosixPath(sample_file)
+        if (sample_parts.is_absolute() or not sample_parts.parts or ".." in sample_parts.parts
+                or "\x00" in sample_file or sample_file.endswith("/")
+                or not fnmatch.fnmatchcase(sample_file, sample_glob)):
+            raise ValueError(f"Unable to construct a repository-relative test file for include glob {first_glob!r}")
 
         val_src = (
             '"""Auto-compiled VesperOS zero-dependency validator (forbid_regex_in_files)."""\n\n'
@@ -1737,24 +1771,23 @@ def _render_compiled_artifacts(
             "    def test_clean_and_forbidden_files(self) -> None:\n"
             "        with tempfile.TemporaryDirectory() as tmp:\n"
             "            root = Path(tmp)\n"
-            f"            clean_f = root / {sample_fname!r}\n"
-            f"            clean_f.write_text({all_valid[0]!r}, encoding='utf-8')\n"
-            "            self.assertEqual(self.mod.validate(clean_f), (True, 'ok'))\n"
+            f"            sample_f = root / {sample_file!r}\n"
+            "            sample_f.parent.mkdir(parents=True, exist_ok=True)\n"
+            f"            sample_f.write_text({all_valid[0]!r}, encoding='utf-8')\n"
+            "            self.assertEqual(self.mod.validate(sample_f), (True, 'ok'))\n"
             "            self.assertEqual(self.mod.validate(root), (True, 'ok'))\n"
-            "            self.assertEqual(self.mod.main([str(clean_f)]), 0)\n"
+            "            self.assertEqual(self.mod.main([str(sample_f)]), 0)\n"
             "            self.assertEqual(self.mod.main([]), 1)\n"
-            "            ok_miss, _ = self.mod.validate(root / 'does_not_exist.txt')\n"
+            "            ok_miss, _ = self.mod.validate(sample_f.with_name(sample_f.name + '.missing'))\n"
             "            self.assertFalse(ok_miss)\n\n"
-            f"            for idx, bad_text in enumerate({all_invalid!r}):\n"
-            f"                bad_f = root / f'bad_{{idx}}_{sample_fname}'\n"
-            "                bad_f.write_text(bad_text, encoding='utf-8')\n"
-            "                ok_f, detail_f = self.mod.validate(bad_f)\n"
+            f"            for bad_text in {all_invalid!r}:\n"
+            "                sample_f.write_text(bad_text, encoding='utf-8')\n"
+            "                ok_f, detail_f = self.mod.validate(sample_f)\n"
             "                self.assertFalse(ok_f, msg=f'Expected hit for {bad_text!r}')\n"
             "                self.assertIn('Forbidden', detail_f)\n"
             "                ok_d, _ = self.mod.validate(root)\n"
             "                self.assertFalse(ok_d)\n"
-            "                self.assertEqual(self.mod.main([str(bad_f)]), 1)\n"
-            "                bad_f.unlink()\n\n\n"
+            "                self.assertEqual(self.mod.main([str(sample_f)]), 1)\n\n\n"
             "if __name__ == '__main__':\n"
             "    unittest.main()\n"
         )
@@ -1765,7 +1798,10 @@ def _render_compiled_artifacts(
         if not isinstance(req_keys, list) or not req_keys or not all(isinstance(x, str) and x.strip() for x in req_keys):
             raise ValueError("require_json_keys requires non-empty string array params.required_keys")
         clean_keys = [k.strip() for k in req_keys]
-        default_file = str(params.get("file", "")).strip() or "config.json"
+        raw_file = params.get("file", "config.json")
+        if not isinstance(raw_file, str) or not raw_file.strip():
+            raise ValueError("require_json_keys params.file must be a non-empty string")
+        default_file = raw_file.strip()
 
         val_src = (
             '"""Auto-compiled VesperOS zero-dependency validator (require_json_keys)."""\n\n'
@@ -1897,6 +1933,14 @@ def compile_rule_spec(
     finding_rel: Optional[str] = None
     if finding_out is not None:
         finding_abs, finding_rel = _resolve_repo_output_path(repo_root, finding_out)
+
+    outputs = [val_abs, test_abs]
+    if finding_abs is not None:
+        outputs.append(finding_abs)
+    for index, output in enumerate(outputs):
+        for other in outputs[:index]:
+            if output == other or output in other.parents or other in output.parents:
+                raise ValueError(f"Generated output paths overlap: {output} and {other}")
 
     val_src, test_src_tpl = _render_compiled_artifacts(
         kind,
@@ -2045,7 +2089,7 @@ def report_ledger_savings(
         if isinstance(sf_raw, str) and sf_raw.strip():
             src_res, err_c, _ = _resolve_repo_file(repo_root, sf_raw)
             if err_c is None and src_res is not None:
-                rel_posix = sf_raw.strip()
+                rel_posix = src_res.relative_to(repo_root).as_posix()
                 source_files_seen[rel_posix] = src_res
                 ls = rule.get("line_start")
                 le = rule.get("line_end")
