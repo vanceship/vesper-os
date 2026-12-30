@@ -1,0 +1,84 @@
+name: macOS CI
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-macos:
+    name: macos-latest / Python 3.12
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run full unit and regression test suite
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -B -m unittest discover -s tests -v
+
+      - name: Run Day-0 zero-privacy lint gate
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B 03_guards/privacy_lint.py --root . --json > "$RUNNER_TEMP/privacy_lint.json"
+          cat "$RUNNER_TEMP/privacy_lint.json"
+          python -B - << 'PYEOF'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "privacy_lint.json"), encoding="utf-8"))
+          assert d["ok"] is True and d["violation_count"] == 0, d
+          PYEOF
+
+      - name: Run vesper doctor self-check
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B vesper.py doctor --json > "$RUNNER_TEMP/doctor.json"
+          cat "$RUNNER_TEMP/doctor.json"
+          python -B - << 'PYEOF'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "doctor.json"), encoding="utf-8"))
+          assert d["ok"] is True, d
+          PYEOF
+
+      - name: Verify offline zero-dependency wheel install and CLI
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          VENV_DIR="$RUNNER_TEMP/vesper_pkg_venv"
+          python -m venv "$VENV_DIR"
+          "$VENV_DIR/bin/python" -m pip install --no-build-isolation --no-deps --no-compile .
+          REPO_DIR="$PWD"
+          cd "$RUNNER_TEMP"
+          "$VENV_DIR/bin/vesper" doctor --json > "$RUNNER_TEMP/pkg_doctor.json"
+          "$VENV_DIR/bin/python" -B - << 'PYEOF'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_doctor.json"), encoding="utf-8"))
+          assert d["ok"] is True, d
+          scanned = d["checks"]["privacy_lint"]["scanned_files"]
+          assert 10 <= scanned < 60, f"Unexpected scanned_files={scanned}"
+          print(f"Installed wheel doctor OK (scanned_files={scanned})")
+          PYEOF
+          "$VENV_DIR/bin/vesper" install-hooks --client claude-code --dry-run > "$RUNNER_TEMP/pkg_hooks.json"
+          "$VENV_DIR/bin/python" -B - << 'PYEOF'
+          import json, os
+          h = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_hooks.json"), encoding="utf-8"))
+          cmd = h["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+          assert "-B -S" in cmd and "redline_guard.py" in cmd, cmd
+          print("Installed hook command verified:", cmd)
+          PYEOF
+          cd "$REPO_DIR"
+          rm -rf "$VENV_DIR"

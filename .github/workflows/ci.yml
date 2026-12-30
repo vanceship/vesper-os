@@ -27,8 +27,6 @@ jobs:
             python-version: "3.11"
           - os: ubuntu-latest
             python-version: "3.12"
-          - os: macos-latest
-            python-version: "3.12"
 
     steps:
       - name: Checkout repository
@@ -112,10 +110,11 @@ jobs:
           cjk_re = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]")
           allowed_nav = "[\u7b80\u4f53\u4e2d\u6587](README.zh-CN.md)"
           root = pathlib.Path(".")
-          targets = sorted(root.rglob("*.md")) + [
-              root / "pyproject.toml",
-              root / ".github" / "workflows" / "ci.yml",
-          ]
+          targets = (
+              sorted(root.rglob("*.md"))
+              + [root / "pyproject.toml"]
+              + sorted((root / ".github" / "workflows").glob("*.yml"))
+          )
           violations = []
           for p in targets:
               if ".git" in p.parts:
