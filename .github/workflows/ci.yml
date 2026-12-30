@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.9", "3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run full unit and regression test suite
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -B -m unittest discover -s tests -v
+
+      - name: Run Day-0 zero-privacy lint gate
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B 03_guards/privacy_lint.py --root . --json > "$RUNNER_TEMP/privacy_lint.json"
+          cat "$RUNNER_TEMP/privacy_lint.json"
+          python -B - << 'PYEOF'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "privacy_lint.json"), encoding="utf-8"))
+          assert d["ok"] is True and d["violation_count"] == 0, d
+          PYEOF
+
+      - name: Run vesper doctor self-check
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B vesper.py doctor --json > "$RUNNER_TEMP/doctor.json"
+          cat "$RUNNER_TEMP/doctor.json"
+          python -B - << 'PYEOF'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "doctor.json"), encoding="utf-8"))
+          assert d["ok"] is True, d
+          PYEOF
+
+      - name: Verify offline zero-dependency wheel install and CLI
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          VENV_DIR="$RUNNER_TEMP/vesper_pkg_venv"
+          python -m venv "$VENV_DIR"
+          "$VENV_DIR/bin/python" -m pip install --no-build-isolation --no-deps .
+          REPO_DIR="$PWD"
+          cd "$RUNNER_TEMP"
+          "$VENV_DIR/bin/vesper" doctor --json > "$RUNNER_TEMP/pkg_doctor.json"
+          "$VENV_DIR/bin/python" -B - << 'PYEOF'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_doctor.json"), encoding="utf-8"))
+          assert d["ok"] is True, d
+          scanned = d["checks"]["privacy_lint"]["scanned_files"]
+          assert 10 <= scanned < 60, f"Unexpected scanned_files={scanned}"
+          print(f"Installed wheel doctor OK (scanned_files={scanned})")
+          PYEOF
+          "$VENV_DIR/bin/vesper" --help > "$RUNNER_TEMP/pkg_help.txt"
+          "$VENV_DIR/bin/python" -B - << 'PYEOF'
+          import os, re
+          txt = open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_help.txt"), encoding="utf-8").read()
+          assert not re.search(r"[\u4e00-\u9fff]", txt), "CJK found in installed vesper --help"
+          PYEOF
+          "$VENV_DIR/bin/vesper" install-hooks --client claude-code --dry-run > "$RUNNER_TEMP/pkg_hooks.json"
+          "$VENV_DIR/bin/python" -B - << 'PYEOF'
+          import json, os
+          h = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_hooks.json"), encoding="utf-8"))
+          cmd = h["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+          assert "-B -S" in cmd and "redline_guard.py" in cmd, cmd
+          print("Installed hook command verified:", cmd)
+          PYEOF
+          cd "$REPO_DIR"
+          rm -rf "$VENV_DIR"
+
+      - name: Enforce pure-English documentation, workflow, and CLI help gate
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B - << 'PYEOF'
+          import pathlib, re, subprocess, sys
+          cjk_re = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]")
+          allowed_nav = "[\u7b80\u4f53\u4e2d\u6587](README.zh-CN.md)"
+          root = pathlib.Path(".")
+          targets = sorted(root.rglob("*.md")) + [
+              root / "pyproject.toml",
+              root / ".github" / "workflows" / "ci.yml",
+          ]
+          violations = []
+          for p in targets:
+              if ".git" in p.parts:
+                  continue
+              if p.as_posix() == "README.zh-CN.md":
+                  continue
+              text = p.read_text(encoding="utf-8")
+              if p.as_posix() == "README.md":
+                  text = text.replace(allowed_nav, "", 1)
+              hits = cjk_re.findall(text)
+              if hits:
+                  violations.append((p.as_posix(), len(hits)))
+          subcmds = [
+              [], ["status"], ["init-db"], ["index-atoms"], ["intent"], ["undo"],
+              ["arbitrate"], ["nightwatch-demo"], ["doctor"], ["privacy-lint"],
+              ["triage"], ["compile-rules"], ["scan-cache-bench"], ["event-tick"],
+              ["sign-envelope"], ["install-hooks"], ["emit-timer"],
+          ]
+          for sub in subcmds:
+              proc = subprocess.run(
+                  [sys.executable, "-B", "vesper.py", *sub, "--help"],
+                  capture_output=True, text=True, check=True,
+              )
+              hits = cjk_re.findall(proc.stdout + proc.stderr)
+              if hits:
+                  label = " ".join(sub)
+                  violations.append((f"vesper.py {label} --help", len(hits)))
+          assert not violations, f"Non-English CJK violations: {violations}"
+          print("English-only gate passed (0 CJK violations)")
+          PYEOF
+
+      - name: Verify Linux systemd emit-timer units
+        if: runner.os == 'Linux'
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          UNIT_DIR="$RUNNER_TEMP/vesper-systemd"
+          STATE_DIR="$RUNNER_TEMP/vesper-state"
+          python -B vesper.py emit-timer --target systemd --state-dir "$STATE_DIR" --output "$UNIT_DIR" --json
+          python -B - << 'PYEOF'
+          import os, pathlib
+          unit_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "vesper-systemd"
+          svc = (unit_dir / "vesper-event-tick.service").read_text(encoding="utf-8")
+          tmr = (unit_dir / "vesper-event-tick.timer").read_text(encoding="utf-8")
+          assert "[Unit]" in svc and "[Service]" in svc and "ExecStart=" in svc, svc
+          assert "[Unit]" in tmr and "[Timer]" in tmr and "[Install]" in tmr, tmr
+          print("systemd unit structure verified")
+          PYEOF
+          if command -v systemd-analyze >/dev/null 2>&1; then
+            systemd-analyze verify "$UNIT_DIR/vesper-event-tick.service" "$UNIT_DIR/vesper-event-tick.timer" || true
+          fi

@@ -6,6 +6,7 @@ import dataclasses
 from html.parser import HTMLParser
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
 from typing import Dict, List, Tuple
@@ -416,17 +417,18 @@ class CockpitSuiteTest(unittest.TestCase):
             self.assertFalse(dry_path.exists())
             self.assertEqual(dry_info["argv"][0], "/usr/bin/say")
 
-            real_path = tmp_dir / "morning_brief.aiff"
-            real_info = decision_card.synthesize_card_speech(
-                card, real_path, rate=240, dry_run=False
-            )
-            self.assertTrue(real_info["ok"])
-            self.assertTrue(real_path.is_file())
-            raw_bytes = real_path.read_bytes()
-            self.assertGreater(len(raw_bytes), 1024)
-            # AIFF / AIFC 标准容器头以 FORM 开头
-            self.assertEqual(raw_bytes[:4], b"FORM")
-            self.assertIn(raw_bytes[8:12], (b"AIFF", b"AIFC"))
+            if sys.platform == "darwin" and Path("/usr/bin/say").is_file():
+                real_path = tmp_dir / "morning_brief.aiff"
+                real_info = decision_card.synthesize_card_speech(
+                    card, real_path, rate=240, dry_run=False
+                )
+                self.assertTrue(real_info["ok"])
+                self.assertTrue(real_path.is_file())
+                raw_bytes = real_path.read_bytes()
+                self.assertGreater(len(raw_bytes), 1024)
+                # AIFF / AIFC 标准容器头以 FORM 开头
+                self.assertEqual(raw_bytes[:4], b"FORM")
+                self.assertIn(raw_bytes[8:12], (b"AIFF", b"AIFC"))
 
             # 非法参数防御测试
             with self.assertRaises(decision_card.DecisionCardError):

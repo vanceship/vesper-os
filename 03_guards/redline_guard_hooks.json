@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "PYTHONDONTWRITEBYTECODE=1 python3 -B ./03_guards/redline_guard.py --event PreToolUse",
+            "command": "PYTHONDONTWRITEBYTECODE=1 python3 -B -S ./03_guards/redline_guard.py --event PreToolUse",
             "timeout": 10
           }
         ]
@@ -16,14 +16,14 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "PYTHONDONTWRITEBYTECODE=1 python3 -B ./03_guards/redline_guard.py --event PreInvocation",
+        "command": "PYTHONDONTWRITEBYTECODE=1 python3 -B -S ./03_guards/redline_guard.py --event PreInvocation",
         "timeout": 5
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "PYTHONDONTWRITEBYTECODE=1 python3 -B ./03_guards/redline_guard.py --event Stop",
+        "command": "PYTHONDONTWRITEBYTECODE=1 python3 -B -S ./03_guards/redline_guard.py --event Stop",
         "timeout": 5
       }
     ]

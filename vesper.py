@@ -82,6 +82,8 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "03_guards/undo_journal.py",
             "03_guards/escalation_triage.py",
             "03_guards/redline_guard.py",
+            "03_guards/_redline_ast.py",
+            "03_guards/_redline_crypto.py",
             "03_guards/redline_guard_hooks.json",
         ),
     ),
@@ -2439,7 +2441,7 @@ def _build_hooks_config(
 
     def _cmd(event_name: str) -> str:
         return (
-            f"PYTHONDONTWRITEBYTECODE=1 {py_q} -B {guard_q} "
+            f"PYTHONDONTWRITEBYTECODE=1 {py_q} -B -S {guard_q} "
             f"--protocol {eff_protocol} --event {event_name}{mode_suffix}"
         )
 

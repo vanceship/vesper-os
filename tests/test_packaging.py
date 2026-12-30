@@ -28,7 +28,7 @@ class TestStdlibPackaging(unittest.TestCase):
         self.assertIn('build-backend = "_vesper_build"', pyproject)
         self.assertIn('backend-path = ["."]', pyproject)
         self.assertIn('name = "vesper-os"', pyproject)
-        self.assertIn('version = "1.3.0"', pyproject)
+        self.assertIn('version = "1.3.1"', pyproject)
         self.assertIn("dependencies = []", pyproject)
         self.assertIn('vesper = "vesper_os.vesper:main"', pyproject)
 
@@ -48,8 +48,15 @@ class TestStdlibPackaging(unittest.TestCase):
                 self.assertIn("vesper_os/vesper.py", names)
                 self.assertIn("vesper_os/00_constitution/redlines.json", names)
                 self.assertIn("vesper_os/03_guards/redline_guard.py", names)
+                self.assertIn("vesper_os/03_guards/_redline_ast.py", names)
+                self.assertIn("vesper_os/03_guards/_redline_crypto.py", names)
                 self.assertIn("vesper_os/03_guards/privacy_lint.py", names)
                 self.assertIn("vesper_os/02_kernel/event_kernel.py", names)
+
+                # All packaged files outside dist-info must stay isolated under vesper_os/ and bounded
+                pkg_files = [n for n in names if not n.startswith(f"{backend.DIST_INFO_DIR}/")]
+                self.assertTrue(all(n.startswith("vesper_os/") for n in pkg_files))
+                self.assertLess(len(pkg_files), 60)
 
                 # Must exclude tests/, docs/, .git/, __pycache__/, *.pyc
                 for n in names:

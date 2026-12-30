@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -430,9 +431,11 @@ class TestV13QaD5EnvelopeKeyAndSelfSign(unittest.TestCase):
         self.assertEqual(_sh(cmd)["decision"], "deny")
 
     def test_d5_05_real_ssh_ed25519_offline_sign_and_verify_roundtrip(self) -> None:
-        ssh_keygen = Path("/usr/bin/ssh-keygen")
-        if not ssh_keygen.is_file():
-            self.skipTest("/usr/bin/ssh-keygen unavailable")
+        ssh_keygen = shutil.which("ssh-keygen") or (
+            "/usr/bin/ssh-keygen" if Path("/usr/bin/ssh-keygen").is_file() else None
+        )
+        if not ssh_keygen:
+            self.skipTest("ssh-keygen unavailable")
 
         prev_signers = os.environ.get("VESPER_ENVELOPE_ALLOWED_SIGNERS")
         with tempfile.TemporaryDirectory(prefix="vesper_v13_ed25519_") as tmp:

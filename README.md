@@ -1,8 +1,15 @@
 # VesperOS
 
-`v1.3.0` · `100% Python Stdlib` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License`
+[![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-> A **host-agnostic, zero-dependency safety guardrail, 4-gate verification, and zero-idle event exoskeleton** for autonomous local AI agents.
+`v1.3.1` · `100% Python Stdlib` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License` · English | [简体中文](README.zh-CN.md)
+
+> Add zero-dependency deterministic guardrails to Claude Code or Antigravity in 10 seconds—block `python -c`/heredoc reading `.env`, lock `CLAUDE.md`/`SOUL.md` with offline `ssh-ed25519` keys, stop unapproved `git push` and expensive model drift, and catch lazy "please run this manually" hand-offs.
+
+```sh
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git
+vesper install-hooks --client claude-code --dry-run
+```
 
 ![VesperOS Architecture](docs/architecture-16x9.png)
 
@@ -39,10 +46,10 @@
 
 | Module | Path | Deterministic Capabilities |
 | :--- | :--- | :--- |
-| **`redline_guard`** | `03_guards/redline_guard.py` | G1–G7 + `Stop` anti-hand-off hook guard; `shlex` + `ast` defense against command and inline-Python obfuscation; fail-closed `ssh-ed25519` / `hmac-sha256` cryptographic G6 unlock verification; dual-protocol native support for **Antigravity** and **Claude Code Hooks**; zero hardcoded private model defaults (`VESPER_CODEX_MODEL`). |
+| **`redline_guard`** | `03_guards/redline_guard.py` (`_redline_ast.py`, `_redline_crypto.py`) | G1–G7 + `Stop` anti-hand-off hook guard; lazy-loaded `shlex` + `ast` analyzer closing inline `python -c`, heredoc (`<<`/`<<-`), here-string (`<<<`), input redirection (`<`), and pipe (`printf \| python3`, `curl \| sh`, `base64 -d \| bash`, unverified pipes in unattended mode) blind spots; fail-closed `ssh-ed25519` / `hmac-sha256` cryptographic G6 unlock verification; dual-protocol native support for **Claude Code Hooks** and **Antigravity**; `-B -S` cold start measured at **~18.0 ms** (`read_file`) and **~18.1 ms** (`git status`) vs ~40–45 ms in `v1.3.0`. |
 | **`heal_arbiter`** | `03_guards/heal_arbiter.py` | 4-gate isolated `git worktree` verification (`base must fail -> patch must pass -> regression must pass -> revert must re-fail`) with auto-probed no-network + credential-directory write-deny Seatbelt sandbox (`--sandbox-no-net` enforces strict fail-closed; `--allow-network` opts out). |
 | **`event_kernel`** | `02_kernel/event_kernel.py` | $0 deterministic sensor/hook tick scheduler with cooldown, deduplication, and batch aggregation; strict zero-LLM-idle guarantee (`should_wake=false` when quiet), `<= 500 B` UTF-8 wake payload, and `vesper emit-timer` for `launchd` / `systemd`. |
-| **`undo_journal`** | `03_guards/undo_journal.py` | macOS APFS `cp -c` (cross-volume `copy2` fallback) 10-minute TTL instant rollback journal with SHA-256 verification; `GitVcsUndoAdapter` separates read-only `verify_checkpoint()` from explicit worktree `restore_checkpoint(paths=..., force=...)`. |
+| **`undo_journal`** | `03_guards/undo_journal.py` | macOS APFS `cp -c` (cross-volume/Linux `copy2` fallback) 10-minute TTL instant rollback journal with SHA-256 verification; `GitVcsUndoAdapter` separates read-only `verify_checkpoint()` from explicit worktree `restore_checkpoint(paths=..., force=...)`. |
 
 ### Also Included in `02_kernel/` & `03_guards/`
 
@@ -73,9 +80,9 @@ The following modules live in the repository as personal-lab prototypes or reser
 
 ### Explicit Unverified Boundaries on Release Host (macOS)
 
-The following host configurations were not executed live on the macOS release host:
+The following host configurations are covered by GitHub Actions Linux CI (`ubuntu-latest`) or remain explicitly unverified on the local macOS release host:
 
-- Live Linux `systemd` (`systemd-analyze verify`) and `bubblewrap` (`bwrap`).
+- Live Linux `systemd` (`systemd-analyze verify`) runs in GitHub Actions `ubuntu-latest` CI; live `bubblewrap` (`bwrap`) is not yet bundled.
 - Real upstream `anthropics/sandbox-runtime` (`srt`) binary.
 - Restricted nested-sandbox containers where `sandbox-exec` returns `rc=71`.
 - Live Claude Code host session hook mounting.
@@ -87,13 +94,14 @@ The following host configurations were not executed live on the macOS release ho
 Both build (`requires = []`) and runtime (`dependencies = []`) are 100% stdlib-only. The package installs into an isolated `vesper_os/` namespace so `vesper doctor` scans only packaged files rather than `site-packages`.
 
 ```sh
+# Option A: Install directly from GitHub with uv (zero third-party deps)
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git
+
+# Option B: Clone locally and install offline with uv or pipx
 git clone https://github.com/vanceship/vesper-os.git
 cd vesper-os
-
-# Option A: Install globally with uv (offline, no build isolation needed)
 uv tool install --no-build-isolation .
-
-# Option B: Install globally with pipx
+# or:
 pipx install --pip-args="--no-build-isolation --no-deps" .
 
 # Option C: Run directly from source (Python 3.9+ & Git)
@@ -104,7 +112,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py doctor --json
 
 ## 1-Minute Hook Integration (Claude Code & Antigravity)
 
-Adopt `redline_guard` standalone without deploying any other layer. One command generates or safely merges `PreToolUse` / `Stop` / `UserPromptSubmit` hook configs:
+Adopt `redline_guard` standalone without deploying any other layer. One command generates or safely merges `PreToolUse` / `Stop` / `UserPromptSubmit` hook configs using `-B -S` for sub-20 ms cold starts:
 
 ```sh
 # 1. Preview generated Claude Code hooks JSON (never edits home directories automatically)
@@ -174,7 +182,7 @@ vesper --state-dir /path/to/vesper-state event-tick --json
 
 | Layer | Directory | Current Status |
 | :--- | :--- | :--- |
-| **Guards & Arbitration (Core)** | `03_guards/` | `redline_guard` (dual-protocol + `shlex`/`ast` + cryptographic G6), `heal_arbiter`, `undo_journal`, `escalation_triage`, `privacy_lint` |
+| **Guards & Arbitration (Core)** | `03_guards/` | `redline_guard` (`_redline_ast`, `_redline_crypto`; dual-protocol + heredoc/pipe + `shlex`/`ast` + cryptographic G6), `heal_arbiter`, `undo_journal`, `escalation_triage`, `privacy_lint` |
 | **Contracts & Kernel (Core)** | `01_contracts/`, `02_kernel/` | 5 JSON Schemas, `adapters` (`GitVcsUndoAdapter`, `MacOsSandboxExecRunner`, `SrtSandboxRunnerAdapter`; `JjVcsUndoAdapter` experimental reserved), `brain_db`, `compiler_6op`, `constitution_compiler`, `fast_scan_cache`, `event_kernel` |
 | **Rule Source (Core)** | `00_constitution/` | Dual-layer (software + OS) red-line rule source `redlines.json` protected by local hooks and cryptographic verification |
 | **Cockpit (Experimental)** | `04_cockpit/` | Rule-based routing prototype (`intent_compiler`), 7-line decision card & `/usr/bin/say` briefing (`decision_card`), offline zero-external-link cockpit (`cockpit_ui`) |
@@ -182,10 +190,12 @@ vesper --state-dir /path/to/vesper-state event-tick --json
 
 ---
 
-## Local Verification & Contributing
+## Local Verification, CI & Contributing
+
+Continuous integration runs across **`ubuntu-latest` and `macos-latest` × Python `3.9`, `3.11`, `3.12`** (`.github/workflows/ci.yml`), verifying the full unit suite, `privacy_lint`, `vesper doctor`, offline zero-dependency wheel install, English-only doc/CLI lint, and Linux `systemd` unit generation.
 
 ```sh
-# 1. Run full unit & red-team regression suite (165 tests, zero .pyc residue)
+# 1. Run full unit & red-team regression suite (167 tests, zero .pyc residue)
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 
 # 2. Run Day-0 zero-privacy gate

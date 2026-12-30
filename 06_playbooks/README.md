@@ -1,6 +1,6 @@
 # 06_playbooks — Declarative Playbooks (Template Placeholder)
 
-> **Status: Template Placeholder Directory.** No production playbooks are bundled in `v1.3.0`.
+> **Status: Template Placeholder Directory.** No production playbooks are bundled in `v1.3.1`.
 
 This directory reserves a clean location for future declarative automation playbooks.
 

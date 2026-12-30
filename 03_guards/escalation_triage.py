@@ -887,3 +887,228 @@ def summarize_audit_events(
     }
     summary["summary_text"] = format_shield_summary_line(summary)
     return summary
+
+
+# ===========================================================================
+# G7 Hook Evaluator Helpers (invoked on-demand by `redline_guard.py`)
+# ===========================================================================
+
+G7_MAX_FILE_BYTES = 65536
+_G7_INLINE_TEXT_FLAGS: frozenset[str] = frozenset(
+    {"--comment", "--body", "--reason", "--summary", "--text", "--message", "--title", "-m"}
+)
+_G7_FILE_FLAGS: frozenset[str] = frozenset({"--comment-file", "--body-file"})
+_G7_CRITICAL_ROOT_PREFIXES: Tuple[str, ...] = (
+    "/etc/",
+    "/System/",
+    "/bin/",
+    "/sbin/",
+    "/usr/bin/",
+    "/usr/sbin/",
+    "/private/etc/",
+)
+
+
+def _is_path_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def safe_read_g7_text_file(
+    raw_file_arg: str,
+    cwd: Optional[str],
+    workspace_paths: Sequence[str],
+    is_secret_path: Any,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Safely read `--comment-file` / `--body-file` with 64KB cap, realpath & G1/symlink checks."""
+    import stat
+
+    cleaned = raw_file_arg.strip().strip("'\"")
+    if not cleaned:
+        return None, "Empty file path provided to G7 escalation file flag"
+
+    if is_secret_path(cleaned):
+        return None, "Escalation file path touches G1 restricted secret pattern"
+    if any(cleaned.startswith(pref) or cleaned == pref[:-1] for pref in _G7_CRITICAL_ROOT_PREFIXES):
+        return None, "Escalation file path targets restricted system directory"
+
+    expanded = Path(cleaned).expanduser()
+    base_dir = Path(cwd).expanduser() if cwd else Path.cwd()
+    candidate = expanded if expanded.is_absolute() else (base_dir / expanded)
+
+    try:
+        lst = os.lstat(candidate)
+    except OSError:
+        return None, "Escalation file does not exist or cannot be inspected"
+
+    is_direct_symlink = stat.S_ISLNK(lst.st_mode)
+    try:
+        resolved = Path(os.path.realpath(str(candidate)))
+    except OSError:
+        return None, "Unable to resolve realpath for escalation file"
+
+    resolved_str = str(resolved)
+    if is_secret_path(resolved_str):
+        return None, "Resolved escalation file realpath touches G1 restricted secret pattern"
+    if any(resolved_str.startswith(pref) or resolved_str == pref[:-1] for pref in _G7_CRITICAL_ROOT_PREFIXES):
+        return None, "Resolved escalation file realpath targets restricted system directory"
+
+    allowed_roots: List[Path] = []
+    if cwd:
+        allowed_roots.append(Path(os.path.realpath(os.path.expanduser(cwd))))
+    for ws in workspace_paths:
+        if isinstance(ws, str) and ws.strip():
+            allowed_roots.append(Path(os.path.realpath(os.path.expanduser(ws.strip()))))
+
+    parent_real = Path(os.path.realpath(str(candidate.parent)))
+    norm_abs = Path(os.path.abspath(str(candidate)))
+    for alias in (Path("/tmp"), Path("/var")):
+        if _is_path_within(norm_abs, alias):
+            norm_abs = Path(os.path.realpath(alias)) / norm_abs.relative_to(alias)
+            break
+    has_symlink_redirect = is_direct_symlink or resolved != norm_abs
+    if has_symlink_redirect:
+        in_allowed_root = any(_is_path_within(resolved, root) for root in allowed_roots)
+        in_same_parent = _is_path_within(resolved, parent_real)
+        if not in_allowed_root and not in_same_parent:
+            return None, "Symlink escape detected for escalation file outside allowed workspace boundary"
+        if allowed_roots and not in_allowed_root:
+            return None, "Symlink target escapes configured workspace/cwd boundary"
+
+    try:
+        st = os.stat(resolved)
+    except OSError:
+        return None, "Escalation file target is unreadable"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "Escalation file target must be a regular file"
+    if st.st_size > G7_MAX_FILE_BYTES:
+        return None, f"Escalation file exceeds {G7_MAX_FILE_BYTES} byte hard limit"
+
+    try:
+        with resolved.open("rb") as fh:
+            raw_bytes = fh.read(G7_MAX_FILE_BYTES + 1)
+    except OSError:
+        return None, "Failed to read escalation file"
+
+    if len(raw_bytes) > G7_MAX_FILE_BYTES:
+        return None, f"Escalation file exceeds {G7_MAX_FILE_BYTES} byte hard limit"
+
+    return raw_bytes.decode("utf-8", errors="replace"), None
+
+
+def extract_g7_escalation_inputs(cmd_text: str) -> Tuple[List[str], List[str]]:
+    import shlex
+
+    try:
+        tokens = shlex.split(cmd_text, comments=True)
+    except ValueError:
+        return [cmd_text], []
+
+    inline_texts: List[str] = []
+    file_paths: List[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in _G7_INLINE_TEXT_FLAGS and idx + 1 < len(tokens):
+            inline_texts.append(tokens[idx + 1])
+            idx += 2
+            continue
+        if tok in _G7_FILE_FLAGS and idx + 1 < len(tokens):
+            file_paths.append(tokens[idx + 1])
+            idx += 2
+            continue
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            if flag in _G7_INLINE_TEXT_FLAGS:
+                inline_texts.append(val)
+            elif flag in _G7_FILE_FLAGS:
+                file_paths.append(val)
+        idx += 1
+
+    return inline_texts, file_paths
+
+
+def evaluate_g7_hook(
+    payload: Mapping[str, Any],
+    cmd_text: str,
+    cwd: Optional[str],
+    now_ts: float,
+    policy_path: Optional[str],
+    is_secret_path: Any,
+) -> Optional[Dict[str, Any]]:
+    """Evaluate G7 Human-Attention Firewall on shell commands triggering human escalation."""
+    try:
+        policy = load_policy(policy_path=policy_path)
+    except Exception as exc:
+        return {
+            "decision": "deny",
+            "reason": f"[G7:ATTENTION_FIREWALL] Fail-closed: invalid triage policy ({type(exc).__name__}: {exc}).",
+        }
+
+    if not matches_cli_escalation_trigger(cmd_text, policy=policy):
+        return None
+
+    actor_role = infer_actor_role(payload, policy=policy)
+    workspace_paths: List[str] = []
+    raw_ws = payload.get("workspacePaths")
+    if isinstance(raw_ws, Sequence) and not isinstance(raw_ws, (str, bytes)):
+        workspace_paths = [str(item) for item in raw_ws if isinstance(item, str)]
+
+    inline_texts, file_paths = extract_g7_escalation_inputs(cmd_text)
+    file_contents: List[str] = []
+    for fpath in file_paths:
+        content, err = safe_read_g7_text_file(
+            fpath,
+            cwd=cwd,
+            workspace_paths=workspace_paths,
+            is_secret_path=is_secret_path,
+        )
+        if err is not None:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"[G7:ATTENTION_FIREWALL] Blocked unsafe escalation file input ({err}). "
+                    f"Delegate to coordinator: {policy['suggested_delegate_command']}"
+                ),
+            }
+        if content is not None:
+            file_contents.append(content)
+
+    messages = [*inline_texts, *file_contents] or [cmd_text]
+    combined_text = "\n".join(messages)
+    for message in messages:
+        verdict = classify_escalation(message, actor_role=actor_role, policy=policy)
+        if verdict["decision"] != DECISION_ESCALATE:
+            break
+
+    audit_log_path: Optional[str] = None
+    if isinstance(payload.get("triageAuditLog"), str) and str(payload["triageAuditLog"]).strip():
+        audit_log_path = str(payload["triageAuditLog"]).strip()
+    elif os.environ.get("VESPER_TRIAGE_AUDIT_LOG", "").strip():
+        audit_log_path = os.environ["VESPER_TRIAGE_AUDIT_LOG"].strip()
+
+    if audit_log_path:
+        try:
+            append_audit_event(
+                audit_log_path,
+                verdict,
+                raw_text_for_hash=combined_text,
+                source="redline_guard_g7",
+                now=now_ts,
+            )
+        except OSError:
+            pass
+
+    if verdict["decision"] != DECISION_ESCALATE:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[G7:ATTENTION_FIREWALL] ({verdict['reason_code']}) {verdict['reason']} "
+                f"Suggested coordinator handoff: {verdict['suggested_command']}"
+            ),
+        }
+
+    return None

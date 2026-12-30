@@ -148,20 +148,19 @@ class VesperCliEndToEndTest(unittest.TestCase):
             self.assertEqual(idx_json["total_atoms"], 4)
             self.assertEqual(idx_json["total_edges"], 1)
 
-            # 3. intent + real /usr/bin/say audio check (`--speak --audio-out`)
+            # 3. intent + real /usr/bin/say audio check on macOS (text-only on non-macOS)
+            has_macos_say = sys.platform == "darwin" and Path("/usr/bin/say").is_file()
             audio_path = tmp_root / "intent_voice.aiff"
-            intent_proc = _run_vesper_cli(
-                [
-                    "--state-dir",
-                    str(state_dir),
-                    "intent",
-                    "汇总本周运营周报售罄指标，顺手生成一份本地复盘草稿不要外发...",
-                    "--speak",
-                    "--audio-out",
-                    str(audio_path),
-                    "--json",
-                ]
-            )
+            intent_cli_args = [
+                "--state-dir",
+                str(state_dir),
+                "intent",
+                "汇总本周运营周报售罄指标，顺手生成一份本地复盘草稿不要外发...",
+                "--json",
+            ]
+            if has_macos_say:
+                intent_cli_args.extend(["--speak", "--audio-out", str(audio_path)])
+            intent_proc = _run_vesper_cli(intent_cli_args)
             self.assertEqual(intent_proc.returncode, 0, msg=intent_proc.stderr or intent_proc.stdout)
             intent_json = json.loads(intent_proc.stdout)
             self.assertTrue(intent_json["ok"])
@@ -169,11 +168,15 @@ class VesperCliEndToEndTest(unittest.TestCase):
             self.assertEqual(len(intent_json["decision_card_lines"]), 7)
             self.assertLessEqual(intent_json["recalled_utf8_bytes"], 600)
             self.assertGreaterEqual(len(intent_json["recalled_atoms"]), 1)
-            self.assertTrue(audio_path.is_file())
-            aiff_raw = audio_path.read_bytes()
-            self.assertGreater(len(aiff_raw), 1024)
-            self.assertEqual(aiff_raw[:4], b"FORM")
-            self.assertIn(aiff_raw[8:12], (b"AIFF", b"AIFC"))
+            if has_macos_say:
+                self.assertTrue(audio_path.is_file())
+                aiff_raw = audio_path.read_bytes()
+                self.assertGreater(len(aiff_raw), 1024)
+                self.assertEqual(aiff_raw[:4], b"FORM")
+                self.assertIn(aiff_raw[8:12], (b"AIFF", b"AIFC"))
+            else:
+                self.assertIsNone(intent_json["speech"])
+                self.assertFalse(audio_path.exists())
 
             # 4. undo snapshot -> mutate -> list -> restore -> SHA-256 100% match -> expire
             target_file = tmp_root / "draft_report.md"
