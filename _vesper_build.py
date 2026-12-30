@@ -33,6 +33,9 @@ PACKAGE_DIRS: Tuple[str, ...] = (
 PACKAGE_ROOT_FILES: Tuple[str, ...] = (
     "vesper.py",
     "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "docs/HOOK_PROTOCOL.md",
     "LICENSE",
 )
 EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(

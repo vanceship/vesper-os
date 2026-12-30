@@ -68,10 +68,15 @@ class TestStdlibPackaging(unittest.TestCase):
                 self.assertTrue(all(n.startswith("vesper_os/") for n in pkg_files))
                 self.assertLess(len(pkg_files), 60)
 
-                # Must exclude tests/, docs/, .git/, __pycache__/, *.pyc
+                # Include the release docs and keep unrelated docs assets out of the wheel.
+                for rel in ("README.zh-CN.md", "CHANGELOG.md", "docs/HOOK_PROTOCOL.md"):
+                    self.assertEqual(zf.read(f"vesper_os/{rel}"), (REPO_ROOT / rel).read_bytes())
+                self.assertEqual(
+                    {n for n in names if n.startswith("vesper_os/docs/")},
+                    {"vesper_os/docs/HOOK_PROTOCOL.md"},
+                )
                 for n in names:
                     self.assertFalse(n.startswith("vesper_os/tests/"), msg=n)
-                    self.assertFalse(n.startswith("vesper_os/docs/"), msg=n)
                     self.assertNotIn("__pycache__", n)
                     self.assertFalse(n.endswith(".pyc"))
 

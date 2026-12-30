@@ -103,10 +103,10 @@ def load_custom_protected_policy(
         else:
             cand_path = os.path.normpath(cand_exp)
 
-        dedup_key = cand_path.lower()
-        if dedup_key in seen_files:
+        # File discovery follows filesystem semantics; matching targets remains case-insensitive.
+        if cand_path in seen_files:
             continue
-        seen_files.add(dedup_key)
+        seen_files.add(cand_path)
 
         try:
             lst = os.lstat(cand_path)

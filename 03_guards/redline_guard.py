@@ -725,11 +725,10 @@ class HookProtocolAdapter:
                 return "generic"
             if (
                 "event" in parsed
-                and any(k in parsed for k in ("tool", "assistant_message", "last_tool"))
-                and "hook_event_name" not in parsed
-                and "hookEventName" not in parsed
-                and "toolCall" not in parsed
-                and "tool_name" not in parsed
+                and not any(k in parsed for k in (
+                    "hook_event_name", "tool_name", "last_assistant_message", "last_tool_name",
+                    "hookEventName", "toolCall", "terminationReason", "executionNum", "invocationNum",
+                ))
             ):
                 return "generic"
             if any(k in parsed for k in ("hook_event_name", "tool_name", "tool_input", "stop_hook_active", "last_assistant_message")):
@@ -1058,6 +1057,16 @@ def evaluate_hook_raw(
         can_ev, raw_ev, can_pay, orig_ti = HookProtocolAdapter.normalize_input(parsed, protocol=eff_proto, event_override=event_override)
         if not can_ev:
             return HookProtocolAdapter.render_fail_closed(eff_proto, "[FAIL_CLOSED] Unable to determine hook event name from payload", raw_event=ev_hint)
+
+        if eff_proto == "generic":
+            if parsed.get("schema_version", "1.0") != "1.0":
+                return HookProtocolAdapter.render_fail_closed(
+                    eff_proto, "[FAIL_CLOSED] Generic schema_version must be '1.0'", raw_event=raw_ev,
+                )
+            if "tool_input" in parsed and not isinstance(parsed["tool_input"], dict):
+                return HookProtocolAdapter.render_fail_closed(
+                    eff_proto, "[FAIL_CLOSED] Generic tool_input must be an object", raw_event=raw_ev,
+                )
 
         if can_ev == "PreToolUse":
             if mode in ("interactive", "unattended"):

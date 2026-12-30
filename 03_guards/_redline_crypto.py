@@ -359,6 +359,10 @@ def verify_unlock_envelope(
             continue
         if normalize_compare_target(g_target, cwd) != norm_req_target:
             continue
+        if actual_sha is not None and g_action == "delete_protected_rule":
+            continue
+        if actual_sha is None and allow_delete_grant and g_action != "delete_protected_rule":
+            continue
         if len(g_sha) != 64 or not all(c in "0123456789abcdef" for c in g_sha):
             return False, "Grant missing valid 64-hex content_sha256"
         if actual_sha is None:

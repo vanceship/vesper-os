@@ -12,7 +12,7 @@ Any coding agent, IDE extension, or custom orchestrator (Cursor, Codex CLI, Wind
 2. **Exit Code**: Always `0`. Never infer allow/deny from process exit codes; always parse `decision`.
 3. **Fail-Closed Guarantee**: Empty input, malformed JSON, non-object root, blank `tool`, non-object `tool_input`, unknown `event`, invalid custom G6 policy, or any internal exception returns `decision: "deny"` inside a valid generic envelope.
 4. **Fast Cold Start**: Invoke with `PYTHONDONTWRITEBYTECODE=1 python3 -B -S 03_guards/redline_guard.py --protocol generic`.
-5. **Auto-Detection (`--protocol auto`)**: When `--protocol auto` is used, `redline_guard.py` deterministically selects `"generic"` if the payload sets `"protocol": "generic"` OR provides `"event"` alongside `"tool"`, `"assistant_message"`, or `"last_tool"` (without colliding with `claude-code` or `antigravity` keys).
+5. **Auto-Detection (`--protocol auto`)**: When `--protocol auto` is used, `redline_guard.py` deterministically selects `"generic"` if the payload sets `"protocol": "generic"` OR provides the neutral `"event"` key without native Claude Code or Antigravity identification keys.
 
 ---
 
@@ -70,6 +70,8 @@ Optional fields (`reason`, `updated_input`, `inject_messages`) are omitted when 
 ---
 
 ## Request & Response Examples
+
+`schema_version` may be omitted and defaults to `"1.0"`. `PreToolUse` requires a non-blank `tool`. If supplied, `tool_input` must be a JSON object.
 
 ### 1. `PreToolUse` — Allow Benign Read
 
