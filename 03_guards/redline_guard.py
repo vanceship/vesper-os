@@ -6,7 +6,7 @@ Global `try/except` ensures 100% fail-closed behavior (`{"decision": "deny", ...
 on malformed JSON, missing fields, or unexpected exceptions.
 
 Implements:
-  - `PreToolUse` 6 Outbound Gates:
+  - `PreToolUse` 7 Outbound & Attention Gates:
       * G1 Secret Read Prevention -> `deny`
       * G2 Unapproved Outbound Write (`git push`, external POST/upload) ->
            `deny` (unattended) / `force_ask` (interactive)
@@ -17,6 +17,9 @@ Implements:
            `allow` + `overwrite` wrapping `/tmp/vesper-spill/` log capture + exit-code passthrough
       * G6 Protected Constitution & Rule Path Mutation -> `deny` unless accompanied by a valid,
            unexpired, target- and SHA-256-verified unlock envelope reference
+      * G7 Human-Attention Firewall -> intercepts non-exempt worker escalations targeting human
+           approval queues (`--status needs-you`, `needs_you`, `escalate`) unless carrying a
+           verified genuine `[RED-1..5]` tag -> `deny` with coordinator delegation advice
   - `Stop` Quality Gate:
       * Detects replies pushing automatable CLI/browser steps onto the human user ->
         `{"decision": "continue", "reason": "..."}` forcing autonomous execution/rewrite
@@ -29,11 +32,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import stat
 import sys
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -419,6 +424,241 @@ def _rewrite_g5_spill_wrap(cmd: str) -> Optional[Tuple[str, str]]:
     return wrapped, spill_file
 
 
+# ---------------------------------------------------------------------------
+# G7: Human-Attention Firewall helpers (safe file read & sibling loader)
+# ---------------------------------------------------------------------------
+G7_MAX_FILE_BYTES = 65536
+_G7_INLINE_TEXT_FLAGS: frozenset[str] = frozenset(
+    {"--comment", "--body", "--reason", "--summary", "--text", "--message", "--title", "-m"}
+)
+_G7_FILE_FLAGS: frozenset[str] = frozenset({"--comment-file", "--body-file"})
+
+
+def _load_escalation_triage() -> Any:
+    alias = "vesper_escalation_triage"
+    if alias in sys.modules:
+        return sys.modules[alias]
+    target = Path(__file__).resolve().parent / "escalation_triage.py"
+    spec = importlib.util.spec_from_file_location(alias, str(target))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load sibling escalation_triage module: {target}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[alias] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _is_path_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _safe_read_g7_text_file(
+    raw_file_arg: str,
+    cwd: Optional[str],
+    workspace_paths: Sequence[str],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Safely read `--comment-file` / `--body-file` with 64KB cap, realpath & G1/symlink checks."""
+    cleaned = raw_file_arg.strip().strip("'\"")
+    if not cleaned:
+        return None, "Empty file path provided to G7 escalation file flag"
+
+    # 1. Check raw path against G1 secret patterns and critical system prefixes.
+    if _G1_SECRET_PATH_RE.search(cleaned) or _contains_unquoted_dotenv_secret(cleaned):
+        return None, "Escalation file path touches G1 restricted secret pattern"
+    if any(cleaned.startswith(pref) or cleaned == pref.rstrip("/") for pref in _CRITICAL_ROOT_PREFIXES):
+        return None, "Escalation file path targets restricted system directory"
+
+    expanded = Path(cleaned).expanduser()
+    base_dir = Path(cwd).expanduser() if cwd else Path.cwd()
+    candidate = expanded if expanded.is_absolute() else (base_dir / expanded)
+
+    # 2. Check lstat & realpath resolution.
+    try:
+        lst = os.lstat(candidate)
+    except OSError:
+        return None, "Escalation file does not exist or cannot be inspected"
+
+    is_direct_symlink = stat.S_ISLNK(lst.st_mode)
+    try:
+        resolved = Path(os.path.realpath(str(candidate)))
+    except OSError:
+        return None, "Unable to resolve realpath for escalation file"
+
+    resolved_str = str(resolved)
+    if _G1_SECRET_PATH_RE.search(resolved_str) or _contains_unquoted_dotenv_secret(resolved_str):
+        return None, "Resolved escalation file realpath touches G1 restricted secret pattern"
+    if any(
+        resolved_str.startswith(pref) or resolved_str == pref.rstrip("/")
+        for pref in _CRITICAL_ROOT_PREFIXES
+    ):
+        return None, "Resolved escalation file realpath targets restricted system directory"
+
+    # 3. Symlink boundary enforcement:
+    #    Collect allowed roots from cwd and workspacePaths.
+    allowed_roots: List[Path] = []
+    if cwd:
+        allowed_roots.append(Path(os.path.realpath(os.path.expanduser(cwd))))
+    for ws in workspace_paths:
+        if isinstance(ws, str) and ws.strip():
+            allowed_roots.append(Path(os.path.realpath(os.path.expanduser(ws.strip()))))
+
+    parent_real = Path(os.path.realpath(str(candidate.parent)))
+    # Check whether any path component introduces a symlink escape.
+    norm_abs = Path(os.path.abspath(str(candidate)))
+    has_symlink_redirect = is_direct_symlink or (
+        resolved != norm_abs
+        and not str(resolved).startswith(("/private/tmp/", "/private/var/"))
+    )
+    if has_symlink_redirect:
+        in_allowed_root = any(_is_path_within(resolved, root) for root in allowed_roots)
+        in_same_parent = _is_path_within(resolved, parent_real)
+        if not in_allowed_root and not in_same_parent:
+            return None, "Symlink escape detected for escalation file outside allowed workspace boundary"
+        if allowed_roots and not in_allowed_root:
+            return None, "Symlink target escapes configured workspace/cwd boundary"
+
+    # 4. Verify regular file & 64 KB hard limit before and during read.
+    try:
+        st = os.stat(resolved)
+    except OSError:
+        return None, "Escalation file target is unreadable"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "Escalation file target must be a regular file"
+    if st.st_size > G7_MAX_FILE_BYTES:
+        return None, f"Escalation file exceeds {G7_MAX_FILE_BYTES} byte hard limit"
+
+    try:
+        with resolved.open("rb") as fh:
+            raw_bytes = fh.read(G7_MAX_FILE_BYTES + 1)
+    except OSError:
+        return None, "Failed to read escalation file"
+
+    if len(raw_bytes) > G7_MAX_FILE_BYTES:
+        return None, f"Escalation file exceeds {G7_MAX_FILE_BYTES} byte hard limit"
+
+    return raw_bytes.decode("utf-8", errors="replace"), None
+
+
+def _extract_g7_escalation_inputs(
+    cmd_text: str,
+) -> Tuple[List[str], List[str]]:
+    """Extract inline escalation texts and `--comment-file`/`--body-file` paths from CLI command."""
+    try:
+        tokens = shlex.split(cmd_text, comments=True)
+    except ValueError:
+        return [cmd_text], []
+
+    inline_texts: List[str] = []
+    file_paths: List[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in _G7_INLINE_TEXT_FLAGS and idx + 1 < len(tokens):
+            inline_texts.append(tokens[idx + 1])
+            idx += 2
+            continue
+        if tok in _G7_FILE_FLAGS and idx + 1 < len(tokens):
+            file_paths.append(tokens[idx + 1])
+            idx += 2
+            continue
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            if flag in _G7_INLINE_TEXT_FLAGS:
+                inline_texts.append(val)
+            elif flag in _G7_FILE_FLAGS:
+                file_paths.append(val)
+        idx += 1
+
+    return inline_texts, file_paths
+
+
+def _evaluate_g7_attention_firewall(
+    payload: Mapping[str, Any],
+    cmd_text: str,
+    cwd: Optional[str],
+    now_ts: float,
+) -> Optional[Dict[str, Any]]:
+    """Evaluate G7 Human-Attention Firewall on shell commands triggering human escalation."""
+    triage_mod = _load_escalation_triage()
+
+    policy_path: Optional[str] = None
+    if isinstance(payload.get("triagePolicyPath"), str) and str(payload["triagePolicyPath"]).strip():
+        policy_path = str(payload["triagePolicyPath"]).strip()
+
+    try:
+        policy = triage_mod.load_policy(policy_path=policy_path)
+    except Exception as exc:
+        return {
+            "decision": "deny",
+            "reason": f"[G7:ATTENTION_FIREWALL] Fail-closed: invalid triage policy ({type(exc).__name__}: {exc}).",
+        }
+
+    # Activate G7 ONLY when the command matches a human-escalation trigger pattern.
+    if not triage_mod.matches_cli_escalation_trigger(cmd_text, policy=policy):
+        return None
+
+    actor_role = triage_mod.infer_actor_role(payload, policy=policy)
+    workspace_paths: List[str] = []
+    raw_ws = payload.get("workspacePaths")
+    if isinstance(raw_ws, Sequence) and not isinstance(raw_ws, (str, bytes)):
+        workspace_paths = [str(item) for item in raw_ws if isinstance(item, str)]
+
+    inline_texts, file_paths = _extract_g7_escalation_inputs(cmd_text)
+    file_contents: List[str] = []
+    for fpath in file_paths:
+        content, err = _safe_read_g7_text_file(fpath, cwd=cwd, workspace_paths=workspace_paths)
+        if err is not None:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"[G7:ATTENTION_FIREWALL] Blocked unsafe escalation file input ({err}). "
+                    f"Delegate to coordinator: {policy['suggested_delegate_command']}"
+                ),
+            }
+        if content is not None:
+            file_contents.append(content)
+
+    # Combine extracted texts; fallback to command string if no explicit message flag was passed.
+    combined_parts = [part for part in (*inline_texts, *file_contents) if part.strip()]
+    combined_text = "\n".join(combined_parts) if combined_parts else cmd_text
+
+    verdict = triage_mod.classify_escalation(combined_text, actor_role=actor_role, policy=policy)
+
+    # Optional redacted audit ledger append.
+    audit_log_path: Optional[str] = None
+    if isinstance(payload.get("triageAuditLog"), str) and str(payload["triageAuditLog"]).strip():
+        audit_log_path = str(payload["triageAuditLog"]).strip()
+    elif os.environ.get("VESPER_TRIAGE_AUDIT_LOG", "").strip():
+        audit_log_path = os.environ["VESPER_TRIAGE_AUDIT_LOG"].strip()
+
+    if audit_log_path:
+        try:
+            triage_mod.append_audit_event(
+                audit_log_path,
+                verdict,
+                raw_text_for_hash=combined_text,
+                source="redline_guard_g7",
+                now=now_ts,
+            )
+        except OSError:
+            pass
+
+    if verdict["decision"] != triage_mod.DECISION_ESCALATE:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[G7:ATTENTION_FIREWALL] ({verdict['reason_code']}) {verdict['reason']} "
+                f"Suggested coordinator handoff: {verdict['suggested_command']}"
+            ),
+        }
+
+    return None
+
+
 def _detect_run_mode(payload: Mapping[str, Any], explicit_mode: str) -> str:
     if explicit_mode in ("interactive", "unattended"):
         return explicit_mode
@@ -597,6 +837,14 @@ def _evaluate_pre_tool_use(
             "decision": "force_ask",
             "reason": "[G2:OUTBOUND_REQUIRES_CONFIRMATION] Outbound push or external write requires explicit human approval.",
         }
+
+    # -----------------------------------------------------------------------
+    # Gate G7: Human-Attention Firewall -> `deny` non-redline worker escalations
+    # -----------------------------------------------------------------------
+    if tool_lower in SHELL_TOOL_NAMES or cmd_text:
+        g7_denial = _evaluate_g7_attention_firewall(payload, cmd_text, cwd, now_ts)
+        if g7_denial is not None:
+            return g7_denial
 
     # -----------------------------------------------------------------------
     # Gate G4 & G5: Safe parameter rewrites (`allow` + `overwrite`)

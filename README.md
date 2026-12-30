@@ -12,7 +12,7 @@ VesperOS（夜航）是一套面向高可靠自治智能体编排的本地优先
 | :--- | :--- | :--- | :--- |
 | **1. 指挥层（Cockpit）** | `04_cockpit/` | 人类极简交互界面：口语意图编译（`intent_compiler`）、7 行唯一决策卡与语音合成（`decision_card`）、无障碍零外链单页指挥舱（`cockpit_ui`） | **已落地** |
 | **2. 隔离车道层（Isolated Lanes）** | `05_engines/`、`06_playbooks/` | 本地活体认知图谱（`knowledge_graph`）、5 路影子盲赛马与唯一推荐（`nightwatch_racer`）、声明式剧本驱动 | **核心引擎已落地** |
-| **3. 加速自愈层（Self-Healing Guards）** | `03_guards/` | 首日零隐私门禁（`privacy_lint`）、建设性自愈四关仲裁器（`heal_arbiter`）、瞬时撤回与授权信封（`undo_journal`）、物理红线钩子（`redline_guard`） | **已落地** |
+| **3. 加速自愈层（Self-Healing Guards）** | `03_guards/` | 首日零隐私门禁（`privacy_lint`）、建设性自愈四关仲裁器（`heal_arbiter`）、瞬时撤回与授权信封（`undo_journal`）、物理红线钩子 G1–G7（`redline_guard`）与人类注意力防火墙分流内核（`escalation_triage`） | **已落地** |
 | **4. 单库事件总线层（Event Bus & Contracts）** | `01_contracts/`、`02_kernel/` | 跨层 JSON Schema 数据契约、VCS 与沙盒内核适配器（`adapters`）、SQLite WAL 单库总线（`brain_db`）、6 算子确定性编译器（`compiler_6op`） | **已落地** |
 | **5. 物理安全层（Physical Constitution）** | `00_constitution/` | 不可通过配置移除的红灯 5 线宪法核、OS 级断网/路径沙盒包裹、APFS `clonefile` 写时复制瞬时回滚 | **已落地** |
 
@@ -47,7 +47,8 @@ VesperOS 拒绝重复造重型轮子。**Phase 1 内核与门禁坚持 100% Pyth
   - `02_kernel/adapters.py`：`VcsUndoAdapter` 与 `SandboxRunnerAdapter` 抽象接口及原生 `git` / macOS `sandbox-exec` 默认实现；
   - `03_guards/privacy_lint.py`：首日零隐私扫描门禁（拦截私人绝对路径、常见密钥/私钥头及外部明文/SHA-256 哈希词表）；
   - `03_guards/heal_arbiter.py`：「不带补丁的问题不算问题」四关确定性隔离 `git worktree` 裁决流水线；
-  - `03_guards/undo_journal.py`：APFS `cp -c` 10 分钟瞬时撤回日志与 `MandateEnvelope` 确定性授权信封校验器。
+  - `03_guards/undo_journal.py`：APFS `cp -c` 10 分钟瞬时撤回日志与 `MandateEnvelope` 确定性授权信封校验器；
+  - **V1.1 新增 `G7: Human-Attention Firewall`（人类注意力防火墙）**：G1–G6 防止智能体闯祸，G7（`03_guards/escalation_triage.py` + `01_contracts/triage.schema.json` + `redline_guard.py` G7 物理闸门）防止 worker 拿日常自愈（schema/列名兼容、离线回填、常规检查升级、干净态重试、工具小版本升级、缓存/连接排障）或无合法 `[RED-1..5]` 标签的琐事打扰人类；支持伪装贴标复核、外挂 JSON 策略文件（`--policy` / `VESPER_TRIAGE_POLICY`，坏策略 fail-closed）、脱敏 JSONL 审计账本及指挥舱 `attention_shield_summary` 静默汇总。
 - **Phase 2｜单库事件总线与持久化车道（规划路线图）**
   引入 SQLite 事件溯源表与 `dbos-transact-py`，打通长周期夜间任务队列、心跳看门狗与断点恢复。
 - **Phase 3｜无冲突版本引擎与细粒度沙盒插拔（规划路线图）**
@@ -86,6 +87,10 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py --state-dir /path/to/vesper-state
 
 # 6. 查看全局 5 层模块齐备度、6 表水位、撤回窗口与急停状态
 PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py --state-dir /path/to/vesper-state status --json
+
+# 7. G7 人类注意力防火墙：分流判定上报文本（支持 --policy 外挂 JSON 策略）与 24h 脱敏审计汇总
+PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py triage --role worker --text "已完成 schema 兼容和离线回填，请确认" --json
+PYTHONDONTWRITEBYTECODE=1 python3 -B vesper.py --state-dir /path/to/vesper-state triage --audit-summary --since-hours 24 --json
 ```
 
 ---

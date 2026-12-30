@@ -260,9 +260,10 @@ def render_cockpit_html(
     decision_card: Union[Any, str],
     undo_items: Optional[Sequence[Mapping[str, object]]] = (),
     envelope: Optional[Mapping[str, object]] = None,
+    attention_shield_summary: Optional[Union[str, Mapping[str, object]]] = None,
     page_title: str = "夜航 VesperOS 晨间指挥舱",
 ) -> str:
-    """将唯一成品、7 行决策卡、10 分钟撤回列表与授权信封渲染为纯内联无障碍单页 HTML。"""
+    """将唯一成品、决策卡、注意力防火墙摘要、10 分钟撤回列表与授权信封渲染为纯内联无障碍单页 HTML。"""
     verdict = _dc.validate_decision_card(decision_card)
     if not verdict.valid:
         raise _dc.DecisionCardError(f"{verdict.status}: {'; '.join(verdict.reasons)}")
@@ -271,6 +272,36 @@ def render_cockpit_html(
         card_lines = decision_card.to_lines()
     else:
         card_lines = [ln for ln in str(decision_card).splitlines() if ln.strip()]
+
+    shield_section_html = ""
+    effective_shield: Optional[Union[str, Mapping[str, object]]] = attention_shield_summary
+    if effective_shield is None and hasattr(decision_card, "attention_shield_summary"):
+        effective_shield = getattr(decision_card, "attention_shield_summary", None)
+    if effective_shield is not None:
+        cleaned_summary = _dc.format_attention_shield_summary(effective_shield)
+        if cleaned_summary:
+            shield_meta_html = ""
+            if isinstance(effective_shield, Mapping):
+                blocked_cnt = int(effective_shield.get("blocked_count", 0))
+                escalated_cnt = int(effective_shield.get("escalated_count", 0))
+                recent_cats = effective_shield.get("recent_categories") or []
+                cats_text = (
+                    "、".join(_esc(c) for c in recent_cats[:5])
+                    if isinstance(recent_cats, Sequence) and not isinstance(recent_cats, str) and recent_cats
+                    else "无"
+                )
+                shield_meta_html = (
+                    f'\n        <p class="mono-code">后台拦截转交：{blocked_cnt} 件 ｜ '
+                    f'放行红灯：{escalated_cnt} 件 ｜ 最近类别：{cats_text}</p>'
+                )
+            shield_section_html = (
+                '\n    <section class="panel" aria-labelledby="sec-shield">\n'
+                '      <h2 id="sec-shield" class="panel-heading">G7 人类注意力防火墙摘要</h2>\n'
+                '      <div class="deliverable-box">\n'
+                f'        <p>{_esc(cleaned_summary)}</p>{shield_meta_html}\n'
+                '      </div>\n'
+                '    </section>\n'
+            )
 
     deliv_map = deliverable or {}
     deliv_title = _esc(deliv_map.get("title") or "晨间唯一胜出成品")
@@ -366,7 +397,7 @@ def render_cockpit_html(
         <button type="button" class="touch-btn btn-approve" data-cockpit-action="approve_recommendation" data-target-id="{env_id}">拍板采纳唯一推荐</button>
       </div>
     </section>
-
+{shield_section_html}
     <section class="panel" aria-labelledby="sec-undo">
       <h2 id="sec-undo" class="panel-heading">三、10 分钟瞬时撤回窗口</h2>
       {undo_html}

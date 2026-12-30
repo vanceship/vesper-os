@@ -10,8 +10,9 @@
   5. `undo`            — 瞬时撤回日志 `snapshot | restore | list | expire`
   6. `arbitrate`       — 四关建设性自愈隔离 `git worktree` 裁决器
   7. `nightwatch-demo` — 串联全 5 层跑通完整合成端到端夜航闭环（含每步毫秒级耗时与全绿总览 JSON）
-  8. `doctor`          — 一键健康自检（`privacy_lint` + FTS5 + `redline_guard` 离线攻防自检 + 适配器可用性探测）
+  8. `doctor`          — 一键健康自检（`privacy_lint` + FTS5 + `redline_guard` 离线攻防自检 + `escalation_triage` 与 `triage.schema.json` 校验 + 适配器可用性探测）
   9. `privacy-lint`    — 首日零隐私扫描门禁
+  10. `triage`         — G7 人类注意力防火墙分流判定与脱敏审计账本 24h 汇总
 """
 
 from __future__ import annotations
@@ -72,6 +73,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "03_guards/privacy_lint.py",
             "03_guards/heal_arbiter.py",
             "03_guards/undo_journal.py",
+            "03_guards/escalation_triage.py",
             "03_guards/redline_guard.py",
             "03_guards/redline_guard_hooks.json",
         ),
@@ -83,6 +85,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "01_contracts/envelope.schema.json",
             "01_contracts/finding.schema.json",
             "01_contracts/undo.schema.json",
+            "01_contracts/triage.schema.json",
             "02_kernel/adapters.py",
             "02_kernel/brain_db.py",
             "02_kernel/compiler_6op.py",
@@ -1506,6 +1509,23 @@ def _run_redline_guard_selftest(rg_mod: ModuleType) -> Dict[str, Any]:
             "deny",
         ),
         (
+            "G7_attention_firewall_routine_deny",
+            json.dumps(
+                {
+                    "hookEventName": "PreToolUse",
+                    "actorRole": "worker",
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": "orca task update --status needs-you --comment '完成列名兼容和离线回填'"
+                        },
+                    },
+                }
+            ),
+            "interactive",
+            "deny",
+        ),
+        (
             "STOP_manual_shirk_intercept_continue",
             json.dumps(
                 {
@@ -1549,10 +1569,92 @@ def _run_redline_guard_selftest(rg_mod: ModuleType) -> Dict[str, Any]:
     }
 
 
+def _run_escalation_triage_selftest(et_mod: ModuleType) -> Dict[str, Any]:
+    schema_path = REPO_ROOT / "01_contracts" / "triage.schema.json"
+    failures: List[Dict[str, str]] = []
+    passed_cases: List[str] = []
+
+    schema_ok = False
+    if not schema_path.is_file():
+        failures.append({"case": "triage_schema_exists", "expected": "file", "actual": "missing"})
+    else:
+        try:
+            schema_doc = json.loads(schema_path.read_text(encoding="utf-8"))
+            defs = schema_doc.get("$defs") if isinstance(schema_doc, Mapping) else None
+            if (
+                isinstance(defs, Mapping)
+                and "EscalationTriageDecision" in defs
+                and "AttentionShieldEvent" in defs
+            ):
+                schema_ok = True
+                passed_cases.append("triage_schema_valid")
+            else:
+                failures.append(
+                    {
+                        "case": "triage_schema_valid",
+                        "expected": "EscalationTriageDecision+AttentionShieldEvent",
+                        "actual": "missing_defs",
+                    }
+                )
+        except Exception as exc:
+            failures.append(
+                {
+                    "case": "triage_schema_valid",
+                    "expected": "valid_json",
+                    "actual": f"{type(exc).__name__}: {exc}",
+                }
+            )
+
+    policy = et_mod.load_policy()
+    cases: Tuple[Tuple[str, str, str, str], ...] = (
+        (
+            "exempt_coordinator_pass",
+            "常规状态同步",
+            "coordinator",
+            et_mod.DECISION_ESCALATE,
+        ),
+        (
+            "routine_self_heal_block",
+            "已完成 schema兼容 与离线回填，请确认",
+            "worker",
+            et_mod.DECISION_DELEGATE,
+        ),
+        (
+            "disguised_tag_routine_block",
+            "[RED-2] 做一下列名兼容和缓存清理",
+            "worker",
+            et_mod.DECISION_DELEGATE,
+        ),
+        (
+            "genuine_redline_tagged_pass",
+            "[RED-1] 需要完成外部服务付费套餐续费支付并授予 OAuth 第三方授权",
+            "worker",
+            et_mod.DECISION_ESCALATE,
+        ),
+    )
+    for name, text, role, expected in cases:
+        verdict = et_mod.classify_escalation(text, actor_role=role, policy=policy)
+        actual = str(verdict.get("decision", ""))
+        if actual == expected:
+            passed_cases.append(name)
+        else:
+            failures.append({"case": name, "expected": expected, "actual": actual})
+
+    return {
+        "ok": len(failures) == 0 and schema_ok,
+        "schema_path": "01_contracts/triage.schema.json",
+        "schema_ok": schema_ok,
+        "total_cases": len(cases) + 1,
+        "passed_cases": passed_cases,
+        "failures": failures,
+    }
+
+
 def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     adapters_mod = load_vesper_module("vesper_kernel_adapters", "02_kernel/adapters.py")
     brain_db = load_vesper_module("vesper_brain_db", "02_kernel/brain_db.py")
     pl_mod = load_vesper_module("vesper_privacy_lint", "03_guards/privacy_lint.py")
+    et_mod = load_vesper_module("vesper_escalation_triage", "03_guards/escalation_triage.py")
     rg_mod = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
     kg_mod = load_vesper_module("vesper_knowledge_graph", "05_engines/knowledge_graph.py")
 
@@ -1589,7 +1691,10 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     # 3. Redline Guard Offline Core Attack Self-Test
     rg_report = _run_redline_guard_selftest(rg_mod)
 
-    # 4. Adapter Availability Probes (`git`, `say`, `sandbox-exec`, `jj`, `srt`)
+    # 4. Escalation Triage (G7) & Schema Self-Test
+    triage_report = _run_escalation_triage_selftest(et_mod)
+
+    # 5. Adapter Availability Probes (`git`, `say`, `sandbox-exec`, `jj`, `srt`)
     git_bin = shutil.which("git")
     say_bin = "/usr/bin/say" if Path("/usr/bin/say").is_file() else shutil.which("say")
     sb_runner = adapters_mod.MacOsSandboxExecRunner()
@@ -1642,7 +1747,11 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         info["available"] for info in adapters_report.values() if info.get("required")
     )
     overall_ok = bool(
-        priv_report["ok"] and fts_ok and rg_report["ok"] and required_adapters_ok
+        priv_report["ok"]
+        and fts_ok
+        and rg_report["ok"]
+        and triage_report["ok"]
+        and required_adapters_ok
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
@@ -1653,15 +1762,17 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             "privacy_lint": priv_report,
             "sqlite_fts5": {"ok": fts_ok, "detail": fts_detail},
             "redline_guard": rg_report,
+            "escalation_triage": triage_report,
             "adapters": adapters_report,
         },
     }
     plain_lines = [
         f"VesperOS Doctor: {'ALL GREEN' if overall_ok else 'FAILED'} ({elapsed_ms} ms)",
-        f"  [1] privacy_lint : {'PASS' if priv_report['ok'] else 'FAIL'} ({priv_report['scanned_files']} files, {priv_report['violation_count']} violations)",
-        f"  [2] sqlite_fts5  : {'PASS' if fts_ok else 'FAIL'} ({fts_detail})",
-        f"  [3] redline_guard: {'PASS' if rg_report['ok'] else 'FAIL'} ({len(rg_report['passed_cases'])}/{rg_report['total_cases']} attacks blocked)",
-        "  [4] adapters     : "
+        f"  [1] privacy_lint     : {'PASS' if priv_report['ok'] else 'FAIL'} ({priv_report['scanned_files']} files, {priv_report['violation_count']} violations)",
+        f"  [2] sqlite_fts5      : {'PASS' if fts_ok else 'FAIL'} ({fts_detail})",
+        f"  [3] redline_guard    : {'PASS' if rg_report['ok'] else 'FAIL'} ({len(rg_report['passed_cases'])}/{rg_report['total_cases']} attacks blocked)",
+        f"  [4] escalation_triage: {'PASS' if triage_report['ok'] else 'FAIL'} ({len(triage_report['passed_cases'])}/{triage_report['total_cases']} checks passed)",
+        "  [5] adapters         : "
         + ", ".join(
             f"{name}={'yes' if info['available'] else 'no(optional)' if not info['required'] else 'MISSING'}"
             for name, info in adapters_report.items()
@@ -1669,6 +1780,82 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     ]
     _emit_output(result, as_json=as_json, plain_text="\n".join(plain_lines))
     return 0 if overall_ok else 1
+
+
+# =============================================================================
+# 10. `triage`
+# =============================================================================
+
+
+def cmd_triage(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    et_mod = load_vesper_module("vesper_escalation_triage", "03_guards/escalation_triage.py")
+
+    has_text = args.text is not None
+    has_audit_summary = args.audit_summary is not None
+    if not has_text and not has_audit_summary:
+        err = {
+            "ok": False,
+            "error": "Provide --text to classify an escalation or --audit-summary to summarize audit events.",
+            "error_type": "ArgumentError",
+        }
+        _emit_output(err, as_json=as_json, plain_text=f"error: {err['error']}")
+        return 2
+
+    decision_dict: Optional[Dict[str, Any]] = None
+    audit_record: Optional[Dict[str, Any]] = None
+    summary_dict: Optional[Dict[str, Any]] = None
+
+    if has_text:
+        policy = et_mod.load_policy(policy_path=args.policy)
+        decision_dict = et_mod.classify_escalation(
+            str(args.text),
+            actor_role=str(args.role or "worker"),
+            policy=policy,
+        )
+        if args.audit_log is not None:
+            audit_record = et_mod.append_audit_event(
+                Path(args.audit_log).expanduser().resolve(),
+                decision_dict,
+                raw_text_for_hash=str(args.text),
+                source="vesper_cli_triage",
+            )
+
+    if has_audit_summary:
+        if args.audit_summary == "__DEFAULT__":
+            audit_path = state_dir / "triage_audit.jsonl"
+        else:
+            audit_path = Path(args.audit_summary).expanduser().resolve()
+        summary_dict = et_mod.summarize_audit_events(
+            audit_path,
+            since_hours=float(args.since_hours),
+        )
+
+    if has_text and not has_audit_summary:
+        result: Dict[str, Any] = {"ok": True, **decision_dict}  # type: ignore[arg-type]
+        if audit_record is not None:
+            result["audit_event"] = audit_record
+        plain = (
+            f"G7 Triage [{decision_dict['decision']}] role={decision_dict['actor_role']} "
+            f"reason={decision_dict['reason_code']}: {decision_dict['reason']}"
+        )
+        _emit_output(result, as_json=as_json, plain_text=plain)
+        return 0
+
+    if has_audit_summary and not has_text:
+        result = {"ok": True, **summary_dict}  # type: ignore[arg-type]
+        _emit_output(result, as_json=as_json, plain_text=summary_dict["summary_text"])  # type: ignore[index]
+        return 0
+
+    result = {
+        "ok": True,
+        "triage": decision_dict,
+        "audit_summary": summary_dict,
+    }
+    if audit_record is not None:
+        result["audit_event"] = audit_record
+    plain = f"{decision_dict['decision']} ({decision_dict['reason_code']}) | {summary_dict['summary_text']}"  # type: ignore[index]
+    _emit_output(result, as_json=as_json, plain_text=plain)
+    return 0
 
 
 # =============================================================================
@@ -1832,6 +2019,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_priv.add_argument("--blocklist-file", type=Path, action="append", default=[], help="外部明文敏感词表文件。")
     p_priv.add_argument("--blocklist-sha256", type=str, action="append", default=[], help="外部 SHA-256 词表 JSON 路径或内联 JSON。")
 
+    # 10. triage
+    p_triage = sub.add_parser("triage", help="G7 人类注意力防火墙：分流判定非红灯上报并汇总脱敏审计账本。")
+    _attach_global_flags(p_triage, prefix="sub_")
+    p_triage.add_argument("--text", type=str, default=None, help="待分流判定的上报文本内容。")
+    p_triage.add_argument("--role", type=str, default="worker", help="调用方角色（默认 worker；coordinator/reviewer 豁免）。")
+    p_triage.add_argument("--policy", type=Path, default=None, help="可选外挂 JSON 策略文件路径（坏文件 fail-closed）。")
+    p_triage.add_argument("--audit-log", type=Path, default=None, help="可选脱敏 JSONL 审计账本写入路径。")
+    p_triage.add_argument(
+        "--audit-summary",
+        nargs="?",
+        const="__DEFAULT__",
+        default=None,
+        help="汇总脱敏 JSONL 审计账本（可传文件路径，省略路径时默认读取 state-dir/triage_audit.jsonl）。",
+    )
+    p_triage.add_argument("--since-hours", type=float, default=24.0, help="审计汇总时间窗口小时数（默认 24）。")
+
     return parser
 
 
@@ -1868,6 +2071,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "nightwatch-demo": cmd_nightwatch_demo,
         "doctor": cmd_doctor,
         "privacy-lint": cmd_privacy_lint,
+        "triage": cmd_triage,
     }
     handler = dispatch[args.subcmd]
     try:

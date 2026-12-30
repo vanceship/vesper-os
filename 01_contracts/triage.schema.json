@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vesper-os.local/schemas/triage.schema.json",
+  "title": "VesperOS G7 Human-Attention Firewall Triage & Audit Contracts",
+  "description": "Generic, zero-privacy JSON Schema definitions for EscalationTriageDecision and AttentionShieldEvent.",
+  "oneOf": [
+    { "$ref": "#/$defs/EscalationTriageDecision" },
+    { "$ref": "#/$defs/AttentionShieldEvent" }
+  ],
+  "$defs": {
+    "RedlineTag": {
+      "type": "string",
+      "enum": ["RED-1", "RED-2", "RED-3", "RED-4", "RED-5"],
+      "description": "Canonical 5-line red-light escalation tags."
+    },
+    "TriageAction": {
+      "type": "string",
+      "enum": ["ESCALATE_TO_HUMAN", "DELEGATE_TO_COORDINATOR"],
+      "description": "Deterministic G7 routing outcome."
+    },
+    "EscalationTriageDecision": {
+      "title": "EscalationTriageDecision",
+      "description": "Deterministic classification output produced by 03_guards/escalation_triage.py.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "decision",
+        "allowed_to_human",
+        "actor_role",
+        "exempt_role",
+        "matched_tags",
+        "matched_routine_signals",
+        "matched_redline_signals",
+        "reason_code",
+        "reason",
+        "suggested_command"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "1.1.0"
+        },
+        "decision": {
+          "$ref": "#/$defs/TriageAction"
+        },
+        "allowed_to_human": {
+          "type": "boolean",
+          "description": "True only when the escalation may interrupt the human."
+        },
+        "actor_role": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Normalized caller role (e.g. worker, coordinator, reviewer)."
+        },
+        "exempt_role": {
+          "type": "boolean",
+          "description": "True when actor_role is in the policy exempt whitelist."
+        },
+        "matched_tags": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RedlineTag" },
+          "uniqueItems": true
+        },
+        "matched_routine_signals": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Matched routine self-healing or operational recovery categories/terms."
+        },
+        "matched_redline_signals": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Matched genuine red-light hard action signals."
+        },
+        "reason_code": {
+          "type": "string",
+          "enum": [
+            "EXEMPT_ROLE_BYPASS",
+            "GENUINE_REDLINE_TAGGED",
+            "MISSING_REDLINE_TAG",
+            "ROUTINE_SELF_HEAL_BLOCKED",
+            "DISGUISED_TAG_ROUTINE_BLOCKED",
+            "EMPTY_ESCALATION_TEXT",
+            "POLICY_LOAD_ERROR"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "suggested_command": {
+          "type": "string",
+          "description": "Safe fallback command delegating the issue to coordinator when blocked."
+        }
+      }
+    },
+    "AttentionShieldEvent": {
+      "title": "AttentionShieldEvent",
+      "description": "Redacted JSONL audit ledger entry recording a G7 Human-Attention Firewall interception or pass-through (never stores raw sensitive bodies or secrets).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "event_id",
+        "timestamp",
+        "actor_role",
+        "decision",
+        "reason_code",
+        "matched_tags",
+        "category",
+        "summary_sha256"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "1.1.0"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timestamp": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Unix epoch timestamp in seconds."
+        },
+        "timestamp_iso": {
+          "type": "string",
+          "minLength": 10,
+          "description": "UTC ISO-8601 timestamp."
+        },
+        "actor_role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "decision": {
+          "$ref": "#/$defs/TriageAction"
+        },
+        "reason_code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "matched_tags": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RedlineTag" }
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Redacted high-level category label (never raw sensitive text)."
+        },
+        "summary_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 digest of the redacted escalation payload for deduplication without storing raw text."
+        },
+        "source": {
+          "type": "string",
+          "description": "Originating component (e.g. redline_guard_g7, vesper_cli_triage)."
+        }
+      }
+    }
+  }
+}

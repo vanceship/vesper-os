@@ -12,10 +12,13 @@ import dataclasses
 from pathlib import Path
 import re
 import subprocess
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 CARD_VALID = "CARD_VALID"
 CARD_INVALID = "CARD_INVALID"
+
+MAX_CARD_LINES = 10
+SHIELD_ROW_PREFIX = "⑧ 注意力防火墙："
 
 SAY_BINARY = "/usr/bin/say"
 
@@ -28,6 +31,8 @@ CARD_ROW_PREFIXES: Tuple[str, ...] = (
     "⑥ 红灯判定：",
     "⑦ 一键动作：",
 )
+
+_UNICODE_LINE_SEP_RE = re.compile(r"[\r\n\t\u0085\u2028\u2029]+")
 
 # 半成品占位词检测正则（含行内或句尾 `...` / `……` 未完结省略占位）
 _HALF_BAKED_RE = re.compile(
@@ -59,9 +64,28 @@ class DecisionCardError(ValueError):
     """决策卡校验不通过或语音合成参数非法时抛出的异常。"""
 
 
+def format_attention_shield_summary(summary: Union[str, Mapping[str, Any]]) -> str:
+    """将注意力防火墙摘要（字符串或统计字典）清洗为单行安全文本，剥离 Unicode 行分隔符。"""
+    if isinstance(summary, Mapping):
+        if isinstance(summary.get("summary_text"), str) and str(summary["summary_text"]).strip():
+            raw = str(summary["summary_text"])
+        else:
+            blocked = int(summary.get("blocked_count", 0))
+            escalated = int(summary.get("escalated_count", 0))
+            cats = summary.get("recent_categories") or []
+            cat_str = "、".join(str(c) for c in cats[:3]) if isinstance(cats, Sequence) and not isinstance(cats, str) else ""
+            detail = f"（最近类别：{cat_str}）" if cat_str else ""
+            raw = f"后台拦截{blocked}件非红灯上报并转交协调器{detail}，放行红灯{escalated}件"
+    else:
+        raw = str(summary)
+    cleaned = _UNICODE_LINE_SEP_RE.sub(" ", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 @dataclasses.dataclass(frozen=True)
 class DecisionCard:
-    """固定 7 行唯一决策卡数据结构。"""
+    """固定 7 行唯一决策卡数据结构（可选附加第 8 行注意力防火墙摘要，总行数严格 <= 10）。"""
 
     recommendation: str
     counterfactual: str
@@ -70,6 +94,7 @@ class DecisionCard:
     unverified: str
     red_light_verdict: str
     one_click_action: str
+    attention_shield_summary: Optional[str] = None
 
     def fields_in_order(self) -> Tuple[str, str, str, str, str, str, str]:
         return (
@@ -84,11 +109,16 @@ class DecisionCard:
 
     def to_lines(self) -> List[str]:
         values = self.fields_in_order()
-        return [f"{prefix}{val.strip()}" for prefix, val in zip(CARD_ROW_PREFIXES, values)]
+        lines = [f"{prefix}{val.strip()}" for prefix, val in zip(CARD_ROW_PREFIXES, values)]
+        if self.attention_shield_summary is not None:
+            cleaned_shield = format_attention_shield_summary(self.attention_shield_summary)
+            if cleaned_shield:
+                lines.append(f"{SHIELD_ROW_PREFIX}{cleaned_shield}")
+        return lines
 
     def render(self) -> str:
         text = "\n".join(self.to_lines())
-        verdict = validate_decision_card(text)
+        verdict = validate_decision_card(self)
         if not verdict.valid:
             raise DecisionCardError(f"{verdict.status}: {'; '.join(verdict.reasons)}")
         return text
@@ -134,27 +164,63 @@ def _is_card_object(obj: object) -> bool:
     )
 
 
+def _validate_shield_field(val: str) -> List[str]:
+    errors: List[str] = []
+    if val and val.splitlines() != [val]:
+        errors.append("第 8 行注意力防火墙摘要内部严禁包含换行或 Unicode 分隔符")
+    stripped = val.strip()
+    if not stripped:
+        errors.append("第 8 行注意力防火墙摘要内容为空")
+        return errors
+    if _HALF_BAKED_RE.search(stripped):
+        errors.append(f"第 8 行注意力防火墙摘要包含半成品占位词: {stripped}")
+    for pat in _MULTIPLE_CHOICE_PATTERNS:
+        if pat.search(stripped):
+            errors.append(f"第 8 行注意力防火墙摘要违反唯一推荐原则: {stripped}")
+            break
+    return errors
+
+
 def validate_decision_card(card_or_text: Union[DecisionCard, str]) -> CardValidationResult:
-    """校验 7 行唯一决策卡，发现半成品、行数不符或选择题一律返回 `CARD_INVALID`。"""
+    """校验 7 行唯一决策卡（支持可选第 8 行注意力防火墙摘要，硬上限 <= 10 行），发现半成品、行数不符或选择题一律返回 `CARD_INVALID`。"""
     errors: List[str] = []
 
     if _is_card_object(card_or_text):
         raw_fields = card_or_text.fields_in_order()  # type: ignore[union-attr]
         errors.extend(_validate_raw_fields(raw_fields))
+        shield_val = getattr(card_or_text, "attention_shield_summary", None)
+        if shield_val is not None:
+            cleaned = format_attention_shield_summary(shield_val)
+            if not cleaned:
+                errors.append("注意力防火墙摘要不能为空字符串")
+            else:
+                errors.extend(_validate_shield_field(cleaned))
+        total_lines = len(card_or_text.to_lines())  # type: ignore[union-attr]
+        if total_lines > MAX_CARD_LINES:
+            errors.append(f"决策卡总行数超过硬上限 {MAX_CARD_LINES} 行，实际 {total_lines} 行")
     elif isinstance(card_or_text, str):
-        lines = [ln for ln in card_or_text.splitlines() if ln.strip() != ""]
-        if len(lines) != len(card_or_text.splitlines()) or len(lines) != 7:
+        raw_lines = card_or_text.splitlines()
+        lines = [ln for ln in raw_lines if ln.strip() != ""]
+        if len(lines) != len(raw_lines) or not (7 <= len(lines) <= MAX_CARD_LINES):
             errors.append(
-                f"决策卡文本必须严格为 7 行无空行，实际总行数 {len(card_or_text.splitlines())}"
+                f"决策卡文本必须为 7~{MAX_CARD_LINES} 行无空行，实际总行数 {len(raw_lines)}"
             )
+        elif len(lines) > 8:
+            errors.append(f"决策卡文本仅允许 7 行核心字段及可选第 8 行注意力防火墙摘要，实际 {len(lines)} 行")
         else:
             extracted: List[str] = []
-            for idx, (line, expected_prefix) in enumerate(zip(lines, CARD_ROW_PREFIXES), start=1):
+            for idx, (line, expected_prefix) in enumerate(zip(lines[:7], CARD_ROW_PREFIXES), start=1):
                 if not line.startswith(expected_prefix):
                     errors.append(f"第 {idx} 行前缀不匹配，期望以 '{expected_prefix}' 开头")
                     extracted.append("")
                 else:
                     extracted.append(line[len(expected_prefix) :])
+            if len(lines) == 8:
+                shield_line = lines[7]
+                if not shield_line.startswith(SHIELD_ROW_PREFIX):
+                    errors.append(f"第 8 行前缀不匹配，期望以 '{SHIELD_ROW_PREFIX}' 开头")
+                else:
+                    errors.extend(_validate_shield_field(shield_line[len(SHIELD_ROW_PREFIX) :]))
             if not errors:
                 errors.extend(_validate_raw_fields(extracted))
     else:
@@ -165,12 +231,23 @@ def validate_decision_card(card_or_text: Union[DecisionCard, str]) -> CardValida
     return CardValidationResult(valid=True, status=CARD_VALID, reasons=())
 
 
-def render_decision_card(card: DecisionCard) -> str:
-    """强校验并渲染 7 行决策卡纯文本。"""
-    verdict = validate_decision_card(card)
+def render_decision_card(
+    card: DecisionCard,
+    *,
+    attention_shield_summary: Optional[Union[str, Mapping[str, Any]]] = None,
+) -> str:
+    """强校验并渲染唯一决策卡纯文本（默认 7 行，传入注意力防火墙摘要时为 8 行，严格 <= 10 行）。"""
+    effective_card = card
+    if attention_shield_summary is not None:
+        cleaned = format_attention_shield_summary(attention_shield_summary)
+        effective_card = dataclasses.replace(card, attention_shield_summary=cleaned)
+    verdict = validate_decision_card(effective_card)
     if not verdict.valid:
         raise DecisionCardError(f"{verdict.status}: {'; '.join(verdict.reasons)}")
-    return "\n".join(card.to_lines())
+    rendered_lines = effective_card.to_lines()
+    if len(rendered_lines) > MAX_CARD_LINES:
+        raise DecisionCardError(f"{CARD_INVALID}: 决策卡超过 {MAX_CARD_LINES} 行硬上限")
+    return "\n".join(rendered_lines)
 
 
 def sanitize_speech_text(raw: str) -> str:
