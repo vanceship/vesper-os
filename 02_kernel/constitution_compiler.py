@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -158,6 +159,21 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _read_json(path: Path) -> Any:
+    def unique_object(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        obj: Dict[str, Any] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise SchemaValidationError(f"Duplicate JSON key: {key!r}")
+            obj[key] = value
+        return obj
+
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    except UnicodeDecodeError as exc:
+        raise SchemaValidationError("JSON must be valid UTF-8") from exc
+
+
 def _canonical_json_bytes(obj: Any) -> bytes:
     return (json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode(
         "utf-8"
@@ -204,7 +220,7 @@ def normalize_relative_output_path(field: str, raw: Any, *, manifest_name: str =
     if not isinstance(raw, str) or not raw.strip():
         raise PathTraversalError(f"{field} must be a non-empty relative path")
     candidate = raw.strip()
-    if "\\" in candidate or candidate.startswith("/") or "\x00" in candidate:
+    if not re.fullmatch(r"[A-Za-z0-9._/-]+", candidate) or candidate.startswith("/"):
         raise PathTraversalError(f"{field} contains forbidden path separator or root prefix: {raw!r}")
     if ":" in candidate.split("/")[0]:
         raise PathTraversalError(f"{field} must not contain drive prefix: {raw!r}")
@@ -223,9 +239,25 @@ def normalize_relative_output_path(field: str, raw: Any, *, manifest_name: str =
         raise PathTraversalError(f"{field} resolved to empty path: {raw!r}")
 
     normalized = "/".join(parts)
-    if normalized == manifest_name:
+    if normalized.casefold() == manifest_name.casefold():
         raise SchemaValidationError(f"{field} collides with reserved manifest filename {manifest_name!r}")
     return normalized
+
+
+def _validate_output_tree(paths: Sequence[str], manifest_name: str) -> None:
+    name = normalize_relative_output_path("manifest_name", manifest_name, manifest_name="")
+    if name != manifest_name or "/" in name:
+        raise SchemaValidationError("manifest_name must be a single filename")
+    targets: Set[str] = set()
+    for path in [manifest_name, *paths]:
+        folded = path.casefold()
+        if folded in targets:
+            raise SchemaValidationError(f"Duplicate output_path collision: {path!r}")
+        targets.add(folded)
+    for target in sorted(targets):
+        for parent in PurePosixPath(target).parents:
+            if parent.as_posix() in targets:
+                raise SchemaValidationError(f"Output file used as a directory: {parent.as_posix()!r}")
 
 
 def _check_allowed_keys(field: str, obj: Mapping[str, Any], allowed: Set[str], required: Set[str]) -> None:
@@ -448,6 +480,7 @@ def validate_constitution_data(
             }
         )
 
+    _validate_output_tree(sorted(seen_paths), manifest_name)
     return {
         "schema_version": schema_ver,
         "constitution_id": constitution_id,
@@ -661,6 +694,25 @@ def _is_forbidden_host_root(path: Path) -> bool:
     return resolved.parent == resolved or resolved == home
 
 
+def _check_output_path(root: Path, rel_path: str, *, writing: bool = False) -> Path:
+    path = root
+    parts = PurePosixPath(rel_path).parts
+    for index, part in enumerate(parts):
+        path = path / part
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(st.st_mode):
+            raise PathTraversalError(f"Output path contains a symlink: {rel_path!r}")
+        if index < len(parts) - 1:
+            if not stat.S_ISDIR(st.st_mode):
+                raise PathTraversalError(f"Output parent is not a directory: {rel_path!r}")
+        elif writing and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
+            raise PathTraversalError(f"Output target is not a regular file with one link: {rel_path!r}")
+    return root / rel_path
+
+
 def compile_constitution(
     constitution: Mapping[str, Any] | Path,
     *,
@@ -669,11 +721,7 @@ def compile_constitution(
     manifest_name: str = DEFAULT_MANIFEST_NAME,
 ) -> CompileReport:
     """Compile a JSON constitution file or dict into a sandbox output directory (or dry-run)."""
-    if isinstance(constitution, Path):
-        raw_text = constitution.read_text(encoding="utf-8")
-        data = json.loads(raw_text)
-    else:
-        data = constitution
+    data = _read_json(constitution) if isinstance(constitution, Path) else constitution
 
     artifacts, manifest = render_artifacts(data, manifest_name=manifest_name)
     total_bytes = sum(a.byte_size for a in artifacts)
@@ -696,21 +744,20 @@ def compile_constitution(
         raise ConstitutionError(
             "Refusing to write without explicit --out sandbox directory (or pass --dry-run)."
         )
-    target_root = Path(out_dir).expanduser().resolve()
+    output = Path(out_dir).expanduser()
+    if output.is_symlink():
+        raise PathTraversalError("Output directory is a symlink")
+    target_root = output.resolve()
     if _is_forbidden_host_root(target_root):
         raise ConstitutionError(f"Refusing to compile directly into host root: {target_root}")
+    destinations = [_check_output_path(target_root, item.rel_path, writing=True) for item in artifacts]
+    manifest_path = _check_output_path(target_root, manifest_name, writing=True)
 
     target_root.mkdir(parents=True, exist_ok=True)
-    for artifact in artifacts:
-        dest = (target_root / artifact.rel_path).resolve()
-        try:
-            dest.relative_to(target_root)
-        except ValueError as exc:
-            raise PathTraversalError(f"Output escapes target_root: {artifact.rel_path!r}") from exc
+    for artifact, dest in zip(artifacts, destinations):
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(artifact.content.encode("utf-8"))
 
-    manifest_path = target_root / manifest_name
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
         "utf-8"
     )
@@ -755,8 +802,11 @@ def _validate_manifest_structure(manifest: Any, manifest_name: str) -> List[Dict
     )
     if manifest["schema_version"] != SCHEMA_VERSION:
         raise SchemaValidationError(f"Unsupported manifest schema_version: {manifest['schema_version']!r}")
+    _require_non_empty_str("manifest.compiler_version", manifest["compiler_version"])
+    _require_slug("manifest.constitution_id", manifest["constitution_id"])
+    _require_non_empty_str("manifest.constitution_version", manifest["constitution_version"], max_len=64)
     sha = manifest["constitution_sha256"]
-    if not isinstance(sha, str) or not _SHA256_HEX_RE.match(sha):
+    if not isinstance(sha, str) or not _SHA256_HEX_RE.fullmatch(sha):
         raise SchemaValidationError("manifest.constitution_sha256 must be 64-char lowercase hex")
     files = manifest["files"]
     if not isinstance(files, list) or len(files) < 1:
@@ -784,7 +834,7 @@ def _validate_manifest_structure(manifest: Any, manifest_name: str) -> List[Dict
         byte_size = _require_int_range(f"{prefix}.byte_size", entry["byte_size"], 1, _MAX_BYTE_LIMIT)
         max_bytes = _require_int_range(f"{prefix}.max_bytes", entry["max_bytes"], _MIN_BYTE_LIMIT, _MAX_BYTE_LIMIT)
         digest = entry["sha256"]
-        if not isinstance(digest, str) or not _SHA256_HEX_RE.match(digest):
+        if not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest):
             raise SchemaValidationError(f"{prefix}.sha256 must be 64-char lowercase hex")
         validated_entries.append(
             {
@@ -796,6 +846,7 @@ def _validate_manifest_structure(manifest: Any, manifest_name: str) -> List[Dict
                 "sha256": digest,
             }
         )
+    _validate_output_tree(sorted(seen), manifest_name)
     return validated_entries
 
 
@@ -816,7 +867,11 @@ def verify_compiled_dir(
       - Any unmanaged extra file or symlink in `target_dir`;
       - Stale compiled output when `source` constitution differs from manifest.
     """
-    root = Path(target_dir).expanduser().resolve()
+    _validate_output_tree([], manifest_name)
+    target = Path(target_dir).expanduser()
+    if target.is_symlink():
+        raise PathTraversalError("Output directory is a symlink")
+    root = target.resolve()
     manifest_path = root / manifest_name
     drifts: List[DriftItem] = []
 
@@ -849,7 +904,7 @@ def verify_compiled_dir(
         return report
 
     try:
-        manifest_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_raw = _read_json(manifest_path)
         entries = _validate_manifest_structure(manifest_raw, manifest_name)
     except (json.JSONDecodeError, ConstitutionError, OSError) as exc:
         drifts.append(DriftItem(rel_path=manifest_name, code="MODIFIED", detail=f"Invalid manifest: {exc}"))
@@ -867,7 +922,7 @@ def verify_compiled_dir(
 
     # Optional source-to-manifest parity check
     if source is not None:
-        source_data = json.loads(source.read_text(encoding="utf-8")) if isinstance(source, Path) else source
+        source_data = _read_json(source) if isinstance(source, Path) else source
         _, expected_manifest = render_artifacts(source_data, manifest_name=manifest_name)
         if expected_manifest != manifest_raw:
             drifts.append(
@@ -882,9 +937,10 @@ def verify_compiled_dir(
     for entry in entries:
         rel = entry["rel_path"]
         expected_paths.add(rel)
-        fpath = root / rel
-        if fpath.is_symlink():
-            drifts.append(DriftItem(rel_path=rel, code="SYMLINK_FORBIDDEN", detail="Managed artifact is a symlink"))
+        try:
+            fpath = _check_output_path(root, rel)
+        except PathTraversalError as exc:
+            drifts.append(DriftItem(rel_path=rel, code="UNSAFE_PATH", detail=str(exc)))
             continue
         if not fpath.is_file():
             drifts.append(DriftItem(rel_path=rel, code="MISSING", detail="Managed artifact is missing from disk"))

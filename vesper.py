@@ -2249,6 +2249,8 @@ def cmd_compile_rules(args: argparse.Namespace, state_dir: Path, as_json: bool) 
 
 def cmd_scan_cache_bench(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     fsc_mod = load_vesper_module("vesper_fast_scan_cache", "02_kernel/fast_scan_cache.py")
+    if not math.isfinite(args.min_speedup) or args.min_speedup < 0:
+        raise ValueError("--min-speedup must be finite and >= 0")
     rep = fsc_mod.benchmark(
         n_files=int(args.files),
         rounds=int(args.rounds),

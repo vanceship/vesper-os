@@ -43,18 +43,20 @@ DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
 )
 
 CACHE_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS scan_cache_entries (
-    rel_path TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS scan_cache_scoped_entries (
+    root_dir TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
     size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
     content_sha256 TEXT NOT NULL,
     rules_fingerprint TEXT NOT NULL,
     result_json TEXT NOT NULL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (root_dir, rel_path)
 );
 
-CREATE INDEX IF NOT EXISTS idx_scan_cache_fingerprint
-    ON scan_cache_entries (rules_fingerprint);
+CREATE INDEX IF NOT EXISTS idx_scan_cache_scoped_fingerprint
+    ON scan_cache_scoped_entries (rules_fingerprint);
 """
 
 AnalyzerFn = Callable[[Path, bytes], Any]
@@ -90,9 +92,18 @@ class ScanRunResult:
 
 
 def _apply_wal_pragmas(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA busy_timeout=5000;")
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+            break
+        except sqlite3.OperationalError as exc:
+            # 并发首次切换 WAL 时，SQLite 可能在忙等待处理器之外直接返回 SQLITE_BUSY。
+            if str(exc) != "database is locked" or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+    conn.execute("PRAGMA synchronous=NORMAL;")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -108,8 +119,13 @@ class FastScanCache:
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.db_path, timeout=5.0, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
-        _apply_wal_pragmas(self.conn)
-        self.conn.executescript(CACHE_SCHEMA_SQL)
+        try:
+            _apply_wal_pragmas(self.conn)
+            # 旧条目缺少来源目录，保留旧表，但不继承其缓存结果。
+            self.conn.executescript(CACHE_SCHEMA_SQL)
+        except Exception:
+            self.conn.close()
+            raise
 
     def close(self) -> None:
         self.conn.close()
@@ -124,12 +140,12 @@ class FastScanCache:
         return str(self.conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
 
     def entry_count(self) -> int:
-        return int(self.conn.execute("SELECT COUNT(*) FROM scan_cache_entries").fetchone()[0])
+        return int(self.conn.execute("SELECT COUNT(*) FROM scan_cache_scoped_entries").fetchone()[0])
 
     def clear(self) -> None:
         self.conn.execute("BEGIN IMMEDIATE;")
         try:
-            self.conn.execute("DELETE FROM scan_cache_entries")
+            self.conn.execute("DELETE FROM scan_cache_scoped_entries")
             self.conn.execute("COMMIT;")
         except Exception:
             if self.conn.in_transaction:
@@ -163,13 +179,16 @@ class FastScanCache:
 
         t0 = time.perf_counter()
 
+        root_str = str(root)
+        cache_files = {self.db_path + suffix for suffix in ("", "-wal", "-shm", "-journal")}
         # Single bulk preload of cache table avoids N SQL round-trips on warm scans.
         cached_map: Dict[str, Tuple[int, int, str, str, str]] = {}
         for row in self.conn.execute(
             """
             SELECT rel_path, size, mtime_ns, content_sha256, rules_fingerprint, result_json
-            FROM scan_cache_entries
-            """
+            FROM scan_cache_scoped_entries WHERE root_dir = ?
+            """,
+            (root_str,),
         ):
             cached_map[str(row[0])] = (
                 int(row[1]),
@@ -181,7 +200,7 @@ class FastScanCache:
 
         results: Dict[str, Any] = {}
         seen_paths: Set[str] = set()
-        to_upsert: List[Tuple[str, int, int, str, str, str, float]] = []
+        to_upsert: List[Tuple[str, str, int, int, str, str, str, float]] = []
 
         cache_hits = 0
         cache_misses = 0
@@ -197,7 +216,6 @@ class FastScanCache:
 
         # Deterministic directory walk via os.scandir (reduces per-file stat/lstat syscalls)
         disk_files: List[Tuple[str, Path, int, int]] = []
-        root_str = str(root)
         root_prefix_len = len(root_str) + (0 if root_str.endswith(os.sep) else 1)
 
         def _walk_dir(dir_path: str) -> None:
@@ -206,7 +224,7 @@ class FastScanCache:
             with os.scandir(dir_path) as it:
                 for entry in it:
                     name = entry.name
-                    if entry.is_symlink():
+                    if entry.path in cache_files or entry.is_symlink():
                         continue
                     if entry.is_dir(follow_symlinks=False):
                         if name not in skip_set:
@@ -275,7 +293,7 @@ class FastScanCache:
             analyzed = analyzer(fpath, raw_bytes)
             serialized = json.dumps(analyzed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             results[rel] = json.loads(serialized)
-            to_upsert.append((rel, size, mtime_ns, content_sha, clean_fp, serialized, now_ts))
+            to_upsert.append((root_str, rel, size, mtime_ns, content_sha, clean_fp, serialized, now_ts))
             cache_misses += 1
 
         deleted_paths = sorted(set(cached_map.keys()) - seen_paths)
@@ -288,12 +306,12 @@ class FastScanCache:
                 if to_upsert:
                     self.conn.executemany(
                         """
-                        INSERT INTO scan_cache_entries (
-                            rel_path, size, mtime_ns, content_sha256,
+                        INSERT INTO scan_cache_scoped_entries (
+                            root_dir, rel_path, size, mtime_ns, content_sha256,
                             rules_fingerprint, result_json, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(rel_path) DO UPDATE SET
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(root_dir, rel_path) DO UPDATE SET
                             size = excluded.size,
                             mtime_ns = excluded.mtime_ns,
                             content_sha256 = excluded.content_sha256,
@@ -305,8 +323,8 @@ class FastScanCache:
                     )
                 if prune_deleted and deleted_paths:
                     self.conn.executemany(
-                        "DELETE FROM scan_cache_entries WHERE rel_path = ?",
-                        [(p,) for p in deleted_paths],
+                        "DELETE FROM scan_cache_scoped_entries WHERE root_dir = ? AND rel_path = ?",
+                        [(root_str, path) for path in deleted_paths],
                     )
                 self.conn.execute("COMMIT;")
             except Exception:

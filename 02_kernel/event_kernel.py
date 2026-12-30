@@ -22,6 +22,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import selectors
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -31,6 +32,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 import uuid
 
 DEFAULT_MAX_WAKE_BYTES = 500
+MAX_HOOK_STDOUT_BYTES = 1024 * 1024
 HIGH_SIGNAL_SEVERITIES: frozenset[str] = frozenset({"high", "critical"})
 ALL_SEVERITIES: frozenset[str] = frozenset({"low", "medium", "high", "critical"})
 SEVERITY_PRIORITY: Dict[str, int] = {
@@ -99,6 +101,11 @@ def ensure_event_kernel_schema(conn: sqlite3.Connection) -> None:
     brain_db = _load_brain_db_module()
     brain_db.ensure_schema(conn)
     conn.executescript(EVENT_KERNEL_SCHEMA_SQL)
+    with _tx(conn):
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(event_kernel_batch)")}
+        if "batch_id" not in columns:
+            conn.execute("ALTER TABLE event_kernel_batch ADD COLUMN batch_id TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ek_batch_id ON event_kernel_batch (batch_id)")
 
 
 @contextlib.contextmanager
@@ -252,8 +259,8 @@ def build_bounded_wake_payload(
     Never exceeds `max_bytes` UTF-8 bytes: truncates long summaries and folds overflow entries
     into `more` count with a deterministic pointer placeholder `ptr`.
     """
-    if max_bytes < 64:
-        raise ValueError("max_bytes must be >= 64")
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 64:
+        raise ValueError("max_bytes must be an integer >= 64")
 
     pointer_placeholder = f"brain://event_kernel_batch/{batch_id}"
     total_n = len(items)
@@ -331,24 +338,11 @@ def build_bounded_wake_payload(
         final_text, final_bytes = _encode(packed, more=more_count, include_ptr=True)
 
     if final_bytes > max_bytes:
-        shell_empty = _compact_json({"v": "1.2", "n": total_n, "more": total_n, "ptr": ""})
-        ptr_budget = max_bytes - len(shell_empty.encode("utf-8"))
-        if ptr_budget > 0:
-            minimal = _compact_json(
-                {
-                    "v": "1.2",
-                    "n": total_n,
-                    "more": total_n,
-                    "ptr": _truncate_utf8(pointer_placeholder, ptr_budget, suffix=""),
-                }
-            )
-        else:
-            minimal = _compact_json({"v": "1.2", "n": total_n, "more": total_n})
-        final_text = minimal
-        final_bytes = len(final_text.encode("utf-8"))
+        # 预算过小就省略指针，避免返回一个无法定位的截断地址。
+        final_text, final_bytes = _encode([], more=total_n, include_ptr=False)
         truncated = True
-
-    assert final_bytes <= max_bytes, f"Wake payload overflow: {final_bytes} > {max_bytes}"
+    if final_bytes > max_bytes:
+        raise ValueError("max_bytes is too small for the wake payload")
     return final_text, final_bytes, truncated
 
 
@@ -359,7 +353,7 @@ def _coerce_sensor_event(sensor_id: str, item: Union[SensorEvent, Mapping[str, A
         return item.normalized()
     if isinstance(item, Mapping):
         return SensorEvent(
-            sensor_id=str(item.get("sensor_id") or sensor_id),
+            sensor_id=sensor_id,
             kind=str(item.get("kind", "signal")),
             severity=str(item.get("severity", "low")),
             summary=str(item.get("summary", "")),
@@ -371,17 +365,49 @@ def _coerce_sensor_event(sensor_id: str, item: Union[SensorEvent, Mapping[str, A
     raise TypeError(f"Sensor {sensor_id!r} emitted unsupported event type: {type(item).__name__}")
 
 
+class _HookOutputTooLarge(ValueError):
+    pass
+
+
+def _read_command_stdout(command: Sequence[str], timeout: float) -> Tuple[int, bytes]:
+    deadline = time.monotonic() + timeout
+    captured = bytearray()
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        assert proc.stdout is not None
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(proc.stdout, selectors.EVENT_READ)
+                while ready.select(max(0.0, deadline - time.monotonic())):
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    limit = min(65536, MAX_HOOK_STDOUT_BYTES + 1 - len(captured))
+                    chunk = proc.stdout.read1(limit)
+                    if not chunk:
+                        return proc.wait(timeout=max(0.0, deadline - time.monotonic())), bytes(captured)
+                    captured.extend(chunk)
+                    if len(captured) > MAX_HOOK_STDOUT_BYTES:
+                        raise _HookOutputTooLarge
+            raise subprocess.TimeoutExpired(command, timeout)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
 def _run_command_hook(spec: SensorSpec) -> List[SensorEvent]:
     assert spec.command is not None
     try:
-        proc = subprocess.run(
-            list(spec.command),
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=spec.timeout_sec,
-            check=False,
-        )
+        returncode, stdout = _read_command_stdout(spec.command, spec.timeout_sec)
+    except _HookOutputTooLarge:
+        return [
+            SensorEvent(
+                sensor_id=spec.sensor_id,
+                kind="sensor_hook_stdout_limit",
+                severity="high",
+                summary=f"Sensor hook stdout exceeded {MAX_HOOK_STDOUT_BYTES} bytes",
+                pointer_ref=f"sensor://{spec.sensor_id}",
+            ).normalized()
+        ]
     except (OSError, subprocess.TimeoutExpired) as exc:
         return [
             SensorEvent(
@@ -393,18 +419,18 @@ def _run_command_hook(spec: SensorSpec) -> List[SensorEvent]:
             ).normalized()
         ]
 
-    if proc.returncode != 0:
+    if returncode != 0:
         return [
             SensorEvent(
                 sensor_id=spec.sensor_id,
                 kind="sensor_hook_nonzero",
                 severity="high",
-                summary=f"Sensor hook exited with code {proc.returncode}",
+                summary=f"Sensor hook exited with code {returncode}",
                 pointer_ref=f"sensor://{spec.sensor_id}",
             ).normalized()
         ]
 
-    out = proc.stdout.strip()
+    out = stdout.decode("utf-8").strip()
     if not out:
         return []
 
@@ -454,7 +480,7 @@ class EventKernel:
     ) -> SensorSpec:
         """Register or replace a deterministic read-only sensor callback or command hook."""
         spec = SensorSpec(
-            sensor_id=sensor_id,
+            sensor_id=sensor_id.strip() if isinstance(sensor_id, str) else sensor_id,
             callback=callback,
             command=tuple(command) if command is not None else None,
             cooldown_sec=float(cooldown_sec),
@@ -463,7 +489,6 @@ class EventKernel:
             enabled=bool(enabled),
         )
         spec.validate()
-        self._sensors[spec.sensor_id] = spec
         now_ts = time.time()
         kind = "callback" if spec.callback is not None else "command"
         with _tx(self.conn):
@@ -480,6 +505,7 @@ class EventKernel:
                 """,
                 (spec.sensor_id, kind, spec.cooldown_sec, now_ts),
             )
+        self._sensors[spec.sensor_id] = spec
         return spec
 
     def register_hooks_from_config(self, hooks_config: Sequence[Mapping[str, Any]]) -> List[SensorSpec]:
@@ -490,12 +516,15 @@ class EventKernel:
         for idx, item in enumerate(hooks_config):
             if not isinstance(item, Mapping):
                 raise ValueError(f"Hook descriptor [{idx}] must be a JSON object")
+            sensor_id = item.get("sensor_id")
+            if not isinstance(sensor_id, str) or not sensor_id.strip():
+                raise ValueError(f"Hook descriptor [{idx}] requires a non-empty string 'sensor_id'")
             cmd = item.get("command")
             if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and c for c in cmd):
                 raise ValueError(f"Hook descriptor [{idx}] requires non-empty string list 'command'")
             registered.append(
                 self.register_sensor(
-                    str(item["sensor_id"]),
+                    sensor_id,
                     command=cmd,
                     cooldown_sec=float(item.get("cooldown_sec", 0.0)),
                     dedupe_window_sec=float(item.get("dedupe_window_sec", 300.0)),
@@ -578,7 +607,6 @@ class EventKernel:
                 collected_high.append((spec, ev))
 
         # Step 2: Persist dedupe + enqueue surviving high-signal events in one short transaction
-        enqueued_sensors: set[str] = set()
         with _tx(self.conn):
             # Prune expired dedupe records
             self.conn.execute("DELETE FROM event_kernel_dedupe WHERE expires_at <= ?", (ts,))
@@ -646,8 +674,9 @@ class EventKernel:
                         ts,
                     ),
                 )
-                enqueued_sensors.add(ev.sensor_id)
 
+        # 先保留收到的信号，审计失败时允许下一次 tick 补发。
+        with _tx(self.conn):
             # Inspect all pending (unflushed) high-signal items
             pending_rows = [
                 dict(r)
@@ -713,12 +742,12 @@ class EventKernel:
                 max_bytes=max_wake_bytes,
             )
 
-            flushed_ids = [(ts, str(r["item_id"])) for r in pending_rows]
+            flushed_ids = [(ts, batch_id, str(r["item_id"])) for r in pending_rows]
             self.conn.executemany(
-                "UPDATE event_kernel_batch SET flushed_at = ? WHERE item_id = ?",
+                "UPDATE event_kernel_batch SET flushed_at = ?, batch_id = ? WHERE item_id = ?",
                 flushed_ids,
             )
-            woken_sensors = sorted({str(r["sensor_id"]) for r in pending_rows} | enqueued_sensors)
+            woken_sensors = sorted({str(r["sensor_id"]) for r in pending_rows})
             for ws in woken_sensors:
                 self.conn.execute(
                     """
@@ -729,27 +758,30 @@ class EventKernel:
                     (ts, ts, ws),
                 )
 
-        # Step 3: Append durable wake audit record to core `brain.db` `events` table
-        brain_seq: Optional[int] = None
-        if record_to_brain_events:
-            brain_db = _load_brain_db_module()
-            ev_res = brain_db.append_event(
-                self.conn,
-                tenant="local",
-                lane="infra_ops",
-                subject_id="event_kernel",
-                kind="EVENT_KERNEL_WAKE",
-                dedup_key=f"dedup_ek_{batch_id}",
-                payload_ref=f"brain://event_kernel_batch/{batch_id}",
-                causation={
-                    "batch_id": batch_id,
-                    "woken_count": len(pending_rows),
-                    "wake_payload_bytes": payload_bytes,
-                    "truncated": truncated,
-                },
-                created_at=ts,
-            )
-            brain_seq = ev_res.seq
+            # Step 3: Commit the wake audit and batch in the same transaction
+            brain_seq: Optional[int] = None
+            if record_to_brain_events:
+                brain_db = _load_brain_db_module()
+                ev_res = brain_db.append_event(
+                    self.conn,
+                    tenant="local",
+                    lane="infra_ops",
+                    subject_id="event_kernel",
+                    kind="EVENT_KERNEL_WAKE",
+                    dedup_key=f"dedup_ek_{batch_id}",
+                    payload_ref=f"brain://event_kernel_batch/{batch_id}",
+                    causation={
+                        "batch_id": batch_id,
+                        "woken_count": len(pending_rows),
+                        "wake_payload_bytes": payload_bytes,
+                        "truncated": truncated,
+                    },
+                    created_at=ts,
+                )
+                if not ev_res.accepted:
+                    raise ValueError(f"Wake audit was rejected: {ev_res.status}")
+
+                brain_seq = ev_res.seq
 
         return TickResult(
             should_wake=True,
