@@ -106,17 +106,18 @@ class _FastJsonDecoder:
         return values, end
 
     def loads(self, s: str):
-        if s.startswith("\ufeff"):
-            raise ValueError("Unexpected UTF-8 BOM")
-        idx = _skip_json_ws(s, 0)
-        try:
-            obj, end = self.scan_once(s, idx)
-        except StopIteration:
-            raise ValueError("Invalid JSON value") from None
-        end = _skip_json_ws(s, end)
-        if end != len(s):
-            raise ValueError("Extra data after JSON value")
-        return obj
+        if not s.startswith("\ufeff"):
+            try:
+                obj, end = self.scan_once(s, _skip_json_ws(s, 0))
+                if _skip_json_ws(s, end) == len(s):
+                    return obj
+            except (StopIteration, ValueError):
+                pass
+
+        # Keep the hot path import-free and preserve stdlib diagnostics on errors.
+        import json
+
+        return json.loads(s)
 
 
 def _json_loads(raw: str):
@@ -952,13 +953,15 @@ def _evaluate_stop(payload: dict) -> dict:
 
     reply = next((payload[k] for k in ("lastAssistantMessage", "assistantResponse", "responseText") if isinstance(payload.get(k), str)), "")
     if not reply and isinstance(payload.get("transcriptPath"), str) and os.path.isfile(payload["transcriptPath"]):
+        import json
+
         with open(payload["transcriptPath"], "r", encoding="utf-8", errors="replace") as fh:
             for line in reversed(fh.read().splitlines()[-40:]):
                 if not line.strip():
                     continue
                 try:
-                    rec = _json_loads(line)
-                except ValueError:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
                     continue
                 if isinstance(rec, dict) and any(w in str(rec.get("role", rec.get("type", ""))).lower() for w in ("assistant", "model")):
                     found = next((rec[k] for k in ("content", "text", "message") if isinstance(rec.get(k), str)), "")
@@ -992,13 +995,15 @@ def _evaluate_pre_invocation(payload: dict) -> dict:
         or bool(payload.get("lastToolOutput") and _rx("ext_marker").search(str(payload["lastToolOutput"])))
     )
     if not ext and isinstance(payload.get("transcriptPath"), str) and os.path.isfile(payload["transcriptPath"]):
+        import json
+
         with open(payload["transcriptPath"], "r", encoding="utf-8", errors="replace") as fh:
             for line in reversed(fh.read().splitlines()[-15:]):
                 if not line.strip():
                     continue
                 try:
-                    rec = _json_loads(line)
-                except ValueError:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
                     continue
                 if isinstance(rec, dict):
                     tn = str(rec.get("toolName", rec.get("name", ""))).lower()

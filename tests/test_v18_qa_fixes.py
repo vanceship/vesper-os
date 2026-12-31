@@ -325,6 +325,68 @@ class TestV18R2QaFixes(unittest.TestCase):
         )
         self.assertEqual(proc.stdout.strip(), "FAST_PATH_CLEAN")
 
+    def test_r3_01_transcript_value_error_fails_closed(self) -> None:
+        # Non-JSONDecodeError ValueError during transcript parsing must fail closed on Stop and PreInvocation.
+        limit_getter = getattr(sys, "get_int_max_str_digits", None)
+        limit = limit_getter() if limit_getter else 0
+        if limit:
+            oversized = self._tmp / "oversized-int.jsonl"
+            oversized.write_text('{"number":' + ("9" * (limit + 1)) + "}\n", encoding="ascii")
+            for event in ("Stop", "PreInvocation"):
+                with self.subTest(case="int_max_str_digits", event=event):
+                    payload = json.dumps(
+                        {
+                            "protocol": "generic",
+                            "schema_version": "1.0",
+                            "event": event,
+                            "transcript_path": str(oversized),
+                        }
+                    )
+                    res = rg.evaluate_hook_raw(payload, protocol="generic", event_override=event)
+                    self.assertEqual(res["decision"], "deny", res)
+                    self.assertIn("ValueError", res["reason"])
+
+        # Controlled non-JSONDecodeError ValueError path (runs on both Python 3.9 and 3.12).
+        controlled = self._tmp / "controlled-value-error.jsonl"
+        controlled.write_text('{"number":42}\n', encoding="ascii")
+        real_loads = json.loads
+
+        def _fail_record(raw: str, *args, **kwargs):
+            if raw.rstrip() == '{"number":42}':
+                raise ValueError("controlled transcript conversion error")
+            return real_loads(raw, *args, **kwargs)
+
+        with mock.patch.object(json, "loads", side_effect=_fail_record):
+            for event in ("Stop", "PreInvocation"):
+                with self.subTest(case="controlled_value_error", event=event):
+                    payload = json.dumps(
+                        {
+                            "protocol": "generic",
+                            "schema_version": "1.0",
+                            "event": event,
+                            "transcript_path": str(controlled),
+                        }
+                    )
+                    res = rg.evaluate_hook_raw(payload, protocol="generic", event_override=event)
+                    self.assertEqual(res["decision"], "deny", res)
+                    self.assertIn("ValueError", res["reason"])
+
+    def test_r3_02_json_syntax_diagnostics_preserved(self) -> None:
+        # Fast-path JSON syntax errors must preserve stdlib JSONDecodeError type, position, and message.
+        samples = ("", " \t\n", "\ufeff{}", "{} x", "{}[]", "[1,]")
+        for raw in samples:
+            with self.subTest(raw=raw):
+                with self.assertRaises(json.JSONDecodeError) as expected:
+                    json.loads(raw)
+                with self.assertRaises(json.JSONDecodeError) as actual:
+                    rg._json_loads(raw)
+                self.assertEqual(actual.exception.pos, expected.exception.pos)
+                self.assertEqual(str(actual.exception), str(expected.exception))
+
+        res = rg.evaluate_hook_raw("{} trailing", protocol="generic")
+        self.assertEqual(res["decision"], "deny")
+        self.assertIn("JSONDecodeError", res["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
