@@ -37,12 +37,18 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Run full unit and regression test suite
+      - name: Run multi-core unit, archived lab, and conformance test suite
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          python -B -m unittest discover -s tests -v
-          python -B -m unittest discover -s contrib/labs/tests -v
+          # Multi-core parallel pool + serial tail replacing serial unittest discover -s tests and discover -s contrib/labs/tests
+          python -B 03_guards/fast_verify.py --tier 1 --no-rust --json > "$RUNNER_TEMP/fast_verify.json"
+          python -B - << 'PYEOF'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "fast_verify.json"), encoding="utf-8"))
+          assert d["ok"] is True, d
+          print(f"fast_verify Tier 1 OK in {d['total_elapsed_s']}s (workers={d['workers']})")
+          PYEOF
 
       - name: Run Day-0 zero-privacy lint gate
         env:
@@ -53,6 +59,18 @@ jobs:
           python -B - << 'PYEOF'
           import json, os
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "privacy_lint.json"), encoding="utf-8"))
+          assert d["ok"] is True and d["violation_count"] == 0, d
+          PYEOF
+
+      - name: Run documentation and version parity gate
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B 03_guards/doc_parity_lint.py --root . --json > "$RUNNER_TEMP/doc_parity_lint.json"
+          cat "$RUNNER_TEMP/doc_parity_lint.json"
+          python -B - << 'PYEOF'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "doc_parity_lint.json"), encoding="utf-8"))
           assert d["ok"] is True and d["violation_count"] == 0, d
           PYEOF
 
@@ -109,7 +127,7 @@ jobs:
           "$VENV_DIR/bin/python" -m pip install --no-index --no-cache-dir --no-build-isolation --no-deps --no-compile .
           REPO_DIR="$PWD"
           cd "$RUNNER_TEMP"
-          test "$("$VENV_DIR/bin/vesper" --version)" = "vesper 0.0.11"
+          test "$("$VENV_DIR/bin/vesper" --version)" = "vesper 0.0.12"
           "$VENV_DIR/bin/vesper" doctor --json > "$RUNNER_TEMP/pkg_doctor.json"
           VESPER_RUST_BIN=disabled VESPER_STATE_DIR="$VENV_DIR/empty-state" \
             "$VENV_DIR/bin/vesper" gain --json > "$VENV_DIR/gain.json"
@@ -130,7 +148,7 @@ jobs:
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_doctor.json"), encoding="utf-8"))
           assert d["ok"] is True, d
           assert d["activation_status"] == "INACTIVE", d
-          assert d["version"] == "0.0.11", d
+          assert d["version"] == "0.0.12", d
           scanned = d["checks"]["privacy_lint"]["scanned_files"]
           assert scanned == 59, f"Unexpected scanned_files={scanned}"
           print(f"Installed wheel doctor OK (scanned_files={scanned})")

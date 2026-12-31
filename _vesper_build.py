@@ -16,7 +16,7 @@ import zipfile
 
 PROJECT_NAME = "vesper-os"
 DIST_NAME = "vesper_os"
-VERSION = "0.0.11"
+VERSION = "0.0.12"
 TAG = "py3-none-any"
 DIST_INFO_DIR = f"{DIST_NAME}-{VERSION}.dist-info"
 WHEEL_FILENAME = f"{DIST_NAME}-{VERSION}-{TAG}.whl"
@@ -60,6 +60,14 @@ EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
     }
 )
 EXCLUDED_SUFFIXES: Tuple[str, ...] = (".pyc", ".pyo", ".db-wal", ".db-shm")
+# Repository-level CI parity linters, test runners, and diagram manifests excluded from the installed wheel.
+EXCLUDED_REL_PATHS: frozenset[str] = frozenset(
+    {
+        "03_guards/doc_parity_lint.py",
+        "03_guards/fast_verify.py",
+        "docs/diagram_manifest.json",
+    }
+)
 
 
 def _source_root() -> Path:
@@ -122,6 +130,8 @@ def _iter_package_files(root: Path) -> Iterable[Tuple[str, Path]]:
                 if fpath.is_symlink() or not fpath.is_file():
                     continue
                 rel = fpath.relative_to(root).as_posix()
+                if rel in EXCLUDED_REL_PATHS:
+                    continue
                 yield f"{DIST_NAME}/{rel}", fpath
 
 

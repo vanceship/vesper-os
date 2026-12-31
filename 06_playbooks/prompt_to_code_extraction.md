@@ -1,6 +1,6 @@
 # Prompt-to-Code Rule Extraction Playbook
 
-> **Zero-LLM, Zero-Network Ratchet Pipeline**: VesperOS enforces hard UTF-8 prompt byte budgets (per-file and transitive prompt-closure ceilings) with a **Monotonic Ratchet**, a **Rule Conservation Law**, a **2-Bounce Circuit Breaker (`COOLDOWN_DEFER`)**, a deterministic **Prompt Scanner & Declarative Rule Compiler**, and a **Pure-Stdlib AST Mutation Tester (`>= 80%`)**. Subjective editorial/judgment rules stay explicitly preserved as prose (`codifiable: false`), while mechanical checks compile into 0-token Python 3.9+ stdlib validators.
+> **Zero-LLM, Zero-Network Shrink-Only Ceiling Pipeline**: VesperOS enforces hard UTF-8 prompt byte budgets (per-file and transitive prompt-closure ceilings) with a **Monotonic Shrink-Only Ceiling**, a **Rule Conservation Law**, a **2-Bounce Circuit Breaker (`COOLDOWN_DEFER`)**, a deterministic **Prompt Scanner & Declarative Rule Compiler**, and a **Pure-Stdlib AST Mutation Tester (`>= 80%`)**. Subjective editorial/judgment rules stay explicitly preserved as prose (`codifiable: false`), while mechanical checks compile into G8 Zero-ACE declarative `PolicyIR` rules plus 0-token Python 3.9+ stdlib validators.
 
 ---
 
@@ -9,7 +9,7 @@
 - Bloated `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `SOUL.md`, `MEMORY.md`, and `SKILL.md` files burn recurring prompt tokens on every single turn and encourage LLMs to rationalize around rules during long unattended runs.
 - Naive per-file caps are easy to bypass by splitting 1 bloated file into 10 smaller linked files. VesperOS closes that loophole with a **transitive SHA-256-deduplicated prompt-closure budget** (`prompt_closure_budget`) covering local relative Markdown links (`[x](./sub.md)`), `@./sub.md` imports, and `include: sub.md` directives.
 - Naive size caps also risk **deadlocking legacy bloated files** or **silently deleting uncompiled rules**. VesperOS prevents both:
-  - **Monotonic Ratchet Anti-Deadlock**: Reading is always allowed, and any edit that strictly shrinks every exceeded byte ceiling (`new_bytes < old_bytes`) is always allowed so a legacy 20 KB prompt can shrink step-by-step without deadlock.
+  - **Monotonic Byte-Ceiling Anti-Deadlock**: Reading is always allowed, and any edit that strictly shrinks every exceeded byte ceiling (`new_bytes < old_bytes`) is always allowed so a legacy 20 KB prompt can shrink step-by-step without deadlock.
   - **Rule Conservation Law (`[G5:RULE_EVAPORATION_BLOCKED]`)**: Removing or mutating a tracked mechanical rule from a prompt file is blocked unless its validator is `status == "verified"` on disk (exact `validator_sha256` + existing `test_paths`) or a signed `retire_prompt_rule` G6 unlock envelope matches the exact projected prompt bytes.
   - **2-Bounce Circuit Breaker (`[G5:PROMPT_BOUNCE_BREAKER]`)**: After exceeding `prompt_bounce_limit` (default `2`) consecutive denials on the same target, VesperOS emits `"status": "COOLDOWN_DEFER"` so agents stop burning tokens in retry loops.
 
@@ -100,9 +100,9 @@ vesper rules gate --ledger .vesper/rule_ledger.json --repo . --mode unattended -
 
 ### Step 6 — Shrink the Prompt Safely
 
-Once a mechanical rule passes gating and is marked `"status": "verified"` in `rule_ledger.json` (with live `validator_path` matching `validator_sha256` and existing `test_paths`), remove its redundant prose slice from `AGENTS.md` / `MEMORY.md` / `SKILL.md`.
+Once a mechanical rule passes gating and is promoted to `"status": "verified"` in `rule_ledger.json` via `vesper rules apply` + `vesper rules promote` (binding its canonical G8 `PolicyIR` `ir_sha256`, live `validator_path` matching `validator_sha256`, and existing `test_paths`), remove its redundant prose slice from `AGENTS.md` / `MEMORY.md` / `SKILL.md`.
 
-- The **Monotonic Ratchet** allows the shrinking edit immediately.
+- The **Monotonic Byte Ceiling** allows the shrinking edit immediately.
 - The **Rule Conservation Law** verifies the rule is conserved in verified code before allowing the prose slice to retire.
 - To retire a `"protected_judgment": true` prose rule or an unverified mechanical rule intentionally, sign an offline G6 envelope with `"action": "retire_prompt_rule"` matching the exact projected prompt bytes SHA-256 (strictly separated from `write_protected_rule`, `delete_protected_rule`, and `run_guarded_script`).
 
@@ -119,6 +119,6 @@ vesper rules report --ledger .vesper/rule_ledger.json --baseline-bytes 8192 --re
 ## Safety Invariants
 
 - 100% Python 3.9+ stdlib: zero LLM API calls, zero network calls, zero third-party packages.
-- Zero fast-path overhead (`<= 20.0 ms` cold start in `redline_guard.py -B -S`) when prompt budgets are unset.
+- Zero fast-path overhead (`<= 19.0 ms` cold start in `redline_guard.py -B -S`) when prompt budgets are unset.
 - All ledger, spec, validator, and test files must pass `03_guards/privacy_lint.py` with `0` violations.
 - Built-in red-line constitution paths (`00_constitution/`, `03_guards/`) remain locked under G6 cryptographic unlock envelopes and are never weakened.

@@ -1,6 +1,20 @@
 # Changelog
 
-All notable changes to **VesperOS** are documented in this file using slow-cadence `0.0.x` pre-1.0 SemVer (`0.0.1` through `0.0.11`).
+All notable changes to **VesperOS** are documented in this file using slow-cadence `0.0.x` pre-1.0 SemVer (`0.0.1` through `0.0.12`).
+
+## [0.0.12] - 2026-12-31
+
+### Added & Improved
+- **Layer 2.5 Bidirectional Chokepoint Customs Positioning & Localized Retina Architecture Blueprints (`docs/architecture-16x9.png`, `docs/architecture-3x4.png`, `docs/architecture-16x9.zh-CN.png`, `docs/architecture-3x4.zh-CN.png`, `docs/diagram_manifest.json`)**:
+  - Updated English and Chinese README positioning to frame VesperOS as **Layer 2.5 — the Local Bidirectional Chokepoint Customs** between Layer 2 AI coding agent hosts and Layer 3 local OS processes, filesystems, and context windows (pairing downward `vesper-guard` outbound inspection with upward `vesper-ctx` lossless CAS/Dual-FTS5 return paging).
+  - Re-rendered localized English (`docs/architecture-16x9.png`, `docs/architecture-3x4.png`) and Simplified Chinese (`docs/architecture-16x9.zh-CN.png`, `docs/architecture-3x4.zh-CN.png`) Retina blueprints (`2400x1350` and `1620x2160`) offline with zero external requests, and locked their active SemVer, pixel dimensions, SHA-256 digests, and EN/ZH README locale bindings in `docs/diagram_manifest.json` verified mechanically by `03_guards/doc_parity_lint.py`.
+- **Full-Repository Mechanical Documentation & Version Parity Gate (`03_guards/doc_parity_lint.py`, `tests/test_doc_parity_gate.py`)**:
+  - Added a zero-dependency, pure-ASCII Python 3.9+ stdlib parity linter enforcing identical active versions across all 7 Python and Cargo manifests, `README.md`, `README.zh-CN.md`, `docs/HOOK_PROTOCOL.md`, and top `CHANGELOG.md` release headers (`@v0.0.12` install tags, zero stale prior-release install commands).
+  - Mechanically validates every relative Markdown link, backtick-referenced repository path, archived `contrib/labs/` module reference, layer `README.md` file inventory, dynamic `conformance/*.json` vector counts (`153/153`: `68` + `22` + `32` + `17` + `14`), dynamic `_vesper_build.py` wheel `scanned_files` count (`59`), 12-command EN/ZH CLI symmetry, and fenced `sh` CLI flag parsing on every test and CI run.
+  - Resolved 23 documentation/manifest drift items across `README.md`, `README.zh-CN.md`, `CONTRIBUTING.md`, `docs/HOOK_PROTOCOL.md`, `01_contracts/README.md`, `03_guards/README.md`, `04_cockpit/README.md`, `06_playbooks/prompt_to_code_extraction.md`, `contrib/labs/README.md`, and `Cargo.toml`.
+- **Multi-Core Tiered Verification Runner (`03_guards/fast_verify.py`, `tests/test_fast_verify_runner.py`)**:
+  - Added a pure-stdlib 3-tier verification runner (`--tier 0|1|2`, `--workers N`, `--no-rust`, `--json`): `< 5 s` Tier 0 static/doc parity gate, Tier 1 multi-core parallel Python test pool with per-worker auto-cleaned `TMPDIR` isolation plus an uncontended serial tail for cold-start latency benchmarks and one-shot offline Cargo build/clean, and Tier 2 dual-Python (`3.12` + `3.9`) + cold `--no-index --no-cache-dir` `59`-file wheel verification.
+  - Wired `03_guards/fast_verify.py --tier 1 --no-rust --json` and `03_guards/doc_parity_lint.py --root . --json` into `.github/workflows/ci.yml` and `.github/workflows/macos-ci.yml`, excluding repo-only linters (`doc_parity_lint.py`, `fast_verify.py`) from the end-user wheel so `vesper doctor` `scanned_files` stays locked at `59`.
 
 ## [0.0.11] - 2026-12-31
 

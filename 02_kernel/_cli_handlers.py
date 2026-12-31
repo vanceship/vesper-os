@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-__version__ = "0.0.11"
+__version__ = "0.0.12"
 
 CORE_6_TABLES: Tuple[str, ...] = ("events", "contracts", "facts", "atoms", "races", "attention_ledger")
 _LEGACY_EVOLVE_JSON_ACTIONS = frozenset({"verify-receipt", "check-diff", "breaker-status", "breaker-record"})

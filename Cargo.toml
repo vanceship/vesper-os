@@ -9,11 +9,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.11"
+version = "0.0.12"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.88"
-description = "Local-first guardrail, output skeletonizer, and cache-honest context HUD scaffolding"
+description = "Local-first G1-G8 safety guardrails, lossless CAS + FTS5 output pager, and cache-honest context HUD"
 
 [workspace.dependencies]
 vesper-core = { path = "crates/vesper-core" }

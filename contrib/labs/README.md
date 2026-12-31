@@ -5,7 +5,7 @@ prototype modules (`9,261` LOC) along with their dedicated test suites (`contrib
 
 These prototypes are excluded from the packaged Python wheel (`vesper-os`) and from the
 `0.0.x` Rust single-binary hot path (`crates/`), keeping the active core focused strictly on:
-1. Sub-2ms deterministic safety guardrails (`PreToolUse` / `Stop` hooks and Policy IR).
+1. Deterministic safety guardrails (`<= 2.5 ms` Rust / `<= 19.0 ms` Python stdlib `PreToolUse` / `Stop` hooks and G8 Policy IR).
 2. Lossless process-boundary output paging (`vesper exec` / `vesper page`) and context slimming (`07_context/`).
 3. Cache-aware token waste & near-miss observability (`vesper up`, `vesper top`, `vesper card`).
 
