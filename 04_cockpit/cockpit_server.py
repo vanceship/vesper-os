@@ -17,7 +17,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
-SCHEMA_VERSION, VESPER_VERSION = "1.0", "0.0.10"
+SCHEMA_VERSION, VESPER_VERSION = "1.0", "0.0.11"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MAX_JSON_BYTES, MAX_RAW_PREVIEW_BYTES, MAX_PAGES_LISTED, SOCKET_TIMEOUT_SEC = 2 * 1024 * 1024, 65536, 20, 5.0
 CSP_HEADER = (

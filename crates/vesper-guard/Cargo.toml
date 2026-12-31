@@ -7,6 +7,10 @@ rust-version.workspace = true
 description = "Sub-2ms multi-protocol PreToolUse & Stop hook guardrail types with Zero-Command-Mangling and catch_unwind fail-safety"
 
 [dependencies]
+hex.workspace = true
+libc.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 vesper-core.workspace = true

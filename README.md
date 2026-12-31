@@ -2,12 +2,12 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v0.0.10` · `100% Python Stdlib + Zero-Network Rust Workspace` · `Zero Python Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License (Python)` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
+`v0.0.11` · `100% Python Stdlib + Zero-Network Rust Workspace` · `Zero Python Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License (Python)` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
 
-> VesperOS v0.0.10 is a local-first, zero-dependency control plane for autonomous coding agents (Claude Code, Codex, Cursor, Antigravity, or any generic client). It combines deterministic `<= 19.0 ms` Python safety guardrails (plus an experimental zero-network Rust `0.0.10` workspace targeting `<= 2.5 ms` hook startup), lossless context slimming, process-boundary output paging, a Poteto self-evolution loop, an anti-recursion multi-model CLI council, and a `127.0.0.1` 5-lock read-only cockpit.
+> VesperOS v0.0.11 is a local-first, zero-dependency control plane for autonomous coding agents (Claude Code, Codex, Cursor, Antigravity, or any generic client). It combines deterministic `<= 19.0 ms` Python safety guardrails with a zero-network Rust `0.0.11` binary (`<= 2.5 ms` G1-G8 hook startup, SHA-256 CAS + Dual-FTS5 lossless return pager, `< 5 s` 7-day transcript waste scanner, and cache-honest `vesper card`/`gain` SVG badge), lossless context slimming, a Poteto self-evolution loop, an anti-recursion multi-model CLI council, and a `127.0.0.1` 5-lock read-only cockpit.
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.10
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.11
 # 1. Inspect startup context tax and verify live safety + log-folding drills (zero workspace writes):
 vesper up
 # 2. Open the 127.0.0.1 5-lock read-only cockpit (or export an offline 0600 HTML snapshot):
@@ -38,7 +38,7 @@ vesper council review --diff patch.diff --author-vendor anthropic --require-hete
 
 ---
 
-## 7 Core Porcelain Workflows (`v0.0.10`)
+## 7 Core Porcelain Workflows (`v0.0.11`)
 
 Running bare `vesper` prints a 12-line zero-write status card showing detected local CLIs, static startup rule bytes, and guardrail activation state. `vesper --help` organizes the CLI into 7 workflows (`vesper --help-all` prints all 70+ plumbing commands):
 
@@ -56,7 +56,7 @@ Running bare `vesper` prints a 12-line zero-write status card showing detected l
 
 ## 5-Step Poteto Self-Evolution Loop
 
-Instead of accumulating unverified prompt rules across months of sessions, VesperOS v0.0.10 runs an auditable 5-step engineering loop:
+Instead of accumulating unverified prompt rules across months of sessions, VesperOS v0.0.11 runs an auditable 5-step engineering loop:
 
 1. **Ruminate (`vesper evolve ruminate`)**: Scans local session JSONL transcripts read-only, pairs assistant outputs with user corrections, redacts secrets and `/Users/<name>` paths, and promotes only friction signatures seen across `>= 2` distinct sessions. Never modifies user rule files.
 2. **Principles & Goals Gate (`vesper evolve init` / `vesper evolve principles`)**: Enforces binary trade-off phrasing (`A over B`) in `PRINCIPLES.md`, 4-element anti-gaming fields (`Baseline`, `Target`, `Metric`, `Guardrail`, rejecting `TBD`/`TODO`/`N/A`) in `GOALS.md`, and hard `<= 100` line / `<= 6000 B` caps on both files.
@@ -124,7 +124,7 @@ Strictly built on **macOS / Linux + Git + Python 3.9+ stdlib** (`requires = []`,
 | **Self-Evolution & Council** | `08_evolve/` | `poteto_loop` (`ruminate`, `ablate`, `principles`, `init`) and zero-key anti-recursion `model_council` (`models`, `ask`, `review`) |
 | **Cockpit** | `04_cockpit/` | `cockpit_server` (127.0.0.1 5-lock read-only UI & `--export-html`) |
 | **Rule Source & Engines** | `00_constitution/`, `05_engines/`, `06_playbooks/` | `redlines.json`; prompt-to-code `rule_crystallizer`, `_rule_lexicon`, `mutation_tester`; `prompt_to_code_extraction.md` |
-| **Rust Workspace & Conformance** | `crates/`, `conformance/`, `contrib/labs/` | Zero-network Rust `0.0.10` Cargo workspace (`vesper-core`, `vesper-guard`, `vesper-ctx`, `vesper-hud`, `vesper` + `deny.toml`); 5 black-box JSON suites (`153` Python oracle vectors, with optional strict Rust hook comparison); archived early prototypes (`contrib/labs/`) |
+| **Rust Workspace & Conformance** | `crates/`, `conformance/`, `contrib/labs/` | Zero-network Rust `0.0.11` Cargo workspace (`vesper-core`, `vesper-guard`, `vesper-ctx`, `vesper-hud`, `vesper` + `deny.toml`); 5 black-box JSON suites (`153` Python oracle vectors, with optional strict Rust hook comparison and `--rust-pager` verification achieving `153/153` parity); archived early prototypes (`contrib/labs/`) |
 
 ---
 
@@ -133,8 +133,8 @@ Strictly built on **macOS / Linux + Git + Python 3.9+ stdlib** (`requires = []`,
 Both build (`requires = []`) and runtime (`dependencies = []`) use only Python stdlib. The wheel installs into an isolated `vesper_os/` namespace so `vesper doctor` scans only packaged core files (`59` files, excluding `contrib/`, `crates/`, and `conformance/`).
 
 ```sh
-# Option A: Install pinned v0.0.10 release from GitHub with uv
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.10
+# Option A: Install pinned v0.0.11 release from GitHub with uv
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.11
 
 # Option B: Clone locally and install offline
 git clone https://github.com/vanceship/vesper-os.git
@@ -182,10 +182,12 @@ vesper ui --export-html /tmp/cockpit.html --json
 vesper doctor --json && vesper doctor --require-active --json
 vesper down --json
 
-# 2. Output paging, retry breaker, and lossless page readback
+# 2. Output paging, retry breaker, Dual-FTS5 search, and cache-honest tactical card
 vesper exec -- pytest -q
 vesper page <PAGE_ID> --lines 1:80
 vesper page <PAGE_ID> --grep FAILED
+vesper search "migration checksum"
+vesper card --svg /tmp/vesper_card.svg
 
 # 3. Context X-Ray and reversible memory, skill, and 4-client rule slimmers
 vesper xray . --share --svg context_card.svg

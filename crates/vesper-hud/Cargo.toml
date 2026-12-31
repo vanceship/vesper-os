@@ -12,3 +12,8 @@ ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vesper-core.workspace = true
+vesper-ctx.workspace = true
+vesper-guard.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

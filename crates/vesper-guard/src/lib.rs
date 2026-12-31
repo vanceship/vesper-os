@@ -1,10 +1,15 @@
-//! Multi-protocol Hook JSON request/response types enforcing the Zero-Command-Mangling Invariant
-//! on `Allow`/`Neutral` verdicts and wrapped in `std::panic::catch_unwind`.
+//! Multi-protocol Hook JSON request/response types and deterministic G1-G8 inspection engine
+//! enforcing the Zero-Command-Mangling Invariant on `Allow`/`Neutral` verdicts and wrapped in
+//! `std::panic::catch_unwind`.
+
+pub mod gates;
+pub mod shell_ast;
+pub mod unicode_norm;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -41,9 +46,22 @@ pub struct HookRequest {
     pub host: HostProtocol,
     pub event: HookEventKind,
     pub tool_name: Option<String>,
+    pub command_key: Option<String>,
     pub command: Option<String>,
     pub target_path: Option<String>,
+    pub path_values: Vec<String>,
+    pub content: Option<String>,
+    pub model_param: Option<(String, String)>,
+    pub original_tool_input: Option<Map<String, Value>>,
+    pub cwd: Option<String>,
+    pub run_mode: Option<String>,
+    pub unattended: Option<bool>,
+    pub actor_role: Option<String>,
+    pub protected_paths_file: Option<String>,
     pub stop_hook_active: bool,
+    pub assistant_message: Option<String>,
+    pub termination_reason: Option<String>,
+    pub execution_num: Option<i64>,
 }
 
 /// Guardrail decision verdict.
@@ -53,17 +71,27 @@ pub struct HookRequest {
 pub enum HookVerdict {
     Allow,
     Neutral,
-    Ask { reason: String },
-    Deny { reason: String },
-    StopBlock { reason: String },
+    AllowWithRewrite {
+        reason: String,
+        overwrite: Map<String, Value>,
+    },
+    Ask {
+        reason: String,
+    },
+    Deny {
+        reason: String,
+    },
+    StopBlock {
+        reason: String,
+    },
 }
 
-fn hook_field<'a>(obj: &'a serde_json::Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
+fn hook_field<'a>(obj: &'a Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
     names.iter().find_map(|name| obj.get(*name))
 }
 
 fn hook_string<'a>(
-    obj: &'a serde_json::Map<String, Value>,
+    obj: &'a Map<String, Value>,
     names: &[&str],
 ) -> Result<Option<&'a str>, &'static str> {
     hook_field(obj, names)
@@ -71,13 +99,42 @@ fn hook_string<'a>(
         .transpose()
 }
 
+fn hook_string_with_key<'a>(
+    obj: &'a Map<String, Value>,
+    names: &[&str],
+) -> Result<Option<(String, &'a str)>, &'static str> {
+    for name in names {
+        if let Some(val) = obj.get(*name) {
+            if val.is_null() {
+                continue;
+            }
+            let s = val.as_str().ok_or("expected string hook field")?;
+            return Ok(Some(((*name).to_string(), s)));
+        }
+    }
+    Ok(None)
+}
+
 fn hook_object<'a>(
-    obj: &'a serde_json::Map<String, Value>,
+    obj: &'a Map<String, Value>,
     name: &str,
-) -> Result<Option<&'a serde_json::Map<String, Value>>, &'static str> {
+) -> Result<Option<&'a Map<String, Value>>, &'static str> {
     obj.get(name)
+        .filter(|v| !v.is_null())
         .map(|value| value.as_object().ok_or("expected object hook field"))
         .transpose()
+}
+
+fn hook_bool(obj: &Map<String, Value>, names: &[&str]) -> Result<Option<bool>, &'static str> {
+    for name in names {
+        if let Some(val) = obj.get(*name) {
+            if val.is_null() {
+                continue;
+            }
+            return Ok(Some(val.as_bool().ok_or("expected boolean hook field")?));
+        }
+    }
+    Ok(None)
 }
 
 impl HookRequest {
@@ -88,10 +145,27 @@ impl HookRequest {
         }
 
         let event = match hook_string(obj, &["hook_event_name", "hookEventName", "event"])? {
-            None | Some("PreToolUse") => HookEventKind::PreToolUse,
+            Some("PreToolUse") => HookEventKind::PreToolUse,
             Some("Stop") => HookEventKind::Stop,
             Some("PreInvocation" | "UserPromptSubmit") => HookEventKind::PreInvocation,
             Some(_) => return Err("unsupported hook event"),
+            None => {
+                if obj.contains_key("stop_hook_active")
+                    || obj.contains_key("last_assistant_message")
+                    || obj.contains_key("lastAssistantMessage")
+                    || obj.contains_key("assistant_message")
+                    || obj.contains_key("terminationReason")
+                {
+                    HookEventKind::Stop
+                } else if obj.contains_key("invocationNum")
+                    || obj.contains_key("last_tool_name")
+                    || obj.contains_key("last_tool")
+                {
+                    HookEventKind::PreInvocation
+                } else {
+                    HookEventKind::PreToolUse
+                }
+            }
         };
 
         let tool_call = hook_object(obj, "toolCall")?;
@@ -105,26 +179,99 @@ impl HookRequest {
             .transpose()?
             .flatten();
         let args = hook_object(obj, "tool_input")?.or(nested_args);
-        let (command, target_path) = match args {
-            Some(args) => (
-                hook_string(args, &["command", "CommandLine", "cmd"])?,
-                hook_string(args, &["file_path", "path", "Path", "TargetFile"])?,
-            ),
-            None => (None, None),
-        };
 
-        let stop_hook_active = hook_field(obj, &["stop_hook_active", "continuationActive"])
-            .map(|value| value.as_bool().ok_or("expected boolean hook field"))
-            .transpose()?
+        let mut command_key = None;
+        let mut command = None;
+        let mut target_path = None;
+        let mut path_values = Vec::new();
+        let mut content = None;
+        let mut model_param = None;
+
+        if let Some(a) = args {
+            if let Some((ck, cv)) = hook_string_with_key(a, &["command", "CommandLine", "cmd"])? {
+                command_key = Some(ck);
+                command = Some(cv.to_owned());
+            }
+            for pk in [
+                "file_path",
+                "path",
+                "Path",
+                "TargetFile",
+                "AbsolutePath",
+                "SearchPath",
+                "SearchDirectory",
+            ] {
+                if let Some(val) = a.get(pk) {
+                    if !val.is_null() {
+                        let s = val.as_str().ok_or("expected string hook field")?;
+                        if target_path.is_none() {
+                            target_path = Some(s.to_owned());
+                        }
+                        if !path_values.iter().any(|x| x == s) {
+                            path_values.push(s.to_owned());
+                        }
+                    }
+                }
+            }
+            for ck in ["content", "Content", "new_content", "Replacement", "new_string"] {
+                if let Some(val) = a.get(ck) {
+                    if !val.is_null() {
+                        if let Some(s) = val.as_str() {
+                            content = Some(s.to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((mk, mv)) = hook_string_with_key(a, &["Model", "model"])? {
+                model_param = Some((mk, mv.to_owned()));
+            }
+        }
+
+        let cwd = hook_string(obj, &["cwd"])?.map(str::to_owned);
+        let run_mode = hook_string(obj, &["run_mode", "runMode"])?.map(str::to_owned);
+        let unattended = hook_bool(obj, &["unattended"])?;
+        let actor_role = hook_string(obj, &["actor_role", "actorRole", "role"])?.map(str::to_owned);
+        let protected_paths_file =
+            hook_string(obj, &["protectedPathsFile", "protected_paths_file"])?.map(str::to_owned);
+
+        let stop_hook_active = hook_bool(obj, &["stop_hook_active", "continuationActive", "continuation_active"])?
             .unwrap_or(false);
+        let assistant_message = hook_string(
+            obj,
+            &[
+                "last_assistant_message",
+                "lastAssistantMessage",
+                "assistant_message",
+                "assistantResponse",
+                "responseText",
+            ],
+        )?
+        .map(str::to_owned);
+        let termination_reason =
+            hook_string(obj, &["terminationReason", "termination_reason"])?.map(str::to_owned);
+        let execution_num = hook_field(obj, &["executionNum", "execution_num"]).and_then(Value::as_i64);
 
         Ok(Self {
             host: default_host,
             event,
             tool_name: tool_name.map(str::to_owned),
-            command: command.map(str::to_owned),
-            target_path: target_path.map(str::to_owned),
+            command_key,
+            command,
+            target_path,
+            path_values,
+            content,
+            model_param,
+            original_tool_input: args.cloned(),
+            cwd,
+            run_mode,
+            unattended,
+            actor_role,
+            protected_paths_file,
             stop_hook_active,
+            assistant_message,
+            termination_reason,
+            execution_num,
         })
     }
 }
@@ -132,10 +279,21 @@ impl HookRequest {
 /// Serializes `HookVerdict` into the exact host wire JSON while enforcing the
 /// Zero-Command-Mangling Invariant (`Allow`/`Neutral` never emit rewrite fields).
 pub fn serialize_verdict(host: HostProtocol, event: HookEventKind, verdict: &HookVerdict) -> Value {
+    serialize_verdict_with_input(host, event, verdict, None)
+}
+
+pub fn serialize_verdict_with_input(
+    host: HostProtocol,
+    event: HookEventKind,
+    verdict: &HookVerdict,
+    original_tool_input: Option<&Map<String, Value>>,
+) -> Value {
     match host {
         HostProtocol::ClaudeCode => match event {
             HookEventKind::Stop => match verdict {
-                HookVerdict::Allow | HookVerdict::Neutral => json!({}),
+                HookVerdict::Allow | HookVerdict::Neutral | HookVerdict::AllowWithRewrite { .. } => {
+                    json!({})
+                }
                 HookVerdict::StopBlock { reason }
                 | HookVerdict::Deny { reason }
                 | HookVerdict::Ask { reason } => json!({
@@ -151,6 +309,21 @@ pub fn serialize_verdict(host: HostProtocol, event: HookEventKind, verdict: &Hoo
                         "permissionDecision": "allow"
                     }
                 }),
+                HookVerdict::AllowWithRewrite { reason, overwrite } => {
+                    let mut upd = original_tool_input.cloned().unwrap_or_default();
+                    for (k, v) in overwrite {
+                        let mapped_k = if k == "CommandLine" { "command" } else { k.as_str() };
+                        upd.insert(mapped_k.to_string(), v.clone());
+                    }
+                    json!({
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "allow",
+                            "permissionDecisionReason": reason,
+                            "updatedInput": upd
+                        }
+                    })
+                }
                 HookVerdict::Ask { reason } => json!({
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
@@ -169,7 +342,9 @@ pub fn serialize_verdict(host: HostProtocol, event: HookEventKind, verdict: &Hoo
         },
         HostProtocol::Antigravity => match event {
             HookEventKind::Stop => match verdict {
-                HookVerdict::Allow | HookVerdict::Neutral => json!({"decision": "allow"}),
+                HookVerdict::Allow | HookVerdict::Neutral | HookVerdict::AllowWithRewrite { .. } => {
+                    json!({"decision": "allow"})
+                }
                 HookVerdict::StopBlock { reason }
                 | HookVerdict::Deny { reason }
                 | HookVerdict::Ask { reason } => json!({
@@ -180,6 +355,11 @@ pub fn serialize_verdict(host: HostProtocol, event: HookEventKind, verdict: &Hoo
             HookEventKind::PreInvocation => json!({"injectSteps": [], "terminationBehavior": ""}),
             HookEventKind::PreToolUse => match verdict {
                 HookVerdict::Allow | HookVerdict::Neutral => json!({"decision": "allow"}),
+                HookVerdict::AllowWithRewrite { reason, overwrite } => json!({
+                    "decision": "allow",
+                    "reason": reason,
+                    "overwrite": overwrite,
+                }),
                 HookVerdict::Ask { reason } => json!({
                     "decision": "force_ask",
                     "reason": reason,
@@ -203,6 +383,21 @@ pub fn serialize_verdict(host: HostProtocol, event: HookEventKind, verdict: &Hoo
                     "event": ev_str,
                     "decision": "allow"
                 }),
+                HookVerdict::AllowWithRewrite { reason, overwrite } => {
+                    let mut upd = original_tool_input.cloned().unwrap_or_default();
+                    for (k, v) in overwrite {
+                        let mapped_k = if k == "CommandLine" { "command" } else { k.as_str() };
+                        upd.insert(mapped_k.to_string(), v.clone());
+                    }
+                    json!({
+                        "protocol": "generic",
+                        "schema_version": "1.0",
+                        "event": ev_str,
+                        "decision": "allow",
+                        "reason": reason,
+                        "updated_input": upd
+                    })
+                }
                 HookVerdict::Ask { reason } => json!({
                     "protocol": "generic",
                     "schema_version": "1.0",
@@ -229,48 +424,14 @@ pub fn serialize_verdict(host: HostProtocol, event: HookEventKind, verdict: &Hoo
     }
 }
 
-/// Evaluates basic M0 fast-path redlines (`G1` dotenv/ssh secret paths) on a parsed `HookRequest`.
-pub fn evaluate_m0_fast_rules(req: &HookRequest) -> HookVerdict {
-    if req.event == HookEventKind::Stop {
-        return HookVerdict::Allow;
-    }
-    for candidate in [&req.target_path, &req.command] {
-        if let Some(text) = candidate {
-            if touches_obvious_secret(text) {
-                return HookVerdict::Deny {
-                    reason: "[G1:SECRET_ACCESS_BLOCKED] Direct access to secret/key material is blocked by VesperOS.".to_string(),
-                };
-            }
-        }
-    }
-    HookVerdict::Allow
+/// Evaluates full deterministic G1-G8 outbound inspection and Stop hook semantics.
+pub fn evaluate_g1_g8_rules(req: &HookRequest) -> HookVerdict {
+    gates::evaluate_request(req)
 }
 
-fn touches_obvious_secret(raw: &str) -> bool {
-    let folded = raw.to_lowercase();
-    for tok in folded.split(|c: char| {
-        c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | '|' | '&' | ';' | '(' | ')' | '=')
-    }) {
-        if tok.is_empty() {
-            continue;
-        }
-        let base = tok.rsplit('/').next().unwrap_or(tok);
-        if (base == ".env" || base.starts_with(".env."))
-            && !matches!(
-                base,
-                ".env.example" | ".env.sample" | ".env.template" | ".env.test.example"
-            )
-        {
-            return true;
-        }
-        if tok.contains("/.ssh/")
-            || tok.starts_with(".ssh/")
-            || matches!(base, "id_rsa" | "id_ed25519" | "credentials.json")
-        {
-            return true;
-        }
-    }
-    false
+/// Backwards-compatible alias forwarding to full G1-G8 deterministic evaluation.
+pub fn evaluate_m0_fast_rules(req: &HookRequest) -> HookVerdict {
+    gates::evaluate_request(req)
 }
 
 /// Executes an arbitrary evaluator closure inside `std::panic::catch_unwind` so an unexpected
@@ -299,11 +460,11 @@ fn fallback_wire_json(host: HostProtocol) -> String {
 
 /// Fast entry point for `vesper hook <host>` reading raw stdin bytes and emitting 1 JSON line.
 pub fn evaluate_hook_bytes_safe(host: HostProtocol, raw_stdin: &[u8]) -> String {
-    run_with_catch_unwind(host, || {
+    match catch_unwind(AssertUnwindSafe(|| -> String {
         let parsed: Value = match serde_json::from_slice(raw_stdin) {
             Ok(v) => v,
             Err(_) => {
-                return serialize_verdict(
+                let v = serialize_verdict(
                     host,
                     HookEventKind::PreToolUse,
                     &HookVerdict::Deny {
@@ -311,22 +472,60 @@ pub fn evaluate_hook_bytes_safe(host: HostProtocol, raw_stdin: &[u8]) -> String 
                             .to_string(),
                     },
                 );
+                return serde_json::to_string(&v).unwrap_or_else(|_| fallback_wire_json(host));
             }
         };
         match HookRequest::from_json(host, &parsed) {
             Ok(req) => {
-                let verdict = evaluate_m0_fast_rules(&req);
-                serialize_verdict(host, req.event, &verdict)
+                let verdict = evaluate_g1_g8_rules(&req);
+                if matches!(verdict, HookVerdict::Allow | HookVerdict::Neutral) {
+                    return fast_static_allow_json(host, req.event).to_string();
+                }
+                let v = serialize_verdict_with_input(
+                    host,
+                    req.event,
+                    &verdict,
+                    req.original_tool_input.as_ref(),
+                );
+                serde_json::to_string(&v).unwrap_or_else(|_| fallback_wire_json(host))
             }
-            Err(msg) => serialize_verdict(
-                host,
-                HookEventKind::PreToolUse,
-                &HookVerdict::Deny {
-                    reason: format!("[G0:INVALID_HOOK_PAYLOAD] {msg}"),
-                },
-            ),
+            Err(msg) => {
+                let v = serialize_verdict(
+                    host,
+                    HookEventKind::PreToolUse,
+                    &HookVerdict::Deny {
+                        reason: format!("[G0:INVALID_HOOK_PAYLOAD] {msg}"),
+                    },
+                );
+                serde_json::to_string(&v).unwrap_or_else(|_| fallback_wire_json(host))
+            }
         }
-    })
+    })) {
+        Ok(s) => s,
+        Err(_) => fallback_wire_json(host),
+    }
+}
+
+fn fast_static_allow_json(host: HostProtocol, event: HookEventKind) -> &'static str {
+    match (host, event) {
+        (HostProtocol::ClaudeCode, HookEventKind::PreToolUse) => {
+            "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\"}}"
+        }
+        (HostProtocol::ClaudeCode, HookEventKind::Stop | HookEventKind::PreInvocation) => "{}",
+        (HostProtocol::Antigravity, HookEventKind::PreInvocation) => {
+            "{\"injectSteps\":[],\"terminationBehavior\":\"\"}"
+        }
+        (HostProtocol::Antigravity, _) => "{\"decision\":\"allow\"}",
+        (_, HookEventKind::PreToolUse) => {
+            "{\"decision\":\"allow\",\"event\":\"PreToolUse\",\"protocol\":\"generic\",\"schema_version\":\"1.0\"}"
+        }
+        (_, HookEventKind::Stop) => {
+            "{\"decision\":\"allow\",\"event\":\"Stop\",\"protocol\":\"generic\",\"schema_version\":\"1.0\"}"
+        }
+        (_, HookEventKind::PreInvocation) => {
+            "{\"decision\":\"allow\",\"event\":\"PreInvocation\",\"protocol\":\"generic\",\"schema_version\":\"1.0\"}"
+        }
+    }
 }
 
 #[cfg(test)]

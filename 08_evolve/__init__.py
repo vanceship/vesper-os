@@ -1,4 +1,4 @@
-"""VesperOS v0.0.10 Self-Evolution Loop and Multi-Model Council (`08_evolve`).
+"""VesperOS v0.0.11 Self-Evolution Loop and Multi-Model Council (`08_evolve`).
 
 100% Python 3.9+ stdlib, pure ASCII, strictly zero network stdlib imports.
 Provides the Poteto self-evolution trio (`poteto_loop.py`) and zero-key

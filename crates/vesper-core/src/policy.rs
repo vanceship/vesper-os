@@ -77,6 +77,17 @@ pub fn evaluate_ratchet_cell(
     (false, RatchetVerdict::DenyRatchetFlatOverBudget)
 }
 
+/// Estimates LLM tokens from raw byte slices (`~4.0` bytes/tok for ASCII, `~2.2` bytes/tok for non-ASCII).
+pub fn estimate_tokens_from_bytes(raw: &[u8]) -> i64 {
+    if raw.is_empty() {
+        return 0;
+    }
+    let ascii = raw.iter().filter(|&&b| b < 128).count();
+    let non_ascii = raw.len().saturating_sub(ascii);
+    let est = (ascii as f64) / 4.0 + (non_ascii as f64) / 2.2;
+    (est.round() as i64).max(1)
+}
+
 /// Cache-aware honest savings ledger breakdown:
 /// `1.0x` uncached tokens + `0.10x` cache-read discounted tokens - recall spend - 60s retry penalty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

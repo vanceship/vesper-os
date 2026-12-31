@@ -70,7 +70,7 @@ jobs:
           import json, os
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_doctor.json"), encoding="utf-8"))
           assert d["ok"] is True, d
-          assert d["version"] == "0.0.10", d
+          assert d["version"] == "0.0.11", d
           scanned = d["checks"]["privacy_lint"]["scanned_files"]
           assert scanned == 59, f"Unexpected scanned_files={scanned}"
           print(f"Installed wheel doctor OK (scanned_files={scanned})")

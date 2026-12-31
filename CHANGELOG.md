@@ -1,13 +1,26 @@
 # Changelog
 
-All notable changes to **VesperOS** are documented in this file using slow-cadence `0.0.x` pre-1.0 SemVer (`0.0.1` through `0.0.10`).
+All notable changes to **VesperOS** are documented in this file using slow-cadence `0.0.x` pre-1.0 SemVer (`0.0.1` through `0.0.11`).
+
+## [0.0.11] - 2026-12-31
+
+### Added & Improved
+- **100% Strict Rust G1-G8 Zero-Mangling Outbound Hook (`crates/vesper-guard`)**:
+  - Upgraded `vesper-guard` from the M0 envelope scaffold to the complete deterministic G1-G8 outbound and `Stop` inspection engine across `ClaudeCode`, `Codex`, `Cursor`, `Antigravity`, and `Generic` hosts, achieving **`68 / 68` (100%)** strict decision parity against the Python oracle (`conformance/run_oracle.py --rust-bin target/release/vesper --strict-rust-decisions`) while keeping 30-run cold-start medians `<= 2.5 ms`, zero command mangling on `Allow`/`Neutral`, and `std::panic::catch_unwind` fail-safety.
+  - Added Unicode NFKC/casefold confusable normalization, shell heredoc/glued-redirect/ANSI-C `$'...'` decoding, wrapper unwrapping (`sh -c`, `eval`, `sudo`, `env`, `command`), inline Python static evaluation, 13 write utilities plus pure-Rust `tar`/`zip` Zip-Slip detection, G3 interactive scratch confirmation vs unattended/force denial, G7 triage firewall, and G8 Zero-ACE `PolicyIR` runtime verification (`[G8:CRYSTALLIZED_RULE_VIOLATION]` + `[G8:INTEGRITY_DRIFT]`).
+- **Lossless CAS + Dual-FTS5 Return Pager & 3-Strike Retry Circuit Breaker (`crates/vesper-ctx`, `crates/vesper`)**:
+  - Added `--rust-pager` differential verification to `conformance/run_oracle.py`, achieving **`22 / 22` (100%)** Rust pager/exec vector parity (`153 / 153` total across all 5 suites).
+  - Stored both `exit 0` and `exit != 0` folded outputs in SHA-256 CAS (`blobs/sha256/<prefix>/<digest>`), enforcing a `<= 1400 B` diagnostic budget, 4 unconditional passthrough locks, `head`/`tail` `already_sliced` credit honesty, atomic `porter` + `trigram` FTS5 indexing, `< 2.0 ms` Reciprocal Rank Fusion (`k = 60`) `vesper search`, recall-deducted `vesper page`, and 3rd-identical-failure `exit 125` retry circuit breaking with immediate workspace-change reset.
+- **7-Day Real Waste & Near-Miss `vesper up` + Cache-Honest `vesper card`/`gain` (`crates/vesper-hud`, `02_kernel/_cli_handlers.py`)**:
+  - Implemented `< 5 s` read-only `vesper up [--sessions-dir <dir>] [--days 7] [--json]` scanning local Claude Code and Codex JSONL transcripts for cache-discounted avoidable waste, Turn-0 instruction bloat, secret-redacted Top-3 near-misses, honest host coverage (`FULL-DUPLEX` / `GUARD-ONLY` / `INACTIVE`), and 3 live self-verifying `0700` temp-sandbox drills.
+  - Implemented `vesper card [--svg <out.svg>] [--json]` (alias `vesper gain`) in Rust and Python stdlib fallback, reading real ledger metrics (`0` fabricated demo numbers) and exporting an atomic `0600` pure-ASCII `#0B0F14` dark industrial SVG badge with zero gradients, glows, emojis, or external URLs.
 
 ## [0.0.10] - 2026-12-31
 
 ### Added & Improved
 - **Zero-Network Rust Single-Binary Cargo Workspace (`Cargo.toml`, `deny.toml`, `crates/`)**:
   - Scaffolded a 5-crate offline Cargo workspace at `0.0.10` (`vesper-core`, `vesper-guard`, `vesper-ctx`, `vesper-hud`, `vesper`) with strict `cargo-deny` bans against outbound network/TLS client crates (`reqwest`, `ureq`, `hyper`, `tokio`, `axum`, `curl`, `attohttpc`, `isahc`, `rustls`, `openssl`, `openssl-sys`) and zero banned crates in resolved Cargo metadata.
-  - Implemented `O_NOFOLLOW` symlink-refusing atomic `0600` file primitives, SHA-256 Content-Addressed Storage (`blobs/sha256/<prefix>/<digest>`), bundled SQLite WAL state with dual `porter` + `trigram` FTS5 virtual tables, append-only `events.jsonl` cursor streaming, 3x4 ratchet cell evaluation, and cache-honest `NetSavedBreakdown` accounting (`1.0x` uncached + `0.10x` cache-read discount minus recall and 60s retry penalty).
+  - Implemented `O_NOFOLLOW` symlink-refusing atomic `0600` file primitives, SHA-256 Content-Addressed Storage (`blobs/sha256/<prefix>/<digest>`), bundled SQLite WAL state with dual `porter` + `trigram` FTS5 virtual tables, append-only `events.jsonl` cursor streaming, `3x4 ratchet` cell evaluation, and cache-honest `NetSavedBreakdown` accounting (`1.0x` uncached + `0.10x` cache-read discount minus recall and 60s retry penalty).
   - Implemented multi-protocol (`ClaudeCode`, `Codex`, `Cursor`, `Antigravity`, `Generic`) `PreToolUse` and `Stop` hook serialization enforcing the **Zero-Command-Mangling Invariant** on `Allow`/`Neutral` verdicts inside `std::panic::catch_unwind`, with a `<= 2.5 ms` cold-start target for `vesper hook claude` and a `~2.36 ms` median on the build host.
   - Implemented lossless gap-marked output skeletonization (`[...elided L{start}-L{end} ({count} lines) | ref: {id}...]`) with 4 unconditional passthrough locks (`VESPER_PASSTHROUGH=1`, interactive TTY, `--json`/`--porcelain`, binary NUL) plus lazy `ratatui`/`crossterm` TUI rendering on `vesper top`.
 - **Cross-Language Black-Box Conformance Oracle (`conformance/`)**:

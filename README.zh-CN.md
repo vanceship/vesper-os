@@ -2,12 +2,12 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v0.0.10` · `100% Python 标准库 + 零网络 Rust 工作区` · `Python 运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可（Python）` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
+`v0.0.11` · `100% Python 标准库 + 零网络 Rust 工作区` · `Python 运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可（Python）` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
 
-> VesperOS v0.0.10 是一套面向本地自主编程智能体（Claude Code、Codex、Cursor、Antigravity 或任意通用客户端）的零依赖本地控制面。采用 Python 3.9+ 标准库实现 `<= 19.0 ms` 确定性物理护栏（并配套零网络 Rust `0.0.10` 实验工作区，hook 启动目标为 `<= 2.5 ms`），将无损上下文瘦身、进程边界日志分页与重试熔断、Poteto 自进化闭环、零密钥防递归多模型会诊以及 `127.0.0.1` 五锁只读驾驶舱整合在一个工具里。
+> VesperOS v0.0.11 是一套面向本地自主编程智能体（Claude Code、Codex、Cursor、Antigravity 或任意通用客户端）的零依赖本地控制面。采用 Python 3.9+ 标准库实现 `<= 19.0 ms` 确定性物理护栏，并配套零网络 Rust `0.0.11` 单二进制（`<= 2.5 ms` G1-G8 零篡改钩子、SHA-256 CAS + 双 FTS5 无损分页检索与三次连败熔断、`< 5 s` 7 天真实浪费与险情审计 `vesper up`，以及缓存诚实抵扣的 `vesper card`/`gain` 战术勋章 SVG），整合无损上下文瘦身、Poteto 自进化闭环、零密钥防递归多模型会诊与 `127.0.0.1` 五锁只读驾驶舱。
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.10
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.11
 # 1. 零写入查看启动上下文税，并实跑 2 项真实拦截与日志折叠演练：
 vesper up
 # 2. 打开 127.0.0.1 五锁只读驾驶舱（或离线导出 0600 单文件 HTML 快照）：
@@ -38,7 +38,7 @@ vesper council review --diff patch.diff --author-vendor anthropic --require-hete
 
 ---
 
-## 7 大核心工作流（`v0.0.10`）
+## 7 大核心工作流（`v0.0.11`）
 
 直接执行 `vesper` 会输出 12 行零写入状态卡（已检测本地 CLI、静态启动规则字节数与护栏激活态）。`vesper --help` 将常用命令收口为 7 条工作流（完整 70+ 底层命令见 `vesper --help-all`）：
 
@@ -56,7 +56,7 @@ vesper council review --diff patch.diff --author-vendor anthropic --require-hete
 
 ## 5 步 Poteto 自进化工程闭环
 
-避免提示词越叠越长却无人验证有效，VesperOS v0.0.10 提供可审计的 5 步闭环：
+避免提示词越叠越长却无人验证有效，VesperOS v0.0.11 提供可审计的 5 步闭环：
 
 1. **反刍挖坑（`vesper evolve ruminate`）**：只读扫描本地会话 JSONL，配对助手输出与用户纠偏，脱敏密钥与 `/Users/<name>` 路径，仅提炼在 `>= 2` 个不同会话中重复出现的摩擦指纹，绝不直接改用户规则文件。
 2. **原则与目标门禁（`vesper evolve init` / `vesper evolve principles`）**：要求 `PRINCIPLES.md` 每条明确写清二元取舍（`A over B`），要求 `GOALS.md` 齐备 `Baseline` / `Target` / `Metric` / `Guardrail` 四要素且禁止 `TBD`/`TODO`/`N/A`，两份文件硬卡 `<= 100` 行、`<= 6000 B`。
@@ -122,7 +122,7 @@ VesperOS 全部安全锁以纯标准库代码落实，并明确标出覆盖范�
 | **自进化与多模型会诊** | `08_evolve/` | `poteto_loop`（`ruminate`、`ablate`、`principles`、`init`）与零密钥防递归 `model_council`（`models`、`ask`、`review`） |
 | **驾驶舱** | `04_cockpit/` | `cockpit_server`（127.0.0.1 五锁只读 UI 与 `--export-html`） |
 | **宪法源与引擎** | `00_constitution/`、`05_engines/`、`06_playbooks/` | `redlines.json`；提示词转代码 `rule_crystallizer`、`_rule_lexicon`、`mutation_tester`；`prompt_to_code_extraction.md` |
-| **Rust 工作区与一致性套件** | `crates/`、`conformance/`、`contrib/labs/` | 零网络单二进制 Rust `0.0.10` 工作区（`vesper-core`、`vesper-guard`、`vesper-ctx`、`vesper-hud`、`vesper` 与 `deny.toml`）；5 套黑盒测试（Python oracle 共 `153` 条向量，可选严格对比 Rust hook 判决）；归档早期实验原型（`contrib/labs/`） |
+| **Rust 工作区与一致性套件** | `crates/`、`conformance/`、`contrib/labs/` | 零网络单二进制 Rust `0.0.11` 工作区（`vesper-core`、`vesper-guard`、`vesper-ctx`、`vesper-hud`、`vesper` 与 `deny.toml`）；5 套黑盒测试（`153/153` 全量通过，含 `68/68` Rust G1-G8 钩子严格对拍与 `22/22` `--rust-pager` 对拍）；归档早期实验原型（`contrib/labs/`） |
 
 ---
 
@@ -131,8 +131,8 @@ VesperOS 全部安全锁以纯标准库代码落实，并明确标出覆盖范�
 构建（`requires = []`）与运行（`dependencies = []`）均为 100% 标准库，wheel 隔离安装在 `vesper_os/` 命名空间内（`vesper doctor` 扫描包内 `59` 个核心文件，不包含 `contrib/`、`crates/` 与 `conformance/`）。
 
 ```sh
-# 方式 A：使用 uv 安装锁定版本 v0.0.10
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.10
+# 方式 A：使用 uv 安装锁定版本 v0.0.11
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.11
 
 # 方式 B：克隆后离线安装
 git clone https://github.com/vanceship/vesper-os.git
@@ -180,10 +180,12 @@ vesper ui --export-html /tmp/cockpit.html --json
 vesper doctor --json && vesper doctor --require-active --json
 vesper down --json
 
-# 2. 进程边界日志分页、重试熔断与无损回读
+# 2. 进程边界日志分页、重试熔断、双 FTS5 检索与缓存诚实战术卡
 vesper exec -- pytest -q
 vesper page <PAGE_ID> --lines 1:80
 vesper page <PAGE_ID> --grep FAILED
+vesper search "migration checksum"
+vesper card --svg /tmp/vesper_card.svg
 
 # 3. Context X-Ray 与记忆/Skill/四端规则无损瘦身
 vesper xray . --share --svg context_card.svg

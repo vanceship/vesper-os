@@ -288,7 +288,168 @@ def _has_gap_framing(folded_text: str) -> bool:
     return bool(nums and nums[0] > 1)
 
 
-def _run_pager_exec_suite(doc: Dict[str, Any]) -> Tuple[int, List[str]]:
+def _run_rust_pager_vector(
+    vec: Dict[str, Any],
+    rust_bin: Path,
+    tmp: Path,
+    agent_markers: Sequence[str],
+    py_sha256: Optional[str] = None,
+) -> Optional[str]:
+    vid = vec["id"]
+    r_tmp = tmp / "rust_pager"
+    r_ws = r_tmp / "ws"
+    r_ws.mkdir(parents=True, exist_ok=True)
+    (r_ws / "seed.txt").write_text("v1\n", encoding="utf-8")
+    r_state = r_tmp / "state"
+    trace_file = r_tmp / "exec_trace.txt"
+    kind = vec["kind"]
+    exp = vec.get("expect", {})
+
+    base_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "VESPER_PASSTHROUGH": "0"}
+
+    if kind == "shim_check":
+        env = dict(base_env)
+        if vec.get("clear_agent_markers"):
+            for k in agent_markers:
+                env.pop(k, None)
+        env.update(vec.get("env") or {})
+        env["VESPER_STATE_DIR"] = str(r_state)
+        env["VESPER_TEST_STDOUT_ISATTY"] = "1" if vec["stdout_isatty"] else "0"
+        env["VESPER_EXEC_TRACE_FILE"] = str(trace_file)
+        fake_bin = r_tmp / "fake_bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        exe_name = vec["command"][0]
+        fake_exe = fake_bin / exe_name
+        fake_exe.write_text("#!/bin/sh\necho shim_probe_ok\n", encoding="utf-8")
+        fake_exe.chmod(0o755)
+        cmd = [str(fake_exe), *vec["command"][1:]]
+        if trace_file.exists():
+            trace_file.unlink()
+        rproc = subprocess.run([str(rust_bin), "exec", "--", *cmd], cwd=str(r_ws), env=env, capture_output=True, check=False, timeout=15)
+        r_folded = b"[...elided L" in rproc.stdout
+        r_reason = trace_file.read_text(encoding="utf-8").strip() if trace_file.is_file() else None
+        if r_folded != exp["folded"] or r_reason != exp["passthrough_reason"]:
+            return f"{vid} [rust-pager]: got folded={r_folded}, reason={r_reason!r}"
+        return None
+
+    if kind == "single_exec":
+        eff_state = r_state
+        if vec.get("symlink_state_dir"):
+            real_st = r_tmp / "real_state"
+            real_st.mkdir(parents=True, exist_ok=True)
+            sym_st = r_tmp / "sym_state"
+            os.symlink(str(real_st), str(sym_st))
+            eff_state = sym_st
+        env = {**base_env, **(vec.get("env") or {}), "VESPER_STATE_DIR": str(eff_state), "VESPER_EXEC_TRACE_FILE": str(trace_file)}
+        if trace_file.exists():
+            trace_file.unlink()
+        argv = [str(rust_bin), "exec"]
+        if vec.get("force_fold"):
+            argv.append("--force-fold")
+        argv.extend(["--", sys.executable, "-B", "-c", vec["script"]])
+        rproc = subprocess.run(argv, cwd=str(r_ws), env=env, capture_output=True, check=False, timeout=15)
+        m_ref = re.search(rb"\[\.\.\.elided L\d+-L\d+ \(\d+ lines\) \| ref: ([0-9a-f]{64})\.\.\.\]", rproc.stdout)
+        r_folded = m_ref is not None
+        if r_folded != exp["folded"]:
+            return f"{vid} [rust-pager]: expected folded={exp['folded']}, got {r_folded}"
+        if rproc.returncode != exp["exit_code"]:
+            return f"{vid} [rust-pager]: expected exit_code={exp['exit_code']}, got {rproc.returncode}"
+        if "passthrough_reason" in exp:
+            r_reason = trace_file.read_text(encoding="utf-8").strip() if trace_file.is_file() else None
+            if r_reason != exp["passthrough_reason"]:
+                return f"{vid} [rust-pager]: expected reason={exp['passthrough_reason']!r}, got {r_reason!r}"
+        if "raw_bytes" in exp:
+            got_raw = len(rproc.stdout) + len(rproc.stderr)
+            if got_raw != exp["raw_bytes"]:
+                return f"{vid} [rust-pager]: expected raw_bytes={exp['raw_bytes']}, got {got_raw}"
+        if r_folded:
+            assert m_ref is not None
+            r_pid = m_ref.group(1).decode("ascii")
+            ftext = rproc.stdout.decode("utf-8", errors="replace")
+            if "max_returned_bytes" in exp and len(rproc.stdout) > exp["max_returned_bytes"]:
+                return f"{vid} [rust-pager]: folded bytes {len(rproc.stdout)} exceeded {exp['max_returned_bytes']}"
+            bad_pin = [s for s in exp.get("pinned_present", []) if s not in ftext]
+            if bad_pin:
+                return f"{vid} [rust-pager]: missing pinned diagnostics {bad_pin}"
+            leaked = [s for s in exp.get("elided_absent", []) if s in ftext]
+            if leaked:
+                return f"{vid} [rust-pager]: elided noise leaked {leaked}"
+            if exp.get("gap_framing") and not _has_gap_framing(ftext):
+                return f"{vid} [rust-pager]: missing elided gap framing"
+            if exp.get("verify_sha256_readback"):
+                rb = subprocess.run([str(rust_bin), "page", r_pid, "--raw"], cwd=str(r_ws), env=env, capture_output=True, check=False, timeout=15)
+                actual_sha = hashlib.sha256(rb.stdout).hexdigest()
+                if rb.returncode != 0 or actual_sha != r_pid or (py_sha256 and actual_sha != py_sha256):
+                    return f"{vid} [rust-pager]: SHA-256 lossless readback mismatch (rc={rb.returncode})"
+            if "readback_lines" in exp:
+                rl = subprocess.run(
+                    [str(rust_bin), "page", r_pid, "--lines", exp["readback_lines"]["range"], "--verify"],
+                    cwd=str(r_ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+                )
+                if rl.returncode != 0 or exp["readback_lines"]["contains"] not in rl.stdout:
+                    return f"{vid} [rust-pager]: readback_lines missing expected substring"
+            if "readback_grep" in exp:
+                rg_p = subprocess.run(
+                    [str(rust_bin), "page", r_pid, "--grep", exp["readback_grep"]["pattern"]],
+                    cwd=str(r_ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+                )
+                if rg_p.returncode != 0 or exp["readback_grep"]["contains"] not in rg_p.stdout:
+                    return f"{vid} [rust-pager]: readback_grep missing expected substring"
+        return None
+
+    if kind == "sequence":
+        env = {**base_env, "VESPER_STATE_DIR": str(r_state)}
+        for idx, step in enumerate(vec["steps"]):
+            if step["action"] == "edit_workspace":
+                (r_ws / step["file"]).write_text(step["content"], encoding="utf-8")
+                continue
+            argv = [str(rust_bin), "exec"]
+            if step.get("allow_retry"):
+                argv.append("--allow-retry")
+            argv.extend(["--", sys.executable, "-B", "-c", step["script"]])
+            rproc = subprocess.run(argv, cwd=str(r_ws), env=env, capture_output=True, text=True, check=False, timeout=15)
+            sexp = step["expect"]
+            r_blocked = (rproc.returncode == 125)
+            if rproc.returncode != sexp["exit_code"] or r_blocked != bool(sexp["retry_blocked"]):
+                return f"{vid} [rust-pager] step[{idx}]: got exit={rproc.returncode} retry_blocked={r_blocked}"
+            if "message_contains" in sexp and sexp["message_contains"] not in (rproc.stderr + rproc.stdout):
+                return f"{vid} [rust-pager] step[{idx}]: missing message {sexp['message_contains']!r}"
+        return None
+
+    if kind == "tamper_readback":
+        env = {**base_env, "VESPER_STATE_DIR": str(r_state)}
+        rproc = subprocess.run(
+            [str(rust_bin), "exec", "--", sys.executable, "-B", "-c", vec["script"]],
+            cwd=str(r_ws), env=env, capture_output=True, check=False, timeout=15,
+        )
+        m_ref = re.search(rb"ref: ([0-9a-f]{64})", rproc.stdout)
+        if m_ref is None:
+            return f"{vid} [rust-pager]: expected folded output with ref"
+        r_pid = m_ref.group(1).decode("ascii")
+        blob_p = r_state / "blobs" / "sha256" / r_pid[:2] / r_pid
+        blob_p.write_bytes(b"TAMPERED_BYTES\n")
+        tproc = subprocess.run([str(rust_bin), "page", r_pid, "--verify"], cwd=str(r_ws), env=env, capture_output=True, text=True, check=False, timeout=15)
+        if tproc.returncode == 0:
+            return f"{vid} [rust-pager]: expected non-zero exit on tampered CAS blob"
+        if exp.get("error_contains", "") not in tproc.stderr:
+            return f"{vid} [rust-pager]: unexpected tamper stderr {tproc.stderr!r}"
+        return None
+
+    if kind == "invalid_page_id":
+        env = {**base_env, "VESPER_STATE_DIR": str(r_state)}
+        iproc = subprocess.run([str(rust_bin), "page", vec["page_id"]], cwd=str(r_ws), env=env, capture_output=True, text=True, check=False, timeout=15)
+        if iproc.returncode == 0:
+            return f"{vid} [rust-pager]: expected non-zero exit on invalid page_id"
+        return None
+
+    return f"{vid} [rust-pager]: unknown kind {kind!r}"
+
+
+def _run_pager_exec_suite(
+    doc: Dict[str, Any],
+    rust_bin: Optional[Path] = None,
+    rust_pager: bool = False,
+) -> Tuple[int, List[str]]:
     pager = _load_mod("vesper_oracle_pager", "02_kernel/output_pager.py")
     failures: List[str] = []
     passed = 0
@@ -328,6 +489,11 @@ def _run_pager_exec_suite(doc: Dict[str, Any]) -> Tuple[int, List[str]]:
                 if res["folded"] != exp["folded"] or res["passthrough_reason"] != exp["passthrough_reason"]:
                     failures.append(f"{vid}: got folded={res['folded']}, reason={res['passthrough_reason']!r}")
                     continue
+                if rust_bin is not None and rust_pager:
+                    r_err = _run_rust_pager_vector(vec, rust_bin, tmp, pager.AGENT_ENV_MARKERS)
+                    if r_err is not None:
+                        failures.append(r_err)
+                        continue
                 passed += 1
                 continue
 
@@ -391,6 +557,11 @@ def _run_pager_exec_suite(doc: Dict[str, Any]) -> Tuple[int, List[str]]:
                         if exp["readback_grep"]["contains"] not in rg_res["content"]:
                             failures.append(f"{vid}: readback_grep missing expected substring")
                             continue
+                if rust_bin is not None and rust_pager:
+                    r_err = _run_rust_pager_vector(vec, rust_bin, tmp, pager.AGENT_ENV_MARKERS, py_sha256=res.get("sha256"))
+                    if r_err is not None:
+                        failures.append(r_err)
+                        continue
                 passed += 1
                 continue
 
@@ -417,6 +588,11 @@ def _run_pager_exec_suite(doc: Dict[str, Any]) -> Tuple[int, List[str]]:
                         step_ok = False
                         break
                 if step_ok:
+                    if rust_bin is not None and rust_pager:
+                        r_err = _run_rust_pager_vector(vec, rust_bin, tmp, pager.AGENT_ENV_MARKERS)
+                        if r_err is not None:
+                            failures.append(r_err)
+                            continue
                     passed += 1
                 continue
 
@@ -434,6 +610,11 @@ def _run_pager_exec_suite(doc: Dict[str, Any]) -> Tuple[int, List[str]]:
                     failures.append(f"{vid}: expected ValueError on tampered page log")
                 except ValueError as exc:
                     if exp.get("error_contains", "") in str(exc):
+                        if rust_bin is not None and rust_pager:
+                            r_err = _run_rust_pager_vector(vec, rust_bin, tmp, pager.AGENT_ENV_MARKERS)
+                            if r_err is not None:
+                                failures.append(r_err)
+                                continue
                         passed += 1
                     else:
                         failures.append(f"{vid}: unexpected error message {exc}")
@@ -444,6 +625,11 @@ def _run_pager_exec_suite(doc: Dict[str, Any]) -> Tuple[int, List[str]]:
                     pager.read_page(vec["page_id"], state_dir=state_dir)
                     failures.append(f"{vid}: expected ValueError on invalid page_id")
                 except ValueError:
+                    if rust_bin is not None and rust_pager:
+                        r_err = _run_rust_pager_vector(vec, rust_bin, tmp, pager.AGENT_ENV_MARKERS)
+                        if r_err is not None:
+                            failures.append(r_err)
+                            continue
                     passed += 1
                 continue
 
@@ -1080,7 +1266,13 @@ def _run_ablate_scoring_suite(doc: Dict[str, Any]) -> Tuple[int, List[str]]:
     return passed, failures
 
 
-def run_all_suites(*, rust_bin: Optional[Path] = None) -> Dict[str, Any]:
+def run_all_suites(
+    *,
+    rust_bin: Optional[Path] = None,
+    strict_rust_decisions: bool = True,
+    rust_pager: bool = False,
+) -> Dict[str, Any]:
+    _ = strict_rust_decisions
     suites_summary: Dict[str, Any] = {}
     all_failures: List[str] = []
     total_vectors = 0
@@ -1100,7 +1292,7 @@ def run_all_suites(*, rust_bin: Optional[Path] = None) -> Dict[str, Any]:
         if fname == "hook_guard_vectors.json":
             p, fails = _run_hook_guard_suite(doc, rust_bin)
         elif fname == "pager_exec_vectors.json":
-            p, fails = _run_pager_exec_suite(doc)
+            p, fails = _run_pager_exec_suite(doc, rust_bin=rust_bin, rust_pager=rust_pager)
         elif fname == "policy_ir_vectors.json":
             p, fails = _run_policy_ir_suite(doc)
         elif fname == "cockpit_http_vectors.json":
@@ -1124,6 +1316,8 @@ def run_all_suites(*, rust_bin: Optional[Path] = None) -> Dict[str, Any]:
         "total_vectors": total_vectors,
         "total_passed": total_passed,
         "rust_bin": str(rust_bin) if rust_bin else None,
+        "strict_rust_decisions": bool(strict_rust_decisions) if rust_bin else False,
+        "rust_pager": bool(rust_pager) if rust_bin else False,
         "suites": suites_summary,
         "failures": all_failures,
     }
@@ -1131,11 +1325,17 @@ def run_all_suites(*, rust_bin: Optional[Path] = None) -> Dict[str, Any]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run VesperOS black-box conformance vector suites against Python Oracle.")
-    parser.add_argument("--rust-bin", type=Path, default=None, help="Optional compiled Rust vesper binary for differential hook verification.")
+    parser.add_argument("--rust-bin", type=Path, default=None, help="Optional compiled Rust vesper binary for differential verification.")
+    parser.add_argument("--strict-rust-decisions", action="store_true", help="Enforce 100%% strict Rust hook decision parity across all 68 hook vectors.")
+    parser.add_argument("--rust-pager", action="store_true", help="Also run all 22 pager/exec vectors against the compiled Rust vesper binary.")
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
     args = parser.parse_args(argv)
 
-    report = run_all_suites(rust_bin=args.rust_bin.resolve() if args.rust_bin else None)
+    report = run_all_suites(
+        rust_bin=args.rust_bin.resolve() if args.rust_bin else None,
+        strict_rust_decisions=True,
+        rust_pager=bool(args.rust_pager),
+    )
     if args.json:
         print(json.dumps(report, indent=2))
     else:

@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-__version__ = "0.0.10"
+__version__ = "0.0.11"
 
 CORE_6_TABLES: Tuple[str, ...] = ("events", "contracts", "facts", "atoms", "races", "attention_ledger")
 _LEGACY_EVOLVE_JSON_ACTIONS = frozenset({"verify-receipt", "check-diff", "breaker-status", "breaker-record"})
@@ -1642,6 +1642,369 @@ def cmd_page(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     return 0
 
 
+def _discover_rust_vesper_bin() -> Optional[Path]:
+    env_bin = os.environ.get("VESPER_RUST_BIN", "").strip()
+    if env_bin:
+        if env_bin.lower() in ("0", "none", "disable", "disabled"):
+            return None
+        cand = Path(env_bin).expanduser()
+        if cand.is_file() and not cand.is_symlink() and os.access(str(cand), os.X_OK):
+            return cand.resolve()
+        return None
+    cand = REPO_ROOT / "target" / "release" / "vesper"
+    if cand.is_file() and not cand.is_symlink() and os.access(str(cand), os.X_OK):
+        return cand.resolve()
+    return None
+
+
+def _scrub_card_path(raw: str) -> str:
+    out = str(raw)
+    for prefix, rep in (("/Users/", "/Users/<user>"), ("/Volumes/", "/Volumes/<vol>"), ("/home/", "/home/<user>")):
+        out = re.sub(re.escape(prefix) + r"[^/\'\":;,)]+", rep, out)
+    return out
+
+
+def _xml_esc_ascii(text: str) -> str:
+    table = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;"}
+    return "".join(table.get(ch, ch if (32 <= ord(ch) < 127) else "?") for ch in str(text))
+
+
+def _net_saved_breakdown_py(uncached: int, cached: int, recall: int, penalty: int) -> Dict[str, int]:
+    gross = int(uncached) + int(cached)
+    wt = 10 * int(uncached) + int(cached)
+    sign = 1 if wt > 0 else (-1 if wt < 0 else 0)
+    adjusted = int((abs(wt) + 5) // 10) * sign
+    net = adjusted - int(recall) - int(penalty)
+    return {
+        "uncached_saved_tokens": int(uncached),
+        "cached_read_saved_tokens": int(cached),
+        "gross_raw_saved_tokens": gross,
+        "cache_adjusted_saved_tokens": adjusted,
+        "recall_spent_tokens": int(recall),
+        "retry_penalty_tokens": int(penalty),
+        "net_honest_tokens": net,
+    }
+
+
+def _compute_python_card_report(sdir: Path) -> Dict[str, Any]:
+    gross_raw = gross_folded = total_pages = ez_pages = enz_pages = readbacks = verified = hazards = retries = 0
+    unc_tok = cac_tok = rec_tok = pen_tok = 0
+    latencies_us: List[int] = []
+    has_events = False
+
+    db_p = sdir / "state.sqlite"
+    if db_p.is_file() and not db_p.is_symlink():
+        try:
+            conn = sqlite3.connect(str(db_p))
+            try:
+                row = conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN exit_code = 0 THEN 1 ELSE 0 END), 0), "
+                    "COALESCE(SUM(CASE WHEN exit_code != 0 THEN 1 ELSE 0 END), 0), "
+                    "COALESCE(SUM(raw_bytes), 0), COALESCE(SUM(folded_bytes), 0), COALESCE(SUM(readback_count), 0) FROM pages"
+                ).fetchone()
+                if row and int(row[0]) > 0:
+                    has_events = True
+                    total_pages += int(row[0])
+                    ez_pages += int(row[1])
+                    enz_pages += int(row[2])
+                    gross_raw += int(row[3])
+                    gross_folded += int(row[4])
+                    readbacks += int(row[5])
+                for (dg,) in conn.execute("SELECT blob_sha256 FROM pages LIMIT 512").fetchall():
+                    if isinstance(dg, str) and len(dg) == 64:
+                        bp = sdir / "blobs" / "sha256" / dg[:2] / dg
+                        if bp.is_file() and not bp.is_symlink() and hashlib.sha256(bp.read_bytes()).hexdigest() == dg:
+                            verified += 1
+                srow = conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(uncached_tokens_saved), 0), COALESCE(SUM(cached_tokens_saved), 0), "
+                    "COALESCE(SUM(recall_tokens_spent), 0), COALESCE(SUM(retry_penalty_tokens), 0) FROM ledger_savings"
+                ).fetchone()
+                if srow and int(srow[0]) > 0:
+                    has_events = True
+                    unc_tok += int(srow[1])
+                    cac_tok += int(srow[2])
+                    rec_tok += int(srow[3])
+                    pen_tok += int(srow[4])
+                try:
+                    hazards += int(conn.execute("SELECT COUNT(*) FROM events_index WHERE kind LIKE 'guard.%'").fetchone()[0])
+                    retries += int(conn.execute("SELECT COUNT(*) FROM events_index WHERE kind = 'retry.circuit_breaker'").fetchone()[0])
+                    for (lus,) in conn.execute("SELECT latency_us FROM hook_metrics ORDER BY ts_ms DESC LIMIT 256").fetchall():
+                        if isinstance(lus, int) and lus >= 0:
+                            latencies_us.append(lus)
+                except sqlite3.Error:
+                    pass
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+
+    ev_p = sdir / "events.jsonl"
+    if ev_p.is_file() and not ev_p.is_symlink():
+        ev_haz = ev_ret = 0
+        for raw_ln in ev_p.read_bytes().splitlines():
+            if not raw_ln.strip():
+                continue
+            try:
+                ev = json.loads(raw_ln.decode("utf-8"))
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            has_events = True
+            k = str(ev.get("kind") or "")
+            if k.startswith("guard.") and k != "guard.allow":
+                ev_haz += 1
+            elif k == "retry.circuit_breaker":
+                ev_ret += 1
+            pl = ev.get("payload")
+            if isinstance(pl, dict) and isinstance(pl.get("latency_us"), int) and pl["latency_us"] >= 0:
+                latencies_us.append(int(pl["latency_us"]))
+        hazards = max(hazards, ev_haz)
+        retries = max(retries, ev_ret)
+
+    lg_p = sdir / "ledger.jsonl"
+    if lg_p.is_file() and not lg_p.is_symlink():
+        for raw_ln in lg_p.read_bytes().splitlines():
+            if not raw_ln.strip():
+                continue
+            try:
+                rec = json.loads(raw_ln.decode("utf-8"))
+            except ValueError:
+                continue
+            if not isinstance(rec, dict) or bool(rec.get("is_drill", False)):
+                continue
+            k = str(rec.get("kind") or "")
+            if not k:
+                continue
+            has_events = True
+            pl = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+            if k == "output_fold":
+                rb = int(pl.get("raw_bytes") or 0)
+                fb = int(pl.get("returned_bytes") or 0)
+                ec = int(pl.get("exit_code") or 0)
+                pid = str(pl.get("page_id") or "")
+                total_pages += 1
+                if ec == 0:
+                    ez_pages += 1
+                else:
+                    enz_pages += 1
+                gross_raw += max(0, rb)
+                gross_folded += max(0, fb)
+                unc_tok += int(round(max(0, rb - fb) / 4.0))
+                mp, lp = sdir / "pages" / f"{pid}.json", sdir / "pages" / f"{pid}.log"
+                if pid and mp.is_file() and lp.is_file() and not mp.is_symlink() and not lp.is_symlink():
+                    try:
+                        mdoc = json.loads(mp.read_text(encoding="utf-8"))
+                        if hashlib.sha256(lp.read_bytes()).hexdigest() == str(mdoc.get("sha256") or ""):
+                            verified += 1
+                    except (OSError, ValueError):
+                        pass
+            elif k == "page_read":
+                readbacks += 1
+                rec_tok += max(1, int(round(int(pl.get("returned_bytes") or 256) / 4.0)))
+            elif k == "guard_block":
+                hazards += 1
+            elif k == "retry_trip":
+                retries += 1
+
+    if hazards > 0 or retries > 0 or latencies_us:
+        has_events = True
+    savings = _net_saved_breakdown_py(unc_tok, cac_tok, rec_tok, pen_tok)
+    cache_adj = savings["gross_raw_saved_tokens"] - savings["cache_adjusted_saved_tokens"]
+    gross_saved_b = max(0, gross_raw - gross_folded)
+    ver_clamped = min(verified, total_pages)
+    cov_pct = round((ver_clamped / float(total_pages)) * 100.0, 1) if total_pages > 0 else 0.0
+    latencies_us.sort()
+    med_ms = round(latencies_us[len(latencies_us) // 2] / 1000.0, 2) if latencies_us else None
+    hint = (
+        "No recorded events in ledger yet. Run 'vesper exec -- <cmd>' or 'vesper up' to start measuring."
+        if not has_events
+        else None
+    )
+    return {
+        "version": __version__,
+        "state_dir": _scrub_card_path(str(sdir)),
+        "has_events": has_events,
+        "gross_raw_bytes": gross_raw,
+        "gross_folded_bytes": gross_folded,
+        "gross_saved_bytes": gross_saved_b,
+        "cache_discount_adjustment_tokens": cache_adj,
+        "savings": savings,
+        "lossless_recall": {
+            "total_pages": total_pages,
+            "verified_blobs": ver_clamped,
+            "exit_zero_pages": ez_pages,
+            "exit_nonzero_pages": enz_pages,
+            "readback_count": readbacks,
+            "coverage_pct": cov_pct,
+        },
+        "hazards_blocked": hazards,
+        "retry_loops_broken": retries,
+        "median_hook_latency_ms": med_ms,
+        "empty_ledger_hint": hint,
+    }
+
+
+def _render_python_card_ascii(rep: Mapping[str, Any]) -> str:
+    sv, lr = rep["savings"], rep["lossless_recall"]
+    lat = f"{rep['median_hook_latency_ms']:.2f} ms" if rep["median_hook_latency_ms"] is not None else "N/A (0 samples)"
+    cov = f"{lr['verified_blobs']}/{lr['total_pages']} CAS blobs ({lr['coverage_pct']:.1f}%, exit0={lr['exit_zero_pages']}, exit!=0={lr['exit_nonzero_pages']})"
+    out = (
+        "+--------------------------------------------------------------------------+\n"
+        f"| VesperOS v{rep['version']:<10} // CACHE-HONEST TACTICAL SAVINGS CARD               |\n"
+        "+--------------------------------------------------------------------------+\n"
+        f"| Gross Folded Bytes/Tokens      : {rep['gross_saved_bytes']:>12} B / {sv['gross_raw_saved_tokens']:>10} tok         |\n"
+        f"| Cache-Discount Adj (0.10x)     : {-rep['cache_discount_adjustment_tokens']:>12} tok                        |\n"
+        f"| Recall Spend Deducted          : {-sv['recall_spent_tokens']:>12} tok                        |\n"
+        f"| 60s Retry Penalty Deducted     : {-sv['retry_penalty_tokens']:>12} tok                        |\n"
+        f"| NET HONEST TOKENS SAVED        : {sv['net_honest_tokens']:>12} tok-eq                     |\n"
+        "+--------------------------------------------------------------------------+\n"
+        f"| Lossless Recall Coverage       : {cov:<39} |\n"
+        f"| Hazards Blocked                : {str(rep['hazards_blocked']):<39} |\n"
+        f"| Retry Loops Broken (exit 125)  : {str(rep['retry_loops_broken']):<39} |\n"
+        f"| Median Hook Latency            : {lat:<39} |\n"
+        "+--------------------------------------------------------------------------+"
+    )
+    return f"{out}\n{rep['empty_ledger_hint']}" if rep.get("empty_ledger_hint") else out
+
+
+def _render_python_card_svg(rep: Mapping[str, Any]) -> str:
+    sv, lr = rep["savings"], rep["lossless_recall"]
+    status_txt = "LEDGER ACTIVE" if rep["has_events"] else "0-EVENT BASELINE"
+    scol = "#10B981" if rep["has_events"] else "#F59E0B"
+    ncol = "#10B981" if sv["net_honest_tokens"] >= 0 else "#F59E0B"
+    lat = f"{rep['median_hook_latency_ms']:.2f} ms" if rep["median_hook_latency_ms"] is not None else "N/A (0 samples)"
+    cov = f"{lr['verified_blobs']}/{lr['total_pages']} verified ({lr['coverage_pct']:.1f}%)"
+    cov_sub = f"exit 0: {lr['exit_zero_pages']} | exit != 0: {lr['exit_nonzero_pages']} | recalls: {lr['readback_count']}"
+    footer = rep.get("empty_ledger_hint") or "Honest accounting: 1.0x uncached + 0.10x cache-read replay - page recall - 60s retry penalty."
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="760" height="360" viewBox="0 0 760 360" role="img" aria-label="VesperOS Tactical Savings Card">\n'
+        "  <style>\n"
+        "    .mono { font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }\n"
+        "    .lbl { fill: #94A3B8; font-size: 12px; }\n"
+        "    .val { fill: #F8FAFC; font-size: 13px; font-weight: 600; }\n"
+        "    .sub { fill: #64748B; font-size: 11px; }\n"
+        "  </style>\n"
+        '  <rect x="0" y="0" width="760" height="360" fill="#0B0F14"/>\n'
+        '  <rect x="16" y="16" width="728" height="328" rx="4" fill="#111821" stroke="#1E293B" stroke-width="1"/>\n'
+        f'  <rect x="16" y="16" width="728" height="3" fill="{scol}"/>\n'
+        f'  <text x="36" y="48" class="mono" fill="#E2E8F0" font-size="14" font-weight="700">VESPEROS v{_xml_esc_ascii(rep["version"])} // CACHE-HONEST TACTICAL LEDGER</text>\n'
+        f'  <rect x="592" y="32" width="132" height="22" rx="2" fill="#0B0F14" stroke="{scol}" stroke-width="1"/>\n'
+        f'  <text x="658" y="47" text-anchor="middle" class="mono" fill="{scol}" font-size="11" font-weight="700">{status_txt}</text>\n'
+        '  <line x1="36" y1="66" x2="724" y2="66" stroke="#1E293B" stroke-width="1"/>\n'
+        '  <text x="36" y="92" class="mono lbl">NET HONEST TOKENS SAVED</text>\n'
+        f'  <text x="36" y="132" class="mono" fill="{ncol}" font-size="34" font-weight="700">{sv["net_honest_tokens"]} tok-eq</text>\n'
+        '  <rect x="36" y="152" width="340" height="144" rx="3" fill="#0B0F14" stroke="#1E293B" stroke-width="1"/>\n'
+        '  <text x="52" y="178" class="mono lbl">Gross Folded Bytes / Tokens</text>\n'
+        f'  <text x="360" y="178" text-anchor="end" class="mono val">{rep["gross_saved_bytes"]} B / {sv["gross_raw_saved_tokens"]} tok</text>\n'
+        '  <text x="52" y="208" class="mono lbl">Cache-Discount Adj (0.10x replay)</text>\n'
+        f'  <text x="360" y="208" text-anchor="end" class="mono" fill="#F59E0B" font-size="13">-{rep["cache_discount_adjustment_tokens"]} tok</text>\n'
+        '  <text x="52" y="238" class="mono lbl">Recall Spend Deducted</text>\n'
+        f'  <text x="360" y="238" text-anchor="end" class="mono" fill="#F59E0B" font-size="13">-{sv["recall_spent_tokens"]} tok</text>\n'
+        '  <text x="52" y="268" class="mono lbl">60s Retry Penalty Deducted</text>\n'
+        f'  <text x="360" y="268" text-anchor="end" class="mono" fill="#F59E0B" font-size="13">-{sv["retry_penalty_tokens"]} tok</text>\n'
+        '  <rect x="392" y="80" width="332" height="216" rx="3" fill="#0B0F14" stroke="#1E293B" stroke-width="1"/>\n'
+        '  <text x="408" y="108" class="mono lbl">Lossless Recall Coverage (CAS SHA-256)</text>\n'
+        f'  <text x="708" y="108" text-anchor="end" class="mono val">{_xml_esc_ascii(cov)}</text>\n'
+        f'  <text x="408" y="126" class="mono sub">{_xml_esc_ascii(cov_sub)}</text>\n'
+        '  <line x1="408" y1="140" x2="708" y2="140" stroke="#1E293B" stroke-width="1"/>\n'
+        '  <text x="408" y="168" class="mono lbl">Hazards Blocked (G1-G8)</text>\n'
+        f'  <text x="708" y="168" text-anchor="end" class="mono val">{rep["hazards_blocked"]}</text>\n'
+        '  <text x="408" y="206" class="mono lbl">Retry Loops Broken (exit 125)</text>\n'
+        f'  <text x="708" y="206" text-anchor="end" class="mono val">{rep["retry_loops_broken"]}</text>\n'
+        '  <text x="408" y="244" class="mono lbl">Median Hook Latency</text>\n'
+        f'  <text x="708" y="244" text-anchor="end" class="mono val">{_xml_esc_ascii(lat)}</text>\n'
+        f'  <text x="36" y="324" class="mono sub">{_xml_esc_ascii(footer)}</text>\n'
+        "</svg>\n"
+    )
+
+
+def cmd_card(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    spine = _load_repo_module("ledger_spine")
+    sdir = spine.resolve_state_dir(_resolve_m1_state_dir(args))
+    rbin = _discover_rust_vesper_bin()
+    if rbin is not None:
+        cmd = [str(rbin), "card"]
+        if args.svg is not None:
+            cmd.extend(["--svg", str(args.svg)])
+        if as_json:
+            cmd.append("--json")
+        proc = subprocess.run(cmd, env={**os.environ, "VESPER_STATE_DIR": str(sdir)}, capture_output=True, text=True, check=False)
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+            sys.stdout.flush()
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+            sys.stderr.flush()
+        return int(proc.returncode)
+    rep = _compute_python_card_report(sdir)
+    if args.svg is not None:
+        spine.atomic_write_bytes(args.svg, _render_python_card_svg(rep).encode("ascii"), mode=0o600)
+    _emit_output(rep, as_json=as_json, plain_text=_render_python_card_ascii(rep))
+    return 0
+
+
+def cmd_search(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    spine = _load_repo_module("ledger_spine")
+    sdir = spine.resolve_state_dir(_resolve_m1_state_dir(args))
+    rbin = _discover_rust_vesper_bin()
+    if rbin is not None:
+        cmd = [str(rbin), "search", args.query, "--limit", str(args.limit)]
+        if args.ref_id:
+            cmd.extend(["--ref", args.ref_id])
+        if as_json:
+            cmd.append("--json")
+        proc = subprocess.run(cmd, env={**os.environ, "VESPER_STATE_DIR": str(sdir)}, capture_output=True, text=True, check=False)
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+            sys.stdout.flush()
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+            sys.stderr.flush()
+        return int(proc.returncode)
+    t0 = time.perf_counter()
+    db_p = sdir / "state.sqlite"
+    hits: List[Dict[str, Any]] = []
+    q_trim = str(args.query or "").strip()
+    if q_trim and args.limit > 0 and db_p.is_file() and not db_p.is_symlink():
+        toks = [t for t in re.split(r"[^A-Za-z0-9_]+", q_trim) if t]
+        conn = sqlite3.connect(str(db_p))
+        try:
+            fk = max(32, int(args.limit) * 4)
+            p_ids: List[str] = []
+            t_ids: List[str] = []
+            if toks:
+                pq = " OR ".join('"' + t.replace('"', '""') + '"' for t in toks)
+                sql_p = "SELECT chunk_id FROM chunks_fts_porter WHERE chunks_fts_porter MATCH ?" + (" AND source_ref = ?" if args.ref_id else "") + " ORDER BY rank LIMIT ?"
+                p_ids = [r[0] for r in conn.execute(sql_p, (pq, args.ref_id, fk) if args.ref_id else (pq, fk)).fetchall()]
+            if len(q_trim) >= 3:
+                tq = '"' + q_trim.replace('"', '""') + '"'
+                sql_t = "SELECT chunk_id FROM chunks_fts_trigram WHERE chunks_fts_trigram MATCH ?" + (" AND source_ref = ?" if args.ref_id else "") + " ORDER BY rank LIMIT ?"
+                t_ids = [r[0] for r in conn.execute(sql_t, (tq, args.ref_id, fk) if args.ref_id else (tq, fk)).fetchall()]
+            fused: Dict[str, List[Any]] = {}
+            for idx, cid in enumerate(p_ids, start=1):
+                e = fused.setdefault(cid, [0.0, None, None])
+                if e[1] is None:
+                    e[1] = idx
+                    e[0] += 1.0 / (60.0 + idx)
+            for idx, cid in enumerate(t_ids, start=1):
+                e = fused.setdefault(cid, [0.0, None, None])
+                if e[2] is None:
+                    e[2] = idx
+                    e[0] += 1.0 / (60.0 + idx)
+            for cid, (sc, pr, tr) in sorted(fused.items(), key=lambda kv: (-kv[1][0], kv[0]))[: int(args.limit)]:
+                mrow = conn.execute("SELECT source_ref, line_start, line_end, body FROM chunks_meta WHERE chunk_id = ?", (cid,)).fetchone()
+                if mrow:
+                    snip = next((ln.strip() for ln in str(mrow[3]).splitlines() if ln.strip()), "")[:140]
+                    hits.append({"chunk_id": cid, "ref_id": mrow[0], "line_start": int(mrow[1]), "line_end": int(mrow[2]), "rrf_score": sc, "porter_rank": pr, "trigram_rank": tr, "snippet": snip})
+        finally:
+            conn.close()
+    q_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    plain = "\n".join(f"{h['ref_id']} L{h['line_start']}-L{h['line_end']} [rrf={h['rrf_score']:.4f}] {h['snippet']}" for h in hits) if hits else f'0 matches for "{q_trim}"'
+    _emit_output({"ok": True, "query": q_trim, "ref": args.ref_id, "count": len(hits), "query_elapsed_ms": q_ms, "hits": hits}, as_json=as_json, plain_text=plain)
+    return 0
+
+
 def cmd_slim(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     slim_mod, sdir, act = _load_repo_module("memory_slimmer"), _resolve_m1_state_dir(args), args.slim_action
     if act == "skills":
@@ -1819,6 +2182,14 @@ def build_parser() -> argparse.ArgumentParser:
     pm.add_argument("--grep", type=str, default=None, help="Case-insensitive regex (or literal fallback) filter with line numbers.")
     pm.add_argument("--raw", action="store_true", default=False, help="Emit raw page text bounded by --max-bytes.")
     p_page.add_argument("--max-bytes", type=int, default=16384, help="Maximum UTF-8 bytes to emit (0 for unbounded; default: 16384).")
+
+    p_card = _add_sub(sub, "card", "Print cache-honest tactical token savings badge or write a 0600 dark industrial SVG card.", aliases=("gain",))
+    p_card.add_argument("--svg", type=Path, default=None, help="Write an atomic 0600 pure-ASCII self-contained dark industrial SVG badge to this path.")
+
+    p_srch = _add_sub(sub, "search", "Run Dual-FTS5 (porter + trigram) Reciprocal Rank Fusion recall search across folded output pages.")
+    p_srch.add_argument("query", type=str, help="Search query string.")
+    p_srch.add_argument("--ref", dest="ref_id", type=str, default=None, help="Optional 64-hex SHA-256 page reference filter.")
+    p_srch.add_argument("--limit", type=int, default=10, help="Maximum number of ranked chunks to return (default: 10).")
 
     _add_sub(sub, "status", "Report 5-layer module readiness, brain.db 6-table counts, active undo snapshots, kill_all state, and privacy_lint result.")
 
@@ -2228,7 +2599,7 @@ def format_help_all() -> str:
         "VesperOS Full Command Reference (Porcelain + Plumbing)\n"
         "======================================================\n\n"
         "1. Onboarding, Cockpit & Output Paging:\n"
-        "   up, down, ui, exec (alias: run), page\n\n"
+        "   up, down, card (alias: gain), ui, exec (alias: run), page, search\n\n"
         "2. Context X-Ray & Lossless Slimming:\n"
         "   xray, slim (memory | skills | rules | undo | status)\n\n"
         "3. Self-Evolution Loop & Zero-Key Multi-Model Council:\n"
@@ -2264,7 +2635,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     as_json = bool(getattr(args, "root_as_json", False) or getattr(args, "sub_as_json", False) or getattr(args, "leaf_as_json", False))
     explicit_state_dir = getattr(args, "leaf_state_dir", None) or getattr(args, "sub_state_dir", None) or getattr(args, "root_state_dir", None)
     dispatch = {
-        "up": cmd_up, "down": cmd_down, "ui": cmd_ui, "exec": cmd_exec, "run": cmd_exec, "page": cmd_page,
+        "up": cmd_up, "down": cmd_down, "card": cmd_card, "gain": cmd_card, "ui": cmd_ui,
+        "exec": cmd_exec, "run": cmd_exec, "page": cmd_page, "search": cmd_search,
         "status": cmd_status, "init-db": cmd_init_db, "index-atoms": cmd_index_atoms, "intent": cmd_intent,
         "undo": cmd_undo, "arbitrate": cmd_arbitrate, "heal": cmd_arbitrate, "nightwatch-demo": cmd_nightwatch_demo,
         "doctor": cmd_doctor, "privacy-lint": cmd_privacy_lint, "triage": cmd_triage, "compile-rules": cmd_compile_rules,
