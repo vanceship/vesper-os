@@ -30,6 +30,7 @@ PACKAGE_DIRS: Tuple[str, ...] = (
     "05_engines",
     "06_playbooks",
     "07_context",
+    "08_evolve",
 )
 PACKAGE_ROOT_FILES: Tuple[str, ...] = (
     "vesper.py",

@@ -154,6 +154,7 @@ def summarize_ledger(state_dir: Union[str, Path]) -> Dict[str, Any]:
 
     real_events = drill_events = malformed = fold_count = 0
     total_raw = total_ret = readbacks = guard_blocks = retry_trips = 0
+    ruminate_cnt = ablate_cnt = principles_pass = council_reviews = hetero_verified = 0
     unique_pages: Set[str] = set()
     folded_pages: Set[str] = set()
     by_real: Dict[str, int] = {}
@@ -200,6 +201,17 @@ def summarize_ledger(state_dir: Union[str, Path]) -> Dict[str, Any]:
                     guard_blocks += 1
                 elif kind == "retry_trip":
                     retry_trips += 1
+                elif kind == "evolve_ruminate":
+                    ruminate_cnt += 1
+                elif kind == "evolve_ablate":
+                    ablate_cnt += 1
+                elif kind == "evolve_principles":
+                    if pl.get("ok") is True:
+                        principles_pass += 1
+                elif kind == "council_review":
+                    council_reviews += 1
+                    if pl.get("heterogeneous_verified") is True:
+                        hetero_verified += 1
 
     return {
         "ok": True,
@@ -217,6 +229,11 @@ def summarize_ledger(state_dir: Union[str, Path]) -> Dict[str, Any]:
         "page_readback_ratio": round(len(unique_pages & folded_pages) / fold_count, 4) if fold_count else 0.0,
         "guard_block_count": guard_blocks,
         "retry_trip_count": retry_trips,
+        "ruminate_count": ruminate_cnt,
+        "ablate_count": ablate_cnt,
+        "principles_pass_count": principles_pass,
+        "council_review_count": council_reviews,
+        "heterogeneous_verified_count": hetero_verified,
         "by_kind_real": by_real,
         "by_kind_drill": by_drill,
     }
