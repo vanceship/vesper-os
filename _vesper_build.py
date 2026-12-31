@@ -16,7 +16,7 @@ import zipfile
 
 PROJECT_NAME = "vesper-os"
 DIST_NAME = "vesper_os"
-VERSION = "2.1.0"
+VERSION = "3.0.0"
 TAG = "py3-none-any"
 DIST_INFO_DIR = f"{DIST_NAME}-{VERSION}.dist-info"
 WHEEL_FILENAME = f"{DIST_NAME}-{VERSION}-{TAG}.whl"

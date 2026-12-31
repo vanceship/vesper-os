@@ -33,7 +33,7 @@ class TestStdlibPackaging(unittest.TestCase):
         self.assertIn('build-backend = "_vesper_build"', pyproject)
         self.assertIn('backend-path = ["."]', pyproject)
         self.assertIn('name = "vesper-os"', pyproject)
-        self.assertIn('version = "2.1.0"', pyproject)
+        self.assertIn('version = "3.0.0"', pyproject)
         self.assertIn("dependencies = []", pyproject)
         self.assertIn('vesper = "vesper_os.vesper:main"', pyproject)
 
@@ -192,7 +192,7 @@ class TestStdlibPackaging(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(ver_proc.returncode, 0, msg=ver_proc.stderr)
-            self.assertEqual(ver_proc.stdout.strip(), "vesper 2.1.0")
+            self.assertEqual(ver_proc.stdout.strip(), "vesper 3.0.0")
 
             doc_proc = subprocess.run(
                 [str(vesper_bin), "doctor", "--json"],

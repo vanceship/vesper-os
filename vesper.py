@@ -20,7 +20,7 @@ from types import ModuleType
 from typing import Any, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent
-__version__ = "2.1.0"
+__version__ = "3.0.0"
 
 _HANDLERS_ALIAS = "vesper_cli_handlers"
 _HANDLERS_MOD: Optional[ModuleType] = None
@@ -145,7 +145,7 @@ def render_welcome_card(cwd: Optional[Path] = None) -> str:
         "  2. vesper exec -- <cmd>     Page out giant test/build logs & break retry loops",
         "  3. vesper xray --share      Print full 3-ledger context tax receipt (or --svg)",
         "",
-        "Slim & evolve: vesper slim memory|skills|rules | vesper evolve ruminate|ablate|principles | council",
+        "Slim & evolve: vesper ui | slim memory|skills|rules | evolve ruminate|ablate|principles | council",
         "Zero files modified by this status check.",
         "Run 'vesper --help' for the 7 core workflows, or 'vesper --help-all' for all commands.",
     ]
@@ -164,18 +164,18 @@ def render_porcelain_help() -> str:
             "Core Porcelain Workflows:",
             "  1. up / down      vesper up [--activate --preset recommended] | vesper down",
             "                    Run 5s context check + 2 live safety & log-folding drills.",
-            "  2. exec / page    vesper exec -- <cmd> | vesper run -- <cmd> | vesper page <id>",
+            "  2. ui             vesper ui [--port 0] [--no-open] [--idle-timeout 1800] [--export-html PATH]",
+            "                    Open the 127.0.0.1 5-lock read-only cockpit or export offline HTML.",
+            "  3. exec / page    vesper exec -- <cmd> | vesper run -- <cmd> | vesper page <id>",
             "                    Page out giant build/test logs losslessly & break retry loops.",
-            "  3. xray           vesper xray [path] --share --svg card.svg",
-            "                    Zero-write 3-ledger context tax receipt & share-safe SVG card.",
-            "  4. slim           vesper slim memory MEMORY.md --plan | skills <dir> | rules --spec <json>",
-            "                    Lossless memory offload, skill DMI, 4-client rules & conflict-safe undo.",
-            "  5. guardrails     vesper activate --preset recommended | vesper doctor | vesper audit",
-            "                    Arm PATH shims, inspect live protection status, and verify integrity.",
-            "  6. rules / evolve vesper rules scan|compile|gate | vesper evolve ruminate|ablate|principles|init",
-            "                    Compile mechanical rules, mine friction, run blind A/B ablation & trade-off gates.",
-            "  7. council / undo vesper council models|ask|review | vesper harden --level immutable | vesper undo",
-            "                    Zero-key anti-recursion multi-model review, OS file hardening & instant rollback.",
+            "  4. xray / slim    vesper xray [path] --share --svg card.svg | vesper slim memory MEMORY.md --plan",
+            "                    Zero-write 3-ledger context tax receipt, lossless offload & undo.",
+            "  5. evolve / rules vesper evolve ruminate|ablate|principles|init | vesper rules scan|compile|gate",
+            "                    Mine friction, run blind A/B ablation, enforce trade-offs & compile rules.",
+            "  6. council        vesper council models|ask|review",
+            "                    Zero-key anti-recursion multi-model ask and heterogeneous diff review.",
+            "  7. doctor / undo  vesper activate --preset recommended | vesper doctor | vesper harden | vesper undo",
+            "                    Arm PATH shims, audit live coverage, harden files & instant rollback.",
             "",
             "Options:",
             "  -h, --help        Show this 7-workflow porcelain help and exit",

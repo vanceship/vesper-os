@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-__version__ = "2.1.0"
+__version__ = "3.0.0"
 
 CORE_6_TABLES: Tuple[str, ...] = ("events", "contracts", "facts", "atoms", "races", "attention_ledger")
 _LEGACY_EVOLVE_JSON_ACTIONS = frozenset({"verify-receipt", "check-diff", "breaker-status", "breaker-record"})
@@ -61,6 +61,7 @@ _MODULE_REGISTRY: Dict[str, Tuple[str, str]] = {
     "intent_compiler": ("vesper_intent_compiler", "04_cockpit/intent_compiler.py"),
     "decision_card": ("vesper_decision_card", "04_cockpit/decision_card.py"),
     "cockpit_ui": ("vesper_cockpit_ui", "04_cockpit/cockpit_ui.py"),
+    "cockpit_server": ("vesper_cockpit_server", "04_cockpit/cockpit_server.py"),
     "knowledge_graph": ("vesper_knowledge_graph", "05_engines/knowledge_graph.py"),
     "nightwatch_racer": ("vesper_nightwatch_racer", "05_engines/nightwatch_racer.py"),
     "jit_crystallizer": ("vesper_jit_crystallizer", "05_engines/jit_crystallizer.py"),
@@ -74,8 +75,8 @@ _MODULE_REGISTRY: Dict[str, Tuple[str, str]] = {
 }
 
 LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
-    ("L1_cockpit", "Cockpit (Experimental)", (
-        "04_cockpit/intent_compiler.py", "04_cockpit/decision_card.py", "04_cockpit/cockpit_ui.py",
+    ("L1_cockpit", "Cockpit (Read-Only Local UI & Prototypes)", (
+        "04_cockpit/cockpit_server.py", "04_cockpit/intent_compiler.py", "04_cockpit/decision_card.py", "04_cockpit/cockpit_ui.py",
     )),
     ("L2_isolated_lanes", "Isolated Lanes & Engines (Experimental)", (
         "05_engines/knowledge_graph.py", "05_engines/nightwatch_racer.py", "05_engines/jit_crystallizer.py",
@@ -1618,6 +1619,17 @@ def cmd_down(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     return 0
 
 
+def cmd_ui(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    raw_sd = getattr(args, "leaf_state_dir", None) or getattr(args, "sub_state_dir", None) or getattr(args, "root_state_dir", None)
+    res = _load_repo_module("cockpit_server").run_cockpit_ui(
+        port=args.port, no_open=bool(args.no_open), idle_timeout=args.idle_timeout,
+        export_html=args.export_html, workspace=args.workspace, state_dir=raw_sd, as_json=as_json,
+    )
+    plain = f"VesperOS Cockpit HTML exported: {res['export_path']} ({res['bytes']} B)" if res.get("mode") == "export_html" else f"VesperOS Cockpit stopped ({res['shutdown_reason']}) on 127.0.0.1:{res['port']}."
+    _emit_output(res, as_json=as_json, plain_text=plain)
+    return 0
+
+
 def cmd_exec(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     cmd_tokens = list(args.command or [])
     if cmd_tokens and cmd_tokens[0] == "--":
@@ -2223,6 +2235,13 @@ def build_parser() -> argparse.ArgumentParser:
     sumg.add_argument("--latest", action="store_true", default=False, help="Undo the latest applied slim transaction (default when --tx is omitted).")
     p_su.add_argument("--force", action="store_true", default=False, help="Force restore even if touched files were modified after --apply.")
     _add_sub(ssub, "status", "Inspect slim journal transactions and total active saved bytes.", prefix="leaf_")
+
+    p_ui = _add_sub(sub, "ui", "Serve the 127.0.0.1 5-lock read-only local cockpit or export a static offline HTML snapshot.")
+    p_ui.add_argument("--port", type=int, default=0, help="Loopback port on 127.0.0.1 (0 picks an ephemeral port; default: 0).")
+    p_ui.add_argument("--no-open", action="store_true", default=False, help="Do not launch a web browser automatically.")
+    p_ui.add_argument("--idle-timeout", type=float, default=1800.0, help="Auto-shutdown timeout in seconds after last activity (default: 1800).")
+    p_ui.add_argument("--export-html", type=Path, default=None, help="Export a self-contained 0600 offline HTML snapshot and exit without opening a socket.")
+    p_ui.add_argument("--workspace", type=Path, default=None, help="Target workspace directory to inspect read-only (default: current directory).")
     return parser
 
 
@@ -2230,8 +2249,8 @@ def format_help_all() -> str:
     groups = (
         "VesperOS Full Command Reference (Porcelain + Plumbing)\n"
         "======================================================\n\n"
-        "1. Onboarding & Output Paging:\n"
-        "   up, down, exec (alias: run), page\n\n"
+        "1. Onboarding, Cockpit & Output Paging:\n"
+        "   up, down, ui, exec (alias: run), page\n\n"
         "2. Context X-Ray & Lossless Slimming:\n"
         "   xray, slim (memory | skills | rules | undo | status)\n\n"
         "3. Self-Evolution Loop & Zero-Key Multi-Model Council:\n"
@@ -2267,7 +2286,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     as_json = bool(getattr(args, "root_as_json", False) or getattr(args, "sub_as_json", False) or getattr(args, "leaf_as_json", False))
     explicit_state_dir = getattr(args, "leaf_state_dir", None) or getattr(args, "sub_state_dir", None) or getattr(args, "root_state_dir", None)
     dispatch = {
-        "up": cmd_up, "down": cmd_down, "exec": cmd_exec, "run": cmd_exec, "page": cmd_page,
+        "up": cmd_up, "down": cmd_down, "ui": cmd_ui, "exec": cmd_exec, "run": cmd_exec, "page": cmd_page,
         "status": cmd_status, "init-db": cmd_init_db, "index-atoms": cmd_index_atoms, "intent": cmd_intent,
         "undo": cmd_undo, "arbitrate": cmd_arbitrate, "heal": cmd_arbitrate, "nightwatch-demo": cmd_nightwatch_demo,
         "doctor": cmd_doctor, "privacy-lint": cmd_privacy_lint, "triage": cmd_triage, "compile-rules": cmd_compile_rules,

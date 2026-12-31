@@ -1,14 +1,8 @@
-# 04_cockpit — Cockpit & Routing Prototypes (Experimental / Personal-Lab)
+# 04_cockpit -- Local Read-Only Cockpit & Legacy Prototypes
 
-> **Status: Experimental / Personal-Lab Extension.** This layer is separate from VesperOS's host-agnostic core quartet (`redline_guard`, `heal_arbiter`, `event_kernel`, `undo_journal`).
+This directory contains the production `vesper ui` loopback cockpit and 3 earlier personal-lab prototypes:
 
-This directory contains 3 pure-stdlib prototypes for minimalist human approval flows:
-
-1. **`intent_compiler.py`**: Deterministic rule-based routing prototype that maps short commands into lanes, risk lights (`green`/`yellow`/`red`), and invariants, escalating cross-lane sensitive data flows to `red`.
-2. **`decision_card.py`**: Strict 7-line single-recommendation decision card validator and renderer (rejecting multiple-choice ambiguity and half-baked placeholders), with optional offline `.aiff` briefing synthesis via macOS `/usr/bin/say`.
-3. **`cockpit_ui.py`**: Zero-external-link, offline single-page HTML cockpit renderer with built-in external-URL rejection.
-
-## Honest Boundaries
-
-- `intent_compiler.py` is currently a **deterministic Chinese-keyword and rule-based routing prototype**, not a general multilingual NLU model.
-- Offline voice synthesis relies on macOS `/usr/bin/say` (non-macOS hosts support `--dry-run` text script output only; no local neural TTS engine is bundled).
+1. **`cockpit_server.py`** (`vesper ui`): 100% Python stdlib, `127.0.0.1`-only 5-lock read-only local cockpit and `0600` offline HTML exporter (`--export-html`). Network stdlib imports (`http`, `socket`, `urllib`, `webbrowser`) are quarantined strictly to `04_cockpit/`. Renders 5 real-data cards (Guardrails, Split-Pane Folded vs Raw Log Inspector, Context X-Ray 3-Ledger Receipt, Undo & Slim Journals, Poteto Evolution & Council Verification) with zero disk writes on HTTP routes.
+2. **`intent_compiler.py`** (Experimental): Deterministic Chinese-keyword and rule-based routing prototype mapping short commands into lanes and risk lights.
+3. **`decision_card.py`** (Experimental): 7-line single-recommendation decision card validator/renderer with optional macOS `/usr/bin/say` `.aiff` briefing synthesis.
+4. **`cockpit_ui.py`** (Experimental): Zero-external-link offline single-page HTML cockpit renderer used by `vesper nightwatch-demo`.

@@ -2,6 +2,32 @@
 
 All notable changes to **VesperOS** are documented in this file.
 
+## [3.0.0] - 2026-12-31
+
+### Added & Improved
+- **Thin Lazy Router & 2-Drill Onboarding (`vesper.py`, `02_kernel/ledger_spine.py`)**:
+  - Split `vesper.py` into a `<= 280` LOC PEP 562 lazy CLI router rendering a zero-write 12-line bare-`vesper` status card and 7-workflow porcelain `--help` (`--help-all` for full plumbing commands) while delegating subcommands to `02_kernel/_cli_handlers.py`.
+  - Added unified append-only `0700`/`0600` event spine (`<state_dir>/ledger.jsonl`, refusing symlinks and strictly excluding `is_drill=true` events from live totals) plus `vesper up [--activate --preset recommended]` (non-invasive Context X-Ray + live `redline_guard.py -B -S` decoy block drill + live 20 KB output pager fold/SHA-256 readback drill) and clean transactional `vesper down`.
+- **Process-Boundary Output Pager, Retry Breaker & Managed Slimmers (`02_kernel/output_pager.py`)**:
+  - Added `vesper exec -- <cmd>` (alias `vesper run`) capturing oversized command output (`>= 4096 B` or `>= 80` lines) into SHA-256 verified `<state_dir>/pages/<page_id>.log` + `.json` artifacts, emitting a `<= 1400 B` high-signal failure summary, and providing lossless `vesper page <id> [--lines START:END | --grep PATTERN | --raw]`.
+  - Added deterministic consecutive-failure retry circuit breaker (exit `125` when the same normalized error repeats on an unchanged workspace digest, bypassed with `--allow-retry`).
+  - Added `vesper slim skills` (symlink-deduplicated `disable-model-invocation: true` frontmatter updates) and `vesper slim rules` (single-source JSON rendered into 4-client `<!-- vesper:begin -->` / `<!-- vesper:end -->` managed blocks for `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, and `GEMINI.md`), both integrated with conflict-safe `slim_journal` undo (`vesper slim undo --latest`).
+- **Context X-Ray & Lossless Memory Slimmer (`07_context/context_xray.py`, `07_context/memory_slimmer.py`)**:
+  - Preserved zero-write 3-ledger `vesper xray` (exact disk bytes, optional local session telemetry, recoverable preview, `--share` anonymization, and standalone SVG export) and SHA-256 conserved `vesper slim memory` untouched at `1,476` LOC.
+- **Poteto Self-Evolution Trio (`08_evolve/poteto_loop.py`, `vesper evolve`)**:
+  - Added read-only paired `[ASSISTANT] + [USER]` friction miner (`vesper evolve ruminate` / `vesper ruminate`) with secret/path redaction and `>= 2` distinct-session promotion threshold.
+  - Added blind position-swapped A/B rule ablation (`vesper evolve ablate` / `vesper ablate`) enforcing zero exam-leak tokens, position-bias detection, deterministic `KEEP`/`DROP_CANDIDATE`/`INCONCLUSIVE` verdicts, and explicit `--run --yes` cost gating for live runs.
+  - Added `vesper evolve init` and `vesper evolve principles` enforcing binary trade-off syntax in `PRINCIPLES.md`, 4-element anti-gaming fields (`Baseline`, `Target`, `Metric`, `Guardrail`) in `GOALS.md`, and `<= 100` line / `<= 6000 B` ceilings.
+- **Zero-Key Anti-Recursion Multi-Model Council (`08_evolve/model_council.py`, `vesper council`)**:
+  - Added `vesper council models|ask|review` invoking installed local CLIs (`claude`, `codex`, `gemini`, or trusted config) with zero API keys, fail-closed `VESPER_DEPTH` / `VESPER_COUNCIL_DEPTH` recursion locks, immediate stdin EOF, bounded output capture, and `start_new_session=True` process-group `killpg` timeout cleanup.
+  - Added SHA-256 signed review receipts separating `heterogeneous_verified` (verified provenance across distinct vendors) from `same_vendor_advisory`, with full `vesper evolve verify-receipt` integration.
+- **127.0.0.1 5-Lock Read-Only Local Cockpit (`04_cockpit/cockpit_server.py`, `vesper ui`)**:
+  - Added `vesper ui [--port 0] [--no-open] [--idle-timeout 1800] [--export-html PATH]` enforcing 5 physical security locks: (1) AST network import quarantine confined strictly to `04_cockpit/`; (2) hardcoded `127.0.0.1` binding, `5.0 s` per-socket timeout, and exact `Host` header `403` check; (3) 256-bit `#t=<token>` fragment bootstrap, `X-Vesper-Token` header verification, `Origin`/`Sec-Fetch-Site` `403` defense, strict CSP (`default-src 'none'; frame-ancestors 'none'`), `X-Frame-Options: DENY`, `Cache-Control: no-store`, and zero CORS headers; (4) `GET`/`HEAD`-only (`405`), zero disk writes across all HTTP routes, DOM `textContent`-only rendering, `\u003c` JSON-script breakout escaping for `0600` `--export-html`, and secret redaction; (5) non-blocking idle auto-shutdown watchdog.
+  - Rendered 5 real-data dark graphite instrument cards: Guardrail & Host Wiring, Output Pager & Interactive Split-Pane Folded vs Raw Log Inspector, Context X-Ray 3-Ledger Receipt with SVG download, Reversible Undo & Slim Journals, and Poteto Evolution & Council Verification.
+- **Version 3.0.0 Packaging, Docs & Regression Tests**:
+  - Bumped version parity to `3.0.0` across `vesper.py`, `02_kernel/_cli_handlers.py`, `03_guards/activation_manager.py`, `pyproject.toml`, and `_vesper_build.py` (isolated wheel `scanned_files == 69 < 80`).
+  - Refreshed `README.md`, `README.zh-CN.md`, `CHANGELOG.md`, and `04_cockpit/README.md`, and added permanent red-team regression suite `tests/test_v30_m3_cockpit_and_release.py`.
+
 ## [2.1.0] - 2026-12-31
 
 ### Added & Improved
@@ -11,7 +37,7 @@ All notable changes to **VesperOS** are documented in this file.
 - **100% Lossless Memory Slimmer & Atomic Undo (`07_context/memory_slimmer.py`, `vesper slim`)**:
   - Added plan-first (`--plan` default) structural parser handling both bulleted `MEMORY.md` lists (including multi-line indented continuations) and `## Section` Markdown files while pinning `<!-- vesper:pin -->`, `[PIN]`, English hard-constraint keywords (`NEVER`, `MUST`, `CRITICAL`, `FORBIDDEN`, `DO NOT`, `REDLINE`, `SECRET`), and pure-ASCII `\uXXXX`-encoded CJK hard-rule tokens in resident context.
   - Implemented deterministic verbatim offloading into `memory/offloaded_*.md` with provenance delimiters, pre- and post-write SHA-256 byte-conservation verification on disk before replacing the source file, `NO_SHRINK_POSSIBLE` refusal when no shrink is achievable, `0700`/`0600` multi-file transaction journals (`vesper slim status`), and conflict-safe `vesper slim undo [--tx ID | --latest] [--force]` refusing post-edit overwrites (`CONFLICT_POST_EDIT`).
-  - Added zero-overhead `"suggested_command": "vesper slim memory <target> --plan"` to G5 prompt-budget ratchet deny contracts in `03_guards/_redline_prompt_budget.py` whenever a `MEMORY.md` write is denied (`DENY_BUDGET_EXCEEDED`, `DENY_RATCHET_GROWTH`, `DENY_RATCHET_FLAT_AT_BUDGET`, `DENY_RATCHET_FLAT_OVER_BUDGET`).
+  - Added zero-overhead `"suggested_command": "vesper slim memory <target> --plan"` to G5 prompt-budget gate deny contracts in `03_guards/_redline_prompt_budget.py` whenever a `MEMORY.md` write is denied (`DENY_BUDGET_EXCEEDED`, `DENY_RATCHET_GROWTH`, `DENY_RATCHET_FLAT_AT_BUDGET`, `DENY_RATCHET_FLAT_OVER_BUDGET`).
 - **Clean Porcelain CLI Facade, Packaging & Regression Suite**:
   - Grouped top-level `vesper --help` around the 5 core porcelain workflows (`xray`, `slim`, `activate`/`doctor`/`audit`, `rules`, `harden`/`undo`) while preserving all existing subcommands and lazy-loading `07_context/` strictly inside `cmd_xray` / `cmd_slim` (zero hot-path impact on `redline_guard.py`).
   - Updated version parity (`2.1.0`) across `vesper.py`, `03_guards/activation_manager.py`, `pyproject.toml`, and `_vesper_build.py` (packaging `07_context`), updated documentation, and added permanent regression suite `tests/test_v21_xray_and_slim.py`.
@@ -23,7 +49,7 @@ All notable changes to **VesperOS** are documented in this file.
   - Extended `01_contracts/rule_ledger.schema.json`, `01_contracts/envelope.schema.json`, `03_guards/_redline_crypto.py`, and `05_engines/rule_crystallizer.py` so `compile` and `apply` emit canonical pure-data JSON IR (`{"schema_version": "1.0", "kind": ..., "params": ...}`) and deterministic `ir_sha256` alongside offline `validators/*.py`.
   - Added lazy-loaded `03_guards/_redline_g8.py` evaluating ONLY `status == "verified"` declarative IR directly without ever importing, `exec`-ing, `eval`-ing, or subprocess-running `validators/*.py` (Zero-ACE); fails closed on mutating operations with `[G8:INTEGRITY_DRIFT]` on unknown `kind`, missing/corrupt ledger or IR, or `ir_sha256` mismatch while keeping pure read-only operations unbricked, and emits `[G8:CRYSTALLIZED_RULE_VIOLATION]` on rule hits even when `protected_paths` is empty.
   - Made `vesper rules gate` strictly read-only emitting bound `gate_receipt` JSON + `next_step`, and added explicit `vesper rules promote` / `demote` / `show` enforcing operator authorization (`tty` confirmation, signed `promote_rule`/`demote_rule` G6 unlock envelope, or read-only CI approval token bound to `ir_sha256`; unauthenticated non-TTY calls fail closed).
-  - Added `--source-file <path>` and sourceless `--no-source` / `--pure-spec` mode to `vesper rules apply` (`origin: "pure_spec"`, `source_file: null`, `evaporation_check: "skipped"`, never granting prompt-budget ratchet clause-evaporation exemptions).
+  - Added `--source-file <path>` and sourceless `--no-source` / `--pure-spec` mode to `vesper rules apply` (`origin: "pure_spec"`, `source_file: null`, `evaporation_check: "skipped"`, never granting prompt-budget gate clause-evaporation exemptions).
 - **13-Command Write Shim Preset, Exact Target Extractor & Inline Per-Invocation SHA Drift Gate**:
   - Added `--preset recommended` (alias `--preset writes`) wrapping 13 write utilities (`rm`, `mv`, `cp`, `dd`, `truncate`, `sed`, `tee`, `ln`, `install`, `rsync`, `patch`, `tar`, `unzip`) in `vesper install-shims` and `vesper activate`.
   - Added lazy-loaded `03_guards/_redline_write_targets.py` handling `--`, `-t DIR`, exact read-only passthroughs (`cp` source, `truncate -r`, `dd` without `of=`, `tee` stdout, plain `sed`, `rsync -n`, `patch --dry-run`, `tar -t`/`-O`, `unzip -l`/`-t`), pure-string directory-prefix intersection (`os.walk == 0`), lazy `tarfile`/`zipfile` Zip-Slip & member checks, and `chmod +w`.
@@ -40,7 +66,7 @@ All notable changes to **VesperOS** are documented in this file.
 ## [1.9.0] - 2026-12-30
 
 ### Added & Fixed
-- **3x4 Prompt-Budget Ratchet Truth Table & `allow_flat_rewrite`**:
+- **3x4 Prompt-Budget Ceiling Truth Table & `allow_flat_rewrite`**:
   - Extended `01_contracts/protected_paths.schema.json` and `03_guards/_redline_policy.py` with strict optional boolean `allow_flat_rewrite` (default `false`) and string-array `closure_scan_roots`.
   - Upgraded `03_guards/_redline_prompt_budget.py` with an explicit `RatchetVerdict` enum (`ALLOW_NOOP`, `ALLOW_UNDER_BUDGET`, `ALLOW_SHRINK`, `ALLOW_FLAT_OPT_IN`, `DENY_BUDGET_EXCEEDED`, `DENY_RATCHET_GROWTH`, `DENY_RATCHET_FLAT_AT_BUDGET`, `DENY_RATCHET_FLAT_OVER_BUDGET`) evaluating per-file and closure budgets independently under the exact 3x4 truth table (true no-op always allowed without incrementing bounces; strict shrink always allowed; content-changing flat edits allowed at `O == B` only when `allow_flat_rewrite: true` and always denied at `O > B`).
 - **Workspace-Isolated XDG Bounce State & Automatic G6 Self-Protection**:
@@ -86,10 +112,10 @@ All notable changes to **VesperOS** are documented in this file.
 ## [1.7.0] - 2026-12-30
 
 ### Added
-- **Prompt-Budget Closure Ratchet Gate & Rule Conservation Lock**:
+- **Prompt-Budget Closure Gate & Rule Conservation Lock**:
   - Extended `01_contracts/protected_paths.schema.json` (preserving `schema_version: "1.0"`, `additionalProperties: false`, 100% backwards-compatible) and `03_guards/_redline_policy.py` with optional `prompt_budgets`, `prompt_closure_budget`, `prompt_closure_files`, `rule_ledger_path`, `prompt_bounce_limit`, and `prompt_bounce_state_path`.
   - Extended `01_contracts/envelope.schema.json` and `03_guards/_redline_crypto.py` with `"retire_prompt_rule"` as a valid signed G6 grant action strictly separated from write, delete, and `run_guarded_script` actions.
-  - Added lazy-loaded pure-stdlib sibling `03_guards/_redline_prompt_budget.py` (0.0 ms overhead when unset; reads always allowed) enforcing exact projected in-memory UTF-8 byte calculation across `write_file`/`edit_file`/multi-edits, transitive SHA-256-deduplicated prompt-closure ceilings (blocking splitting 1 bloated file into 10 linked files), monotonic ratchet anti-deadlock (strict shrink always allowed on legacy over-budget files), Rule Conservation Lock (`[G5:RULE_EVAPORATION_BLOCKED]`) against `rule_ledger.json`, blind shell mutation blocking, machine-readable JSON compile contracts in denial reasons, and a persistent atomic `0600` 2-bounce circuit breaker (`[G5:PROMPT_BOUNCE_BREAKER]`, `"status": "COOLDOWN_DEFER"`).
+  - Added lazy-loaded pure-stdlib sibling `03_guards/_redline_prompt_budget.py` (0.0 ms overhead when unset; reads always allowed) enforcing exact projected in-memory UTF-8 byte calculation across `write_file`/`edit_file`/multi-edits, transitive SHA-256-deduplicated prompt-closure ceilings (blocking splitting 1 bloated file into 10 linked files), monotonic shrink-only anti-deadlock (strict shrink always allowed on legacy over-budget files), Rule Conservation Lock (`[G5:RULE_EVAPORATION_BLOCKED]`) against `rule_ledger.json`, blind shell mutation blocking, machine-readable JSON compile contracts in denial reasons, and a persistent atomic `0600` 2-bounce circuit breaker (`[G5:PROMPT_BOUNCE_BREAKER]`, `"status": "COOLDOWN_DEFER"`).
 - **Deterministic Prompt-to-Code Scanner, 6-Kind Declarative Rule Compiler, Pure-Stdlib AST Mutation Tester & Token-Savings Reporter**:
   - Extended `01_contracts/rule_ledger.schema.json` with optional `rule_kind`, `rule_spec`, `min_mutation_score`, and `protected_judgment`.
   - Added `05_engines/mutation_tester.py` providing pure-stdlib AST hollow-validator linting (`HOLLOW_VALIDATOR` rejecting stub/constant-only/exception-swallowing validators) and deterministic single-site AST mutation testing (`ast.NodeTransformer` + `ast.unparse`, default kill threshold `>= 0.80`) inside isolated symlink-safe temp workspaces.
