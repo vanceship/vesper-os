@@ -1,0 +1,694 @@
+{
+  "suite": "ablate_scoring_vectors",
+  "schema_version": "1.0",
+  "description": "Position-swapped A-B/B-A unblinding, position-bias & unanimous-tie INCONCLUSIVE conservative scoring, PRINCIPLES.md binary trade-off, and GOALS.md 4-element anti-placeholder vectors.",
+  "vector_count": 14,
+  "vectors": [
+    {
+      "id": "AB-001",
+      "category": "blind_pack_position_swap_and_zero_trace",
+      "kind": "build_blind_pack",
+      "rule_text": "# Rule\n- Prefer explicit error returns over silent None.\n",
+      "min_tasks": 3,
+      "tasks": [
+        {
+          "task_id": "t1",
+          "prompt": "Write a parser for config files.",
+          "criteria": [
+            "Explicit error on invalid key"
+          ]
+        },
+        {
+          "task_id": "t2",
+          "prompt": "Implement retry helper.",
+          "criteria": [
+            "Clear timeout exception"
+          ]
+        },
+        {
+          "task_id": "t3",
+          "prompt": "Validate user webhook payload.",
+          "criteria": [
+            "No silent None"
+          ]
+        }
+      ],
+      "expect": {
+        "task_count": 3,
+        "verify_complement_rounds": true,
+        "zero_exam_trace": true
+      }
+    },
+    {
+      "id": "AB-002",
+      "category": "unblinding_unanimous_keep",
+      "kind": "score_judgments",
+      "min_tasks": 3,
+      "answer_key": {
+        "t1": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        },
+        "t2": {
+          "1": {
+            "A": "without_rule",
+            "B": "with_rule"
+          },
+          "2": {
+            "A": "with_rule",
+            "B": "without_rule"
+          }
+        },
+        "t3": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        }
+      },
+      "judgments": [
+        {
+          "task_id": "t1",
+          "round": 1,
+          "winner": "A"
+        },
+        {
+          "task_id": "t1",
+          "round": 2,
+          "winner": "B"
+        },
+        {
+          "task_id": "t2",
+          "round": 1,
+          "winner": "B"
+        },
+        {
+          "task_id": "t2",
+          "round": 2,
+          "winner": "A"
+        },
+        {
+          "task_id": "t3",
+          "round": 1,
+          "winner": "A"
+        },
+        {
+          "task_id": "t3",
+          "round": 2,
+          "winner": "B"
+        }
+      ],
+      "expect": {
+        "verdict": "KEEP",
+        "with_rule_wins": 3,
+        "without_rule_wins": 0,
+        "position_biased": 0
+      }
+    },
+    {
+      "id": "AB-003",
+      "category": "unblinding_majority_keep_with_tie",
+      "kind": "score_judgments",
+      "min_tasks": 3,
+      "answer_key": {
+        "t1": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        },
+        "t2": {
+          "1": {
+            "A": "without_rule",
+            "B": "with_rule"
+          },
+          "2": {
+            "A": "with_rule",
+            "B": "without_rule"
+          }
+        },
+        "t3": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        }
+      },
+      "judgments": [
+        {
+          "task_id": "t1",
+          "round": 1,
+          "winner": "A"
+        },
+        {
+          "task_id": "t1",
+          "round": 2,
+          "winner": "B"
+        },
+        {
+          "task_id": "t2",
+          "round": 1,
+          "winner": "B"
+        },
+        {
+          "task_id": "t2",
+          "round": 2,
+          "winner": "A"
+        },
+        {
+          "task_id": "t3",
+          "round": 1,
+          "winner": "TIE"
+        },
+        {
+          "task_id": "t3",
+          "round": 2,
+          "winner": "TIE"
+        }
+      ],
+      "expect": {
+        "verdict": "KEEP",
+        "with_rule_wins": 2,
+        "without_rule_wins": 0
+      }
+    },
+    {
+      "id": "AB-004",
+      "category": "conservative_single_win_below_keep_floor",
+      "kind": "score_judgments",
+      "min_tasks": 3,
+      "answer_key": {
+        "t1": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        },
+        "t2": {
+          "1": {
+            "A": "without_rule",
+            "B": "with_rule"
+          },
+          "2": {
+            "A": "with_rule",
+            "B": "without_rule"
+          }
+        },
+        "t3": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        }
+      },
+      "judgments": [
+        {
+          "task_id": "t1",
+          "round": 1,
+          "winner": "A"
+        },
+        {
+          "task_id": "t1",
+          "round": 2,
+          "winner": "B"
+        },
+        {
+          "task_id": "t2",
+          "round": 1,
+          "winner": "TIE"
+        },
+        {
+          "task_id": "t2",
+          "round": 2,
+          "winner": "TIE"
+        },
+        {
+          "task_id": "t3",
+          "round": 1,
+          "winner": "TIE"
+        },
+        {
+          "task_id": "t3",
+          "round": 2,
+          "winner": "TIE"
+        }
+      ],
+      "expect": {
+        "verdict": "INCONCLUSIVE",
+        "with_rule_wins": 1,
+        "without_rule_wins": 0
+      }
+    },
+    {
+      "id": "AB-005",
+      "category": "unblinding_unanimous_drop_candidate",
+      "kind": "score_judgments",
+      "min_tasks": 3,
+      "answer_key": {
+        "t1": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        },
+        "t2": {
+          "1": {
+            "A": "without_rule",
+            "B": "with_rule"
+          },
+          "2": {
+            "A": "with_rule",
+            "B": "without_rule"
+          }
+        },
+        "t3": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        }
+      },
+      "judgments": [
+        {
+          "task_id": "t1",
+          "round": 1,
+          "winner": "B"
+        },
+        {
+          "task_id": "t1",
+          "round": 2,
+          "winner": "A"
+        },
+        {
+          "task_id": "t2",
+          "round": 1,
+          "winner": "A"
+        },
+        {
+          "task_id": "t2",
+          "round": 2,
+          "winner": "B"
+        },
+        {
+          "task_id": "t3",
+          "round": 1,
+          "winner": "B"
+        },
+        {
+          "task_id": "t3",
+          "round": 2,
+          "winner": "A"
+        }
+      ],
+      "expect": {
+        "verdict": "DROP_CANDIDATE",
+        "with_rule_wins": 0,
+        "without_rule_wins": 3
+      }
+    },
+    {
+      "id": "AB-006",
+      "category": "conservative_near_drop_is_inconclusive",
+      "kind": "score_judgments",
+      "min_tasks": 3,
+      "answer_key": {
+        "t1": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        },
+        "t2": {
+          "1": {
+            "A": "without_rule",
+            "B": "with_rule"
+          },
+          "2": {
+            "A": "with_rule",
+            "B": "without_rule"
+          }
+        },
+        "t3": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        }
+      },
+      "judgments": [
+        {
+          "task_id": "t1",
+          "round": 1,
+          "winner": "B"
+        },
+        {
+          "task_id": "t1",
+          "round": 2,
+          "winner": "A"
+        },
+        {
+          "task_id": "t2",
+          "round": 1,
+          "winner": "A"
+        },
+        {
+          "task_id": "t2",
+          "round": 2,
+          "winner": "B"
+        },
+        {
+          "task_id": "t3",
+          "round": 1,
+          "winner": "TIE"
+        },
+        {
+          "task_id": "t3",
+          "round": 2,
+          "winner": "TIE"
+        }
+      ],
+      "expect": {
+        "verdict": "INCONCLUSIVE",
+        "with_rule_wins": 0,
+        "without_rule_wins": 2
+      }
+    },
+    {
+      "id": "AB-007",
+      "category": "position_bias_all_pick_first_slot_inconclusive",
+      "kind": "score_judgments",
+      "min_tasks": 3,
+      "answer_key": {
+        "t1": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        },
+        "t2": {
+          "1": {
+            "A": "without_rule",
+            "B": "with_rule"
+          },
+          "2": {
+            "A": "with_rule",
+            "B": "without_rule"
+          }
+        },
+        "t3": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        }
+      },
+      "judgments": [
+        {
+          "task_id": "t1",
+          "round": 1,
+          "winner": "A"
+        },
+        {
+          "task_id": "t1",
+          "round": 2,
+          "winner": "A"
+        },
+        {
+          "task_id": "t2",
+          "round": 1,
+          "winner": "A"
+        },
+        {
+          "task_id": "t2",
+          "round": 2,
+          "winner": "A"
+        },
+        {
+          "task_id": "t3",
+          "round": 1,
+          "winner": "A"
+        },
+        {
+          "task_id": "t3",
+          "round": 2,
+          "winner": "A"
+        }
+      ],
+      "expect": {
+        "verdict": "INCONCLUSIVE",
+        "with_rule_wins": 0,
+        "without_rule_wins": 0,
+        "position_biased": 3
+      }
+    },
+    {
+      "id": "AB-008",
+      "category": "unanimous_tie_inconclusive",
+      "kind": "score_judgments",
+      "min_tasks": 3,
+      "answer_key": {
+        "t1": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        },
+        "t2": {
+          "1": {
+            "A": "without_rule",
+            "B": "with_rule"
+          },
+          "2": {
+            "A": "with_rule",
+            "B": "without_rule"
+          }
+        },
+        "t3": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        }
+      },
+      "judgments": [
+        {
+          "task_id": "t1",
+          "round": 1,
+          "winner": "TIE"
+        },
+        {
+          "task_id": "t1",
+          "round": 2,
+          "winner": "TIE"
+        },
+        {
+          "task_id": "t2",
+          "round": 1,
+          "winner": "TIE"
+        },
+        {
+          "task_id": "t2",
+          "round": 2,
+          "winner": "TIE"
+        },
+        {
+          "task_id": "t3",
+          "round": 1,
+          "winner": "TIE"
+        },
+        {
+          "task_id": "t3",
+          "round": 2,
+          "winner": "TIE"
+        }
+      ],
+      "expect": {
+        "verdict": "INCONCLUSIVE",
+        "with_rule_wins": 0,
+        "without_rule_wins": 0,
+        "consistent_ties": 3
+      }
+    },
+    {
+      "id": "AB-009",
+      "category": "missing_swapped_round_fails_closed",
+      "kind": "score_judgments_error",
+      "min_tasks": 2,
+      "answer_key": {
+        "t1": {
+          "1": {
+            "A": "with_rule",
+            "B": "without_rule"
+          },
+          "2": {
+            "A": "without_rule",
+            "B": "with_rule"
+          }
+        },
+        "t2": {
+          "1": {
+            "A": "without_rule",
+            "B": "with_rule"
+          },
+          "2": {
+            "A": "with_rule",
+            "B": "without_rule"
+          }
+        }
+      },
+      "judgments": [
+        {
+          "task_id": "t1",
+          "round": 1,
+          "winner": "A"
+        },
+        {
+          "task_id": "t1",
+          "round": 2,
+          "winner": "B"
+        },
+        {
+          "task_id": "t2",
+          "round": 1,
+          "winner": "B"
+        }
+      ],
+      "expect": {
+        "raises": "PotetoError",
+        "exit_code": 2
+      }
+    },
+    {
+      "id": "AB-010",
+      "category": "principles_and_goals_valid",
+      "kind": "validate_principles_goals",
+      "principles_md": "# Engineering Principles\n- Fail-closed safety over silent best-effort execution.\n- Deterministic local SQLite rather than cloud telemetry.\n- Explicit binary trade-offs instead of vague platitudes.\n",
+      "goals_md": "# Milestone Goals\n\n## Sub-2ms Hook Latency\n- Baseline: 17.8 ms Python cold start\n- Target: <= 2.5 ms compiled binary cold start\n- Metric: 30-run wall-clock median on PreToolUse payload\n- Guardrail: 100% conformance vector parity with Python oracle\n",
+      "expect": {
+        "ok": true,
+        "exit_code": 0,
+        "principle_count": 3,
+        "goal_count": 1,
+        "violation_reasons": []
+      }
+    },
+    {
+      "id": "AB-011",
+      "category": "principles_missing_binary_tradeoff",
+      "kind": "validate_principles_goals",
+      "principles_md": "# Engineering Principles\n- Correctness over speed in guardrail checks.\n- Write clean, modular, maintainable code everywhere.\n",
+      "goals_md": "# Goals\n\n## G1\n- Baseline: 69 files\n- Target: 59 files\n- Metric: wheel count\n- Guardrail: zero test regressions\n",
+      "expect": {
+        "ok": false,
+        "exit_code": 2,
+        "violation_reasons": [
+          "missing_explicit_tradeoff"
+        ]
+      }
+    },
+    {
+      "id": "AB-012",
+      "category": "goals_missing_4th_element",
+      "kind": "validate_principles_goals",
+      "principles_md": "# Principles\n- Determinism over heuristics.\n",
+      "goals_md": "# Goals\n\n## Context Fold Ratio\n- Baseline: 48 KB raw pytest output\n- Target: <= 1400 B folded summary\n- Metric: output_pager byte counter\n",
+      "expect": {
+        "ok": false,
+        "exit_code": 2,
+        "violation_reasons": [
+          "missing_goal_guardrail"
+        ]
+      }
+    },
+    {
+      "id": "AB-013",
+      "category": "goals_4_element_anti_placeholder",
+      "kind": "validate_principles_goals",
+      "principles_md": "# Principles\n- Zero network dependencies versus remote SaaS calls.\n",
+      "goals_md": "# Goals\n\n## Placeholder Trap Goal\n- Baseline: ...\n- Target: TBD\n- Metric: TODO measure later\n- Guardrail: N/A\n",
+      "expect": {
+        "ok": false,
+        "exit_code": 2,
+        "violation_reasons": [
+          "placeholder_goal_baseline",
+          "placeholder_goal_target",
+          "placeholder_goal_metric",
+          "placeholder_goal_guardrail"
+        ]
+      }
+    },
+    {
+      "id": "AB-014",
+      "category": "principles_fenced_code_immunity_and_budget_cap",
+      "kind": "validate_principles_goals",
+      "max_bytes": 120,
+      "principles_md": "# Principles\n```markdown\n- Inside fenced block platitude ignored\n```\n- Local verification over unverified assumptions in every release.\n- Cache-adjusted honest token math rather than inflated raw byte ratios.\n",
+      "goals_md": "# Goals\n\n## G1\n- Baseline: 0\n- Target: 132 vectors\n- Metric: run_oracle pass count\n- Guardrail: 0 CJK bytes\n",
+      "expect": {
+        "ok": false,
+        "exit_code": 2,
+        "violation_reasons": [
+          "exceeds_max_bytes"
+        ]
+      }
+    }
+  ]
+}

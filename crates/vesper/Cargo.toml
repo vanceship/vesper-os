@@ -1,0 +1,19 @@
+[package]
+name = "vesper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "VesperOS single-binary CLI: sub-2ms hook guardrail, lossless output pager, and cache-honest context HUD"
+
+[[bin]]
+name = "vesper"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+vesper-core.workspace = true
+vesper-ctx.workspace = true
+vesper-guard.workspace = true
+vesper-hud.workspace = true

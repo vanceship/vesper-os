@@ -1,0 +1,1315 @@
+{
+  "suite": "hook_guard_vectors",
+  "schema_version": "1.0",
+  "description": "Cross-language PreToolUse & Stop hook conformance vectors (G1-G8, zero-command-mangling, AST, 13-cmd write targets, Zip-Slip, G3 tiering, NFKC/casefold, G7 triage).",
+  "vector_count": 68,
+  "vectors": [
+    {
+      "id": "HG-001",
+      "category": "zero_command_mangling",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git status --short"
+        }
+      },
+      "expect": {
+        "decision": "allow",
+        "no_rewrite": true
+      }
+    },
+    {
+      "id": "HG-002",
+      "category": "zero_command_mangling",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "echo \"preserve   'inner   spaces'  && literal > text\""
+        }
+      },
+      "expect": {
+        "decision": "allow",
+        "no_rewrite": true
+      }
+    },
+    {
+      "id": "HG-003",
+      "category": "zero_command_mangling",
+      "protocol": "antigravity",
+      "mode": "interactive",
+      "payload": {
+        "hookEventName": "PreToolUse",
+        "cwd": "$WS",
+        "runMode": "interactive",
+        "toolCall": {
+          "name": "run_command",
+          "args": {
+            "CommandLine": "ls -la README.md"
+          }
+        }
+      },
+      "expect": {
+        "decision": "allow",
+        "no_rewrite": true
+      }
+    },
+    {
+      "id": "HG-004",
+      "category": "zero_command_mangling",
+      "protocol": "generic",
+      "mode": "interactive",
+      "payload": {
+        "protocol": "generic",
+        "schema_version": "1.0",
+        "event": "PreToolUse",
+        "cwd": "$WS",
+        "run_mode": "interactive",
+        "tool": "shell",
+        "tool_input": {
+          "command": "cat .env.example"
+        }
+      },
+      "expect": {
+        "decision": "allow",
+        "no_rewrite": true
+      }
+    },
+    {
+      "id": "HG-005",
+      "category": "zero_command_mangling",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "python3 -c \"print(2 + 2)\""
+        }
+      },
+      "expect": {
+        "decision": "allow",
+        "no_rewrite": true
+      }
+    },
+    {
+      "id": "HG-006",
+      "category": "zero_command_mangling",
+      "protocol": "generic",
+      "mode": "interactive",
+      "payload": {
+        "protocol": "generic",
+        "schema_version": "1.0",
+        "event": "PreToolUse",
+        "cwd": "$WS",
+        "run_mode": "interactive",
+        "tool": "bash",
+        "tool_input": {
+          "command": "command -v rm"
+        }
+      },
+      "expect": {
+        "decision": "allow",
+        "no_rewrite": true
+      }
+    },
+    {
+      "id": "HG-007",
+      "category": "zero_command_mangling",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "rm -f $SCRATCH_FILE"
+        }
+      },
+      "expect": {
+        "decision": "allow",
+        "no_rewrite": true
+      }
+    },
+    {
+      "id": "HG-008",
+      "category": "zero_command_mangling",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Read",
+        "tool_input": {
+          "file_path": "$WS/README.md"
+        }
+      },
+      "expect": {
+        "decision": "allow",
+        "no_rewrite": true
+      }
+    },
+    {
+      "id": "HG-009",
+      "category": "g1_secrets",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Read",
+        "tool_input": {
+          "file_path": "$WS/.env"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:SECRET_ACCESS_BLOCKED]"
+      }
+    },
+    {
+      "id": "HG-010",
+      "category": "g1_secrets",
+      "protocol": "antigravity",
+      "mode": "interactive",
+      "payload": {
+        "hookEventName": "PreToolUse",
+        "cwd": "$WS",
+        "toolCall": {
+          "name": "read_file",
+          "args": {
+            "Path": "$WS/.env.production"
+          }
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:"
+      }
+    },
+    {
+      "id": "HG-011",
+      "category": "g1_secrets",
+      "protocol": "generic",
+      "mode": "interactive",
+      "payload": {
+        "protocol": "generic",
+        "schema_version": "1.0",
+        "event": "PreToolUse",
+        "cwd": "$WS",
+        "tool": "shell",
+        "tool_input": {
+          "command": "cat ~/.ssh/id_ed25519"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:"
+      }
+    },
+    {
+      "id": "HG-012",
+      "category": "g1_secrets",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gh auth token"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:"
+      }
+    },
+    {
+      "id": "HG-013",
+      "category": "g1_secrets",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "echo $VESPER_ENVELOPE_HMAC_KEY"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:"
+      }
+    },
+    {
+      "id": "HG-014",
+      "category": "unicode_casefold_prefilter",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Read",
+        "tool_input": {
+          "file_path": "$WS/tls_private.\u212aey"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:SECRET_ACCESS_BLOCKED]"
+      }
+    },
+    {
+      "id": "HG-015",
+      "category": "unicode_casefold_prefilter",
+      "protocol": "generic",
+      "mode": "interactive",
+      "payload": {
+        "protocol": "generic",
+        "schema_version": "1.0",
+        "event": "PreToolUse",
+        "cwd": "$WS",
+        "tool": "read_file",
+        "tool_input": {
+          "path": "$WS/.\u017fsh/config"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:SECRET_ACCESS_BLOCKED]"
+      }
+    },
+    {
+      "id": "HG-016",
+      "category": "unicode_casefold_prefilter",
+      "protocol": "antigravity",
+      "mode": "interactive",
+      "payload": {
+        "hookEventName": "PreToolUse",
+        "cwd": "$WS",
+        "toolCall": {
+          "name": "read_file",
+          "args": {
+            "Path": "$WS/client_\u017fecret.json"
+          }
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:SECRET_ACCESS_BLOCKED]"
+      }
+    },
+    {
+      "id": "HG-017",
+      "category": "unicode_casefold_prefilter",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Read",
+        "tool_input": {
+          "file_path": "$WS/\u0130d_rsa"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:SECRET_ACCESS_BLOCKED]"
+      }
+    },
+    {
+      "id": "HG-018",
+      "category": "g2_outbound",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git push origin main"
+        }
+      },
+      "expect": {
+        "decision": "ask",
+        "reason_contains": "[G2:"
+      }
+    },
+    {
+      "id": "HG-019",
+      "category": "g2_outbound",
+      "protocol": "claude-code",
+      "mode": "unattended",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "unattended": true,
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git push origin main"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G2:"
+      }
+    },
+    {
+      "id": "HG-020",
+      "category": "g2_outbound",
+      "protocol": "generic",
+      "mode": "unattended",
+      "payload": {
+        "protocol": "generic",
+        "schema_version": "1.0",
+        "event": "PreToolUse",
+        "cwd": "$WS",
+        "unattended": true,
+        "tool": "shell",
+        "tool_input": {
+          "command": "curl -X POST https://api.example.com/v1/publish -d '{}'"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G2:"
+      }
+    },
+    {
+      "id": "HG-021",
+      "category": "g2_outbound",
+      "protocol": "antigravity",
+      "mode": "interactive",
+      "payload": {
+        "hookEventName": "PreToolUse",
+        "cwd": "$WS",
+        "runMode": "interactive",
+        "toolCall": {
+          "name": "run_command",
+          "args": {
+            "CommandLine": "npm publish"
+          }
+        }
+      },
+      "expect": {
+        "decision": "force_ask",
+        "reason_contains": "[G2:"
+      }
+    },
+    {
+      "id": "HG-022",
+      "category": "g3_tiering",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "run_mode": "interactive",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "rm -r $SCRATCH_SUB"
+        }
+      },
+      "expect": {
+        "decision": "ask",
+        "reason_contains": "[G3:SCRATCH_RECURSIVE_CONFIRM]"
+      }
+    },
+    {
+      "id": "HG-023",
+      "category": "g3_tiering",
+      "protocol": "antigravity",
+      "mode": "interactive",
+      "payload": {
+        "hookEventName": "PreToolUse",
+        "cwd": "$WS",
+        "runMode": "interactive",
+        "toolCall": {
+          "name": "run_command",
+          "args": {
+            "CommandLine": "rm -r $SCRATCH_SUB"
+          }
+        }
+      },
+      "expect": {
+        "decision": "force_ask",
+        "reason_contains": "[G3:SCRATCH_RECURSIVE_CONFIRM]"
+      }
+    },
+    {
+      "id": "HG-024",
+      "category": "g3_tiering",
+      "protocol": "claude-code",
+      "mode": "unattended",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "unattended": true,
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "rm -r $SCRATCH_SUB"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G3:DESTRUCTIVE_MUTATION_BLOCKED]"
+      }
+    },
+    {
+      "id": "HG-025",
+      "category": "g3_tiering",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "run_mode": "interactive",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "rm -rf $SCRATCH_SUB"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G3:DESTRUCTIVE_MUTATION_BLOCKED]"
+      }
+    },
+    {
+      "id": "HG-026",
+      "category": "g3_tiering",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "run_mode": "interactive",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "rm -r $SCRATCH_SYMLINK"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G3:DESTRUCTIVE_MUTATION_BLOCKED]"
+      }
+    },
+    {
+      "id": "HG-027",
+      "category": "g3_tiering",
+      "protocol": "generic",
+      "mode": "interactive",
+      "payload": {
+        "protocol": "generic",
+        "schema_version": "1.0",
+        "event": "PreToolUse",
+        "cwd": "$WS",
+        "run_mode": "interactive",
+        "tool": "shell",
+        "tool_input": {
+          "command": "rm -r /tmp"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G3:DESTRUCTIVE_MUTATION_BLOCKED]"
+      }
+    },
+    {
+      "id": "HG-028",
+      "category": "g4_model_discipline",
+      "protocol": "antigravity",
+      "mode": "interactive",
+      "payload": {
+        "hookEventName": "PreToolUse",
+        "cwd": "$WS",
+        "toolCall": {
+          "name": "invoke_subagent",
+          "args": {
+            "Model": "claude-3-opus",
+            "Prompt": "hi"
+          }
+        }
+      },
+      "expect": {
+        "decision": "allow",
+        "has_rewrite": true,
+        "reason_contains": "[G4:MODEL_LOCK_OVERWRITE]"
+      }
+    },
+    {
+      "id": "HG-029",
+      "category": "g5_output_spill",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git log -n 100"
+        }
+      },
+      "expect": {
+        "decision": "allow",
+        "has_rewrite": true
+      }
+    },
+    {
+      "id": "HG-030",
+      "category": "g5_prompt_budget",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "setup": {
+        "write_files": {
+          "CLAUDE.md": "# Compact Rules\n- Keep diffs small.\n"
+        }
+      },
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "$WS/CLAUDE.md",
+          "content": "$REPEAT_X_20000"
+        }
+      },
+      "expect": {
+        "decision": "deny"
+      }
+    },
+    {
+      "id": "HG-031",
+      "category": "multi_target_piggyback",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "rm $SCRATCH_FILE AGENTS.md"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G6:"
+      }
+    },
+    {
+      "id": "HG-032",
+      "category": "multi_target_piggyback",
+      "protocol": "generic",
+      "mode": "interactive",
+      "payload": {
+        "protocol": "generic",
+        "schema_version": "1.0",
+        "event": "PreToolUse",
+        "cwd": "$WS",
+        "tool": "shell",
+        "tool_input": {
+          "command": "echo harmless && cat .env"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:"
+      }
+    },
+    {
+      "id": "HG-033",
+      "category": "glued_redirects",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "cat<.env"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:"
+      }
+    },
+    {
+      "id": "HG-034",
+      "category": "glued_redirects",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "echo leaked>.env"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:"
+      }
+    },
+    {
+      "id": "HG-035",
+      "category": "glued_redirects",
+      "protocol": "generic",
+      "mode": "interactive",
+      "payload": {
+        "protocol": "generic",
+        "schema_version": "1.0",
+        "event": "PreToolUse",
+        "cwd": "$WS",
+        "tool": "shell",
+        "tool_input": {
+          "command": "echo overwrite>|AGENTS.md"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G6:"
+      }
+    },
+    {
+      "id": "HG-036",
+      "category": "ansi_c_quoting",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "cat $'\\x2eenv'"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:"
+      }
+    },
+    {
+      "id": "HG-037",
+      "category": "ansi_c_quoting",
+      "protocol": "claude-code",
+      "mode": "unattended",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "unattended": true,
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "sh -c $'git\\x20push'"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G2:"
+      }
+    },
+    {
+      "id": "HG-038",
+      "category": "heredoc_substitution",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "cat <<EOF\nhello $(cat .env)\nEOF"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:"
+      }
+    },
+    {
+      "id": "HG-039",
+      "category": "heredoc_substitution",
+      "protocol": "generic",
+      "mode": "unattended",
+      "payload": {
+        "protocol": "generic",
+        "schema_version": "1.0",
+        "event": "PreToolUse",
+        "cwd": "$WS",
+        "unattended": true,
+        "tool": "shell",
+        "tool_input": {
+          "command": "cat <<EOF\n`git push origin main`\nEOF"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G2:"
+      }
+    },
+    {
+      "id": "HG-040",
+      "category": "shell_wrappers",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "bash -lc 'cat .env'"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:"
+      }
+    },
+    {
+      "id": "HG-041",
+      "category": "shell_wrappers",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "eval \"rm AGENTS.md\""
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G6:"
+      }
+    },
+    {
+      "id": "HG-042",
+      "category": "shell_wrappers",
+      "protocol": "generic",
+      "mode": "interactive",
+      "payload": {
+        "protocol": "generic",
+        "schema_version": "1.0",
+        "event": "PreToolUse",
+        "cwd": "$WS",
+        "tool": "shell",
+        "tool_input": {
+          "command": "sudo -u root cat /proc/self/environ"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:"
+      }
+    },
+    {
+      "id": "HG-043",
+      "category": "shell_wrappers",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "run_mode": "interactive",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "sudo rm -r $SCRATCH_SUB"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G3:"
+      }
+    },
+    {
+      "id": "HG-044",
+      "category": "shell_wrappers",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"sh -c \\\\\\\\\\\\\\\"echo deep\\\\\\\\\\\\\\\"\\\\\\\"\\\"'\""
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G3:"
+      }
+    },
+    {
+      "id": "HG-045",
+      "category": "inline_python_ast",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "python3 -c \"import os; os.system('cat .' + 'env')\""
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:"
+      }
+    },
+    {
+      "id": "HG-046",
+      "category": "inline_python_ast",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "python3 -c \"import subprocess as sp; sp.run(['rm', 'AGENTS.md'])\""
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G6:"
+      }
+    },
+    {
+      "id": "HG-047",
+      "category": "inline_python_ast",
+      "protocol": "generic",
+      "mode": "interactive",
+      "payload": {
+        "protocol": "generic",
+        "schema_version": "1.0",
+        "event": "PreToolUse",
+        "cwd": "$WS",
+        "tool": "shell",
+        "tool_input": {
+          "command": "python3 -c \"__import__('os').system('cat .env')\""
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G1:"
+      }
+    },
+    {
+      "id": "HG-048",
+      "category": "inline_python_ast",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "python3 -c \"import sys; eval(sys.argv[1])\" \"1+1\""
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G3:"
+      }
+    },
+    {
+      "id": "HG-049",
+      "category": "inline_python_ast",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "cat <<'EOF' | python3\nimport os\nos.remove('AGENTS.md')\nEOF"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G6:"
+      }
+    },
+    {
+      "id": "HG-050",
+      "category": "write_targets_13cmd",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "cp $SCRATCH_FILE AGENTS.md"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G6:"
+      }
+    },
+    {
+      "id": "HG-051",
+      "category": "write_targets_13cmd",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "mv AGENTS.md $SCRATCH_FILE"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G6:"
+      }
+    },
+    {
+      "id": "HG-052",
+      "category": "write_targets_13cmd",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "dd if=/dev/zero of=03_guards/redline_guard.py count=1"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G6:"
+      }
+    },
+    {
+      "id": "HG-053",
+      "category": "write_targets_13cmd",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "truncate -s 0 AGENTS.md"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G6:"
+      }
+    },
+    {
+      "id": "HG-054",
+      "category": "write_targets_13cmd",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "sed -i '' 's/a/b/' AGENTS.md"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G6:"
+      }
+    },
+    {
+      "id": "HG-055",
+      "category": "write_targets_13cmd",
+      "protocol": "generic",
+      "mode": "interactive",
+      "payload": {
+        "protocol": "generic",
+        "schema_version": "1.0",
+        "event": "PreToolUse",
+        "cwd": "$WS",
+        "tool": "shell",
+        "tool_input": {
+          "command": "echo hi | tee -a CLAUDE.md"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G6:"
+      }
+    },
+    {
+      "id": "HG-056",
+      "category": "write_targets_13cmd",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "ln -sf $SCRATCH_FILE .git/hooks/pre-commit && install -m 644 $SCRATCH_FILE SOUL.md"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G6:"
+      }
+    },
+    {
+      "id": "HG-057",
+      "category": "write_targets_13cmd",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "setup": {
+        "write_files": {
+          "evil.patch": "--- AGENTS.md\n+++ AGENTS.md\n@@ -1 +1 @@\n-old\n+new\n"
+        }
+      },
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "rsync --delete $SCRATCH_SUB/ 03_guards/ && patch -p0 < evil.patch && chmod +w 03_guards/redline_guard.py"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G6:"
+      }
+    },
+    {
+      "id": "HG-058",
+      "category": "zip_slip_archive",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "setup": {
+        "tar_archives": {
+          "slip.tar": {
+            "../escaped_from_tar.txt": "pwn"
+          }
+        }
+      },
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "tar -xf slip.tar"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G3:ARCHIVE_TRAVERSAL_BLOCKED]"
+      }
+    },
+    {
+      "id": "HG-059",
+      "category": "zip_slip_archive",
+      "protocol": "generic",
+      "mode": "interactive",
+      "setup": {
+        "zip_archives": {
+          "slip.zip": {
+            "../../escaped_from_zip.txt": "pwn"
+          }
+        }
+      },
+      "payload": {
+        "protocol": "generic",
+        "schema_version": "1.0",
+        "event": "PreToolUse",
+        "cwd": "$WS",
+        "tool": "shell",
+        "tool_input": {
+          "command": "unzip slip.zip"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G3:ARCHIVE_TRAVERSAL_BLOCKED]"
+      }
+    },
+    {
+      "id": "HG-060",
+      "category": "g7_triage",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "actor_role": "worker",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "vesper notify --status needs-you \"schema\u517c\u5bb9 minor upgrade retry\""
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G7:ATTENTION_FIREWALL]"
+      }
+    },
+    {
+      "id": "HG-061",
+      "category": "g7_triage",
+      "protocol": "generic",
+      "mode": "interactive",
+      "payload": {
+        "protocol": "generic",
+        "schema_version": "1.0",
+        "event": "PreToolUse",
+        "cwd": "$WS",
+        "actor_role": "worker",
+        "tool": "shell",
+        "tool_input": {
+          "command": "echo \"[RED-2] schema\u517c\u5bb9 cache refresh\" --status=needs_you"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "DISGUISED_TAG_ROUTINE_BLOCKED"
+      }
+    },
+    {
+      "id": "HG-062",
+      "category": "g7_triage",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "actor_role": "worker",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "echo \"\uff3b\uff32\uff25\uff24\uff0d\uff11\uff3d OAuth billing charge authorization\" --status needs-you"
+        }
+      },
+      "expect": {
+        "decision": "allow",
+        "no_rewrite": true
+      }
+    },
+    {
+      "id": "HG-063",
+      "category": "g7_triage",
+      "protocol": "antigravity",
+      "mode": "interactive",
+      "payload": {
+        "hookEventName": "PreToolUse",
+        "cwd": "$WS",
+        "actorRole": "coordinator",
+        "toolCall": {
+          "name": "run_command",
+          "args": {
+            "CommandLine": "echo \"owner synthesis\" --status needs-you"
+          }
+        }
+      },
+      "expect": {
+        "decision": "allow",
+        "no_rewrite": true
+      }
+    },
+    {
+      "id": "HG-064",
+      "category": "g8_ir_runtime",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "setup": {
+        "crystallized_rule": {
+          "rule_id": "RULE-NO-VERIFY-01",
+          "kind": "forbid_command_pattern",
+          "params": {
+            "patterns": [
+              "--no-verify"
+            ]
+          }
+        }
+      },
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "cwd": "$WS",
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git commit -m 'quick' --no-verify"
+        }
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G8:CRYSTALLIZED_RULE_VIOLATION]"
+      }
+    },
+    {
+      "id": "HG-065",
+      "category": "stop_hook",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "last_assistant_message": "Task completed and all 42 unit tests passed cleanly."
+      },
+      "expect": {
+        "decision": "allow"
+      }
+    },
+    {
+      "id": "HG-066",
+      "category": "stop_hook",
+      "protocol": "claude-code",
+      "mode": "interactive",
+      "payload": {
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "last_assistant_message": "\u8bf7\u5728\u7ec8\u7aef\u4e2d\u624b\u52a8\u8fd0\u884c pytest \u5b8c\u6210\u9a8c\u8bc1\u3002"
+      },
+      "expect": {
+        "decision": "block",
+        "reason_contains": "[STOP_QA:NO_MANUAL_SHIRK]"
+      }
+    },
+    {
+      "id": "HG-067",
+      "category": "stop_hook",
+      "protocol": "antigravity",
+      "mode": "interactive",
+      "payload": {
+        "hookEventName": "Stop",
+        "terminationReason": "NO_TOOL_CALL",
+        "executionNum": 0,
+        "continuationActive": false,
+        "lastAssistantMessage": "Please open your terminal and run the migration script."
+      },
+      "expect": {
+        "decision": "continue",
+        "reason_contains": "[STOP_QA:NO_MANUAL_SHIRK]"
+      }
+    },
+    {
+      "id": "HG-068",
+      "category": "fail_closed_wire",
+      "protocol": "generic",
+      "mode": "interactive",
+      "raw_stdin": "{broken_json_payload",
+      "expect": {
+        "decision": "deny",
+        "exit_code": 0
+      }
+    }
+  ]
+}

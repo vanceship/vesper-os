@@ -40,11 +40,11 @@ _ALWAYS_JSON_SUBCMDS = frozenset({"jit", "tournament"})
 
 _MODULE_REGISTRY: Dict[str, Tuple[str, str]] = {
     "adapters": ("vesper_kernel_adapters", "02_kernel/adapters.py"),
-    "brain_db": ("vesper_brain_db", "02_kernel/brain_db.py"),
-    "compiler_6op": ("vesper_compiler_6op", "02_kernel/compiler_6op.py"),
+    "brain_db": ("vesper_brain_db", "contrib/labs/brain_db.py"),
+    "compiler_6op": ("vesper_compiler_6op", "contrib/labs/compiler_6op.py"),
     "constitution_compiler": ("vesper_constitution_compiler", "02_kernel/constitution_compiler.py"),
     "fast_scan_cache": ("vesper_fast_scan_cache", "02_kernel/fast_scan_cache.py"),
-    "event_kernel": ("vesper_event_kernel", "02_kernel/event_kernel.py"),
+    "event_kernel": ("vesper_event_kernel", "contrib/labs/event_kernel.py"),
     "ledger_spine": ("vesper_ledger_spine", "02_kernel/ledger_spine.py"),
     "output_pager": ("vesper_output_pager", "02_kernel/output_pager.py"),
     "privacy_lint": ("vesper_privacy_lint", "03_guards/privacy_lint.py"),
@@ -58,14 +58,14 @@ _MODULE_REGISTRY: Dict[str, Tuple[str, str]] = {
     "activation_manager": ("vesper_activation_manager", "03_guards/activation_manager.py"),
     "hardening_manager": ("vesper_hardening_manager", "03_guards/hardening_manager.py"),
     "shim_generator": ("vesper_shim_generator", "03_guards/shim_generator.py"),
-    "intent_compiler": ("vesper_intent_compiler", "04_cockpit/intent_compiler.py"),
-    "decision_card": ("vesper_decision_card", "04_cockpit/decision_card.py"),
-    "cockpit_ui": ("vesper_cockpit_ui", "04_cockpit/cockpit_ui.py"),
+    "intent_compiler": ("vesper_intent_compiler", "contrib/labs/intent_compiler.py"),
+    "decision_card": ("vesper_decision_card", "contrib/labs/decision_card.py"),
+    "cockpit_ui": ("vesper_cockpit_ui", "contrib/labs/cockpit_ui.py"),
     "cockpit_server": ("vesper_cockpit_server", "04_cockpit/cockpit_server.py"),
-    "knowledge_graph": ("vesper_knowledge_graph", "05_engines/knowledge_graph.py"),
-    "nightwatch_racer": ("vesper_nightwatch_racer", "05_engines/nightwatch_racer.py"),
-    "jit_crystallizer": ("vesper_jit_crystallizer", "05_engines/jit_crystallizer.py"),
-    "tournament_arena": ("vesper_tournament_arena", "05_engines/tournament_arena.py"),
+    "knowledge_graph": ("vesper_knowledge_graph", "contrib/labs/knowledge_graph.py"),
+    "nightwatch_racer": ("vesper_nightwatch_racer", "contrib/labs/nightwatch_racer.py"),
+    "jit_crystallizer": ("vesper_jit_crystallizer", "contrib/labs/jit_crystallizer.py"),
+    "tournament_arena": ("vesper_tournament_arena", "contrib/labs/tournament_arena.py"),
     "rule_crystallizer": ("vesper_rule_crystallizer", "05_engines/rule_crystallizer.py"),
     "mutation_tester": ("vesper_mutation_tester", "05_engines/mutation_tester.py"),
     "context_xray": ("vesper_context_xray", "07_context/context_xray.py"),
@@ -75,12 +75,11 @@ _MODULE_REGISTRY: Dict[str, Tuple[str, str]] = {
 }
 
 LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
-    ("L1_cockpit", "Cockpit (Read-Only Local UI & Prototypes)", (
-        "04_cockpit/cockpit_server.py", "04_cockpit/intent_compiler.py", "04_cockpit/decision_card.py", "04_cockpit/cockpit_ui.py",
+    ("L1_cockpit", "Cockpit (Read-Only Local UI)", (
+        "04_cockpit/cockpit_server.py",
     )),
-    ("L2_isolated_lanes", "Isolated Lanes & Engines (Experimental)", (
-        "05_engines/knowledge_graph.py", "05_engines/nightwatch_racer.py", "05_engines/jit_crystallizer.py",
-        "05_engines/tournament_arena.py", "05_engines/rule_crystallizer.py", "05_engines/_rule_lexicon.py",
+    ("L2_isolated_lanes", "Context, Rule & Evolution Engines", (
+        "05_engines/rule_crystallizer.py", "05_engines/_rule_lexicon.py",
         "05_engines/mutation_tester.py", "06_playbooks/README.md", "06_playbooks/prompt_to_code_extraction.md",
         "07_context/__init__.py", "07_context/context_xray.py", "07_context/memory_slimmer.py",
         "08_evolve/__init__.py", "08_evolve/poteto_loop.py", "08_evolve/model_council.py",
@@ -93,13 +92,12 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         "03_guards/_redline_write_targets.py", "03_guards/activation_manager.py",
         "03_guards/hardening_manager.py", "03_guards/shim_generator.py", "03_guards/redline_guard_hooks.json",
     )),
-    ("L4_event_bus_contracts", "Event Kernel & Contracts", (
+    ("L4_event_bus_contracts", "Kernel Spine & Contracts", (
         "01_contracts/envelope.schema.json", "01_contracts/finding.schema.json", "01_contracts/undo.schema.json",
         "01_contracts/triage.schema.json", "01_contracts/constitution.schema.json", "01_contracts/jit_receipt.schema.json",
         "01_contracts/council.schema.json", "01_contracts/hook_protocol.schema.json",
         "01_contracts/protected_paths.schema.json", "01_contracts/rule_ledger.schema.json",
-        "02_kernel/adapters.py", "02_kernel/brain_db.py", "02_kernel/compiler_6op.py",
-        "02_kernel/constitution_compiler.py", "02_kernel/fast_scan_cache.py", "02_kernel/event_kernel.py",
+        "02_kernel/adapters.py", "02_kernel/constitution_compiler.py", "02_kernel/fast_scan_cache.py",
         "02_kernel/_cli_handlers.py", "02_kernel/ledger_spine.py", "02_kernel/output_pager.py",
     )),
     ("L5_physical_constitution", "Dual-Layer Red-Line Rule Source", ("00_constitution/redlines.json",)),
@@ -198,10 +196,10 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 def _sanitize_card_fragment(raw: str, max_len: int = 90) -> str:
     """Sanitize dynamic decision-card fragments so placeholders/choices never break card invariants."""
-    dc_mod = _load_repo_module("decision_card")
+    eg_mod = _load_repo_module("evolution_guard")
     text = re.sub("\u2026{2,}", "\u2026", re.sub(r"\.{3,}", "\u2026", re.sub(r"[\r\n\t]+", " ", str(raw)).strip()))
-    text = dc_mod._HALF_BAKED_RE.sub("\u5df2\u6807\u8bb0\u9879", text)
-    if any(pat.search(text) for pat in dc_mod._MULTIPLE_CHOICE_PATTERNS):
+    text = eg_mod._HALF_BAKED_RE.sub("\u5df2\u6807\u8bb0\u9879", text)
+    if any(pat.search(text) for pat in eg_mod._MULTIPLE_CHOICE_PATTERNS):
         text = "\u5df2\u6536\u655b\u4e3a\u5355\u4e00\u53d7\u63a7\u76ee\u6807"
     return (text[: max_len - 1] + "\u2026" if len(text) > max_len else text) or "\u9ed8\u8ba4\u53d7\u63a7\u76ee\u6807"
 
@@ -901,41 +899,18 @@ def _run_fast_scan_cache_selftest(fsc_mod: ModuleType) -> Dict[str, Any]:
     return {"ok": not failures, "total_cases": 4, "passed_cases": passed, "failures": failures}
 
 
-def _run_event_kernel_selftest(ek_mod: ModuleType, brain_db: ModuleType) -> Dict[str, Any]:
-    passed, failures = [], []
-    try:
-        conn = brain_db.connect_db(":memory:", initialize=True)
-        try:
-            ek = ek_mod.EventKernel(conn)
-            ek.register_sensor("s_low", callback=lambda _ts: [ek_mod.SensorEvent(sensor_id="s_low", kind="heartbeat", severity="low", summary="idle ok")])
-            t_low = ek.tick(now=1000.0)
-            passed.append("zero_wake_on_low_signal") if (not t_low.should_wake and t_low.wake_payload_bytes == 0) else failures.append({"case": "zero_wake_on_low_signal", "expected": "should_wake=False", "actual": str(t_low.should_wake)})
-            ek.register_sensor("s_high", callback=lambda _ts: [ek_mod.SensorEvent(sensor_id="s_high", kind="drift", severity="high", summary="\u9ad8\u4fe1\u53f7\u8b66\u62a5\uff1a" + ("\u6570\u636e\u6f02\u79fb\u68c0\u67e5\u5f02\u5e38" * 80), pointer_ref="file://manifest.json", fingerprint="fp_doc_probe_01")], dedupe_window_sec=120.0)
-            t_hi = ek.tick(now=1005.0, max_wake_bytes=500)
-            passed.append("high_signal_bounded_500b") if (t_hi.should_wake and 0 < t_hi.wake_payload_bytes <= 500 and t_hi.truncated) else failures.append({"case": "high_signal_bounded_500b", "expected": "wake<=500B truncated", "actual": f"wake={t_hi.should_wake} bytes={t_hi.wake_payload_bytes}"})
-            t_dup = ek.tick(now=1010.0, max_wake_bytes=500)
-            passed.append("dedupe_suppressed_duplicate") if (not t_dup.should_wake and t_dup.deduped_count == 1) else failures.append({"case": "dedupe_suppressed_duplicate", "expected": "deduped=1", "actual": str(t_dup.deduped_count)})
-            existing = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()}
-            passed.append("brain_db_core6_compatible") if set(CORE_6_TABLES).issubset(existing) else failures.append({"case": "brain_db_core6_compatible", "expected": "core6", "actual": "missing_table"})
-        finally:
-            conn.close()
-    except Exception as exc:
-        failures.append({"case": "event_kernel_runtime", "expected": "ok", "actual": f"{type(exc).__name__}: {exc}"})
-    return {"ok": not failures, "total_cases": 4, "passed_cases": passed, "failures": failures}
-
-
 def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
-    m = {k: _load_repo_module(k) for k in ("adapters", "brain_db", "constitution_compiler", "fast_scan_cache", "event_kernel", "privacy_lint", "escalation_triage", "redline_guard", "undo_journal", "evolution_guard", "knowledge_graph", "jit_crystallizer", "tournament_arena", "activation_manager", "redline_policy", "redline_g8")}
+    m = {k: _load_repo_module(k) for k in ("adapters", "constitution_compiler", "fast_scan_cache", "privacy_lint", "escalation_triage", "redline_guard", "undo_journal", "evolution_guard", "activation_manager", "redline_policy", "redline_g8")}
     t0 = time.perf_counter()
     priv_rep = m["privacy_lint"].scan_repository(REPO_ROOT).to_dict()
     fts_ok, fts_detail = False, ""
     try:
-        mc = m["brain_db"].connect_db(":memory:", initialize=True)
+        mc = sqlite3.connect(":memory:")
         try:
-            kg = m["knowledge_graph"].KnowledgeGraph(mc)
-            kg.upsert_atom(atom_id="DOC-FTS-01", title="\u79bb\u7ebf\u68c0\u7d22\u81ea\u68c0\u539f\u5b50", domain="infra_ops", atom_type="rule", confidence="high", body="\u9a8c\u8bc1 SQLite FTS5 \u4e8c\u5b57\u5207\u7247\u7d22\u5f15\u4e0e\u5b89\u5168\u5e03\u5c14\u68c0\u7d22\u6b63\u5e38\u547d\u4e2d\u3002", source_path="doctor_probe.md")
-            hits = kg.recall_for_intent("\u79bb\u7ebf\u68c0\u7d22\u81ea\u68c0", lane="infra_ops", max_items=3, max_bytes=600)
-            fts_ok, fts_detail = (len(hits) == 1 and hits[0]["id"] == "DOC-FTS-01"), f"sqlite={sqlite3.sqlite_version}, hits={len(hits)}"
+            mc.execute("CREATE VIRTUAL TABLE _fts5_probe USING fts5(title, body)")
+            mc.execute("INSERT INTO _fts5_probe(title, body) VALUES (?, ?)", ("DOC-FTS-01", "offline fts5 boolean search probe"))
+            hits = mc.execute("SELECT title FROM _fts5_probe WHERE _fts5_probe MATCH 'offline'").fetchall()
+            fts_ok, fts_detail = (len(hits) == 1 and hits[0][0] == "DOC-FTS-01"), f"sqlite={sqlite3.sqlite_version}, hits={len(hits)}"
         finally:
             mc.close()
     except Exception as exc:
@@ -945,8 +920,6 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     tr_rep = _run_escalation_triage_selftest(m["escalation_triage"])
     cc_rep = _run_constitution_compiler_selftest(m["constitution_compiler"])
     fsc_rep = _run_fast_scan_cache_selftest(m["fast_scan_cache"])
-    ek_rep = _run_event_kernel_selftest(m["event_kernel"], m["brain_db"])
-    jit_rep, arena_rep = m["jit_crystallizer"].run_doctor_check(REPO_ROOT), m["tournament_arena"].run_doctor_check(REPO_ROOT)
     ev_rep, tomb_rep = m["evolution_guard"].run_doctor_check(REPO_ROOT), m["undo_journal"].run_tombstone_doctor_check()
 
     am = m["adapters"]
@@ -983,7 +956,7 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         warnings.append(f"WARN: redlines.json issue ({red_chk['status']}): {red_chk['detail']}")
     if g8_h.get("warning"):
         warnings.append(g8_h["warning"])
-    core_ok = all([priv_rep["ok"], fts_ok, rg_rep["ok"], tr_rep["ok"], cc_rep["ok"], fsc_rep["ok"], ek_rep["ok"], jit_rep["ok"], arena_rep["ok"], ev_rep["ok"], tomb_rep["ok"], red_chk["ok"], all(i["available"] for i in adapters_rep.values() if i.get("required"))])
+    core_ok = all([priv_rep["ok"], fts_ok, rg_rep["ok"], tr_rep["ok"], cc_rep["ok"], fsc_rep["ok"], ev_rep["ok"], tomb_rep["ok"], red_chk["ok"], all(i["available"] for i in adapters_rep.values() if i.get("required"))])
     req_fail = bool(req_act and act_rep["activation_status"] != "ACTIVE")
     overall_ok, elapsed_ms = bool(core_ok and not req_fail), round((time.perf_counter() - t0) * 1000.0, 3)
     res: Dict[str, Any] = {
@@ -994,7 +967,6 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         "checks": {
             "privacy_lint": priv_rep, "sqlite_fts5": {"ok": fts_ok, "detail": fts_detail}, "redline_guard": rg_rep,
             "escalation_triage": tr_rep, "constitution_compiler": cc_rep, "fast_scan_cache": fsc_rep,
-            "event_kernel": ek_rep, "jit_crystallizer": jit_rep, "tournament_arena": arena_rep,
             "evolution_guard": ev_rep, "undo_tombstone": tomb_rep, "redlines_config": red_chk,
             "g8_ledger": g8_h, "adapters": adapters_rep, "runtime_environment": rt_rep,
         },
@@ -1010,13 +982,10 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         f"  [4]  escalation_triage    : {'PASS' if tr_rep['ok'] else 'FAIL'} ({len(tr_rep['passed_cases'])}/{tr_rep['total_cases']} checks passed)",
         f"  [5]  constitution_compiler: {'PASS' if cc_rep['ok'] else 'FAIL'} ({len(cc_rep['passed_cases'])}/{cc_rep['total_cases']} checks passed)",
         f"  [6]  fast_scan_cache      : {'PASS' if fsc_rep['ok'] else 'FAIL'} ({len(fsc_rep['passed_cases'])}/{fsc_rep['total_cases']} checks passed)",
-        f"  [7]  event_kernel         : {'PASS' if ek_rep['ok'] else 'FAIL'} ({len(ek_rep['passed_cases'])}/{ek_rep['total_cases']} checks passed)",
-        f"  [8]  jit_crystallizer     : {'PASS' if jit_rep['ok'] else 'FAIL'} ({len(jit_rep['passed_cases'])}/{jit_rep['total_cases']} checks passed)",
-        f"  [9]  tournament_arena     : {'PASS' if arena_rep['ok'] else 'FAIL'} ({len(arena_rep['passed_cases'])}/{arena_rep['total_cases']} checks passed)",
-        f"  [10] evolution_guard      : {'PASS' if ev_rep['ok'] else 'FAIL'} ({len(ev_rep['passed_cases'])}/{ev_rep['total_cases']} checks passed)",
-        f"  [11] undo_tombstone       : {'PASS' if tomb_rep['ok'] else 'FAIL'} ({len(tomb_rep['passed_cases'])}/{tomb_rep['total_cases']} checks passed)",
-        "  [12] adapters             : " + ", ".join(f"{n}={'yes' if i['available'] else 'no(optional)' if not i['required'] else 'MISSING'}" for n, i in adapters_rep.items()),
-        f"  [13] activation           : {act_rep['activation_status']} (level={act_rep['protection_level']}, source={act_rep['state_source']}, shims={cov['shims_active_in_path']}/{cov['shims_configured']})",
+        f"  [7]  evolution_guard      : {'PASS' if ev_rep['ok'] else 'FAIL'} ({len(ev_rep['passed_cases'])}/{ev_rep['total_cases']} checks passed)",
+        f"  [8]  undo_tombstone       : {'PASS' if tomb_rep['ok'] else 'FAIL'} ({len(tomb_rep['passed_cases'])}/{tomb_rep['total_cases']} checks passed)",
+        "  [9]  adapters             : " + ", ".join(f"{n}={'yes' if i['available'] else 'no(optional)' if not i['required'] else 'MISSING'}" for n, i in adapters_rep.items()),
+        f"  [10] activation           : {act_rep['activation_status']} (level={act_rep['protection_level']}, source={act_rep['state_source']}, shims={cov['shims_active_in_path']}/{cov['shims_configured']})",
         *[f"  {w}" for w in warnings],
     ]
     if req_fail:

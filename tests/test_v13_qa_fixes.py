@@ -32,8 +32,8 @@ import unittest
 from tests._loader import REPO_ROOT, load_vesper_module
 
 rg = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
-nwr = load_vesper_module("vesper_nightwatch_racer", "05_engines/nightwatch_racer.py")
-ek = load_vesper_module("vesper_event_kernel", "02_kernel/event_kernel.py")
+nwr = load_vesper_module("vesper_nightwatch_racer", "contrib/labs/nightwatch_racer.py")
+ek = load_vesper_module("vesper_event_kernel", "contrib/labs/event_kernel.py")
 VESPER_CLI = REPO_ROOT / "vesper.py"
 
 DOT_ENV = "." + "e" + "nv"

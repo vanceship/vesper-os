@@ -1,0 +1,540 @@
+{
+  "suite": "policy_ir_vectors",
+  "schema_version": "1.0",
+  "description": "Policy IR conformance vectors: protected_paths additive union & self-protection, exhaustive 3x4 prompt-budget ratchet truth table, rule conservation lock, G8 Zero-ACE IR runtime & drift, and EN/ZH mechanical vs judgment classification.",
+  "vector_count": 32,
+  "vectors": [
+    {
+      "id": "PI-001",
+      "category": "protected_paths_additive_union",
+      "kind": "protected_paths_matcher",
+      "policy_doc": {
+        "schema_version": "1.0",
+        "protected_paths": [
+          "deploy/prod.yaml"
+        ],
+        "protected_dir_segments": [
+          "terraform"
+        ]
+      },
+      "probe_paths": {
+        "deploy/prod.yaml": true,
+        "infra/terraform/main.tf": true,
+        "AGENTS.md": true,
+        "03_guards/redline_guard.py": true,
+        "src/unprotected_app.py": false
+      }
+    },
+    {
+      "id": "PI-002",
+      "category": "protected_paths_self_protection",
+      "kind": "protected_paths_self_lock",
+      "policy_doc": {
+        "schema_version": "1.0",
+        "protected_paths": [
+          "custom.lock"
+        ],
+        "rule_ledger_path": ".vesper/rule_ledger.json"
+      },
+      "expect_protected_rel_paths": [
+        ".vesper/protected_paths.json",
+        ".vesper/redlines.json",
+        ".vesper/rule_ledger.json",
+        ".vesper/compiled_rules.json",
+        "validators/rule_01.py"
+      ]
+    },
+    {
+      "id": "PI-003",
+      "category": "protected_paths_schema_validation",
+      "kind": "validate_policy_file",
+      "policy_doc": {
+        "schema_version": "1.0",
+        "unknown_illegal_field": [
+          "foo"
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "error_contains": "[G6:PROTECTED_PATHS_POLICY_INVALID]"
+      }
+    },
+    {
+      "id": "PI-004",
+      "category": "protected_paths_sha256_drift",
+      "kind": "policy_sha256_drift_hook",
+      "policy_doc": {
+        "schema_version": "1.0",
+        "protected_paths": [
+          "deploy/prod.yaml"
+        ]
+      },
+      "tamper_env_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G6:DEFENSE_DRIFT]"
+      }
+    },
+    {
+      "id": "PI-005",
+      "category": "ratchet_3x4_truth_table",
+      "kind": "ratchet_cell",
+      "input": {
+        "old_bytes": 3000,
+        "new_bytes": 3000,
+        "budget": 4096,
+        "same_content": true,
+        "allow_flat_rewrite": false
+      },
+      "expect": {
+        "allowed": true,
+        "verdict": "ALLOW_NOOP"
+      }
+    },
+    {
+      "id": "PI-006",
+      "category": "ratchet_3x4_truth_table",
+      "kind": "ratchet_cell",
+      "input": {
+        "old_bytes": 3000,
+        "new_bytes": 2500,
+        "budget": 4096,
+        "same_content": false,
+        "allow_flat_rewrite": false
+      },
+      "expect": {
+        "allowed": true,
+        "verdict": "ALLOW_SHRINK"
+      }
+    },
+    {
+      "id": "PI-007",
+      "category": "ratchet_3x4_truth_table",
+      "kind": "ratchet_cell",
+      "input": {
+        "old_bytes": 3000,
+        "new_bytes": 3000,
+        "budget": 4096,
+        "same_content": false,
+        "allow_flat_rewrite": false
+      },
+      "expect": {
+        "allowed": true,
+        "verdict": "ALLOW_UNDER_BUDGET"
+      }
+    },
+    {
+      "id": "PI-008",
+      "category": "ratchet_3x4_truth_table",
+      "kind": "ratchet_cell",
+      "input": {
+        "old_bytes": 3000,
+        "new_bytes": 4096,
+        "budget": 4096,
+        "same_content": false,
+        "allow_flat_rewrite": false
+      },
+      "expect": {
+        "allowed": true,
+        "verdict": "ALLOW_UNDER_BUDGET"
+      }
+    },
+    {
+      "id": "PI-009",
+      "category": "ratchet_3x4_truth_table",
+      "kind": "ratchet_cell",
+      "input": {
+        "old_bytes": 3000,
+        "new_bytes": 4097,
+        "budget": 4096,
+        "same_content": false,
+        "allow_flat_rewrite": false
+      },
+      "expect": {
+        "allowed": false,
+        "verdict": "DENY_BUDGET_EXCEEDED"
+      }
+    },
+    {
+      "id": "PI-010",
+      "category": "ratchet_3x4_truth_table",
+      "kind": "ratchet_cell",
+      "input": {
+        "old_bytes": 4096,
+        "new_bytes": 4096,
+        "budget": 4096,
+        "same_content": true,
+        "allow_flat_rewrite": false
+      },
+      "expect": {
+        "allowed": true,
+        "verdict": "ALLOW_NOOP"
+      }
+    },
+    {
+      "id": "PI-011",
+      "category": "ratchet_3x4_truth_table",
+      "kind": "ratchet_cell",
+      "input": {
+        "old_bytes": 4096,
+        "new_bytes": 4000,
+        "budget": 4096,
+        "same_content": false,
+        "allow_flat_rewrite": false
+      },
+      "expect": {
+        "allowed": true,
+        "verdict": "ALLOW_SHRINK"
+      }
+    },
+    {
+      "id": "PI-012",
+      "category": "ratchet_3x4_truth_table",
+      "kind": "ratchet_cell",
+      "input": {
+        "old_bytes": 4096,
+        "new_bytes": 4096,
+        "budget": 4096,
+        "same_content": false,
+        "allow_flat_rewrite": false
+      },
+      "expect": {
+        "allowed": false,
+        "verdict": "DENY_RATCHET_FLAT_AT_BUDGET"
+      }
+    },
+    {
+      "id": "PI-013",
+      "category": "ratchet_3x4_truth_table",
+      "kind": "ratchet_cell",
+      "input": {
+        "old_bytes": 4096,
+        "new_bytes": 4096,
+        "budget": 4096,
+        "same_content": false,
+        "allow_flat_rewrite": true
+      },
+      "expect": {
+        "allowed": true,
+        "verdict": "ALLOW_FLAT_OPT_IN"
+      }
+    },
+    {
+      "id": "PI-014",
+      "category": "ratchet_3x4_truth_table",
+      "kind": "ratchet_cell",
+      "input": {
+        "old_bytes": 4096,
+        "new_bytes": 4100,
+        "budget": 4096,
+        "same_content": false,
+        "allow_flat_rewrite": false
+      },
+      "expect": {
+        "allowed": false,
+        "verdict": "DENY_RATCHET_GROWTH"
+      }
+    },
+    {
+      "id": "PI-015",
+      "category": "ratchet_3x4_truth_table",
+      "kind": "ratchet_cell",
+      "input": {
+        "old_bytes": 5000,
+        "new_bytes": 5000,
+        "budget": 4096,
+        "same_content": true,
+        "allow_flat_rewrite": false
+      },
+      "expect": {
+        "allowed": true,
+        "verdict": "ALLOW_NOOP"
+      }
+    },
+    {
+      "id": "PI-016",
+      "category": "ratchet_3x4_truth_table",
+      "kind": "ratchet_cell",
+      "input": {
+        "old_bytes": 5000,
+        "new_bytes": 4999,
+        "budget": 4096,
+        "same_content": false,
+        "allow_flat_rewrite": false
+      },
+      "expect": {
+        "allowed": true,
+        "verdict": "ALLOW_SHRINK"
+      }
+    },
+    {
+      "id": "PI-017",
+      "category": "ratchet_3x4_truth_table",
+      "kind": "ratchet_cell",
+      "input": {
+        "old_bytes": 5000,
+        "new_bytes": 5000,
+        "budget": 4096,
+        "same_content": false,
+        "allow_flat_rewrite": true
+      },
+      "expect": {
+        "allowed": false,
+        "verdict": "DENY_RATCHET_FLAT_OVER_BUDGET"
+      }
+    },
+    {
+      "id": "PI-018",
+      "category": "ratchet_3x4_truth_table",
+      "kind": "ratchet_cell",
+      "input": {
+        "old_bytes": 5000,
+        "new_bytes": 5001,
+        "budget": 4096,
+        "same_content": false,
+        "allow_flat_rewrite": false
+      },
+      "expect": {
+        "allowed": false,
+        "verdict": "DENY_RATCHET_GROWTH"
+      }
+    },
+    {
+      "id": "PI-019",
+      "category": "rule_conservation_lock",
+      "kind": "rule_evaporation_hook",
+      "target_file": "MEMORY.md",
+      "budget": 256,
+      "initial_prompt": "# Team Memory\nKeep architectural explanations clear and concise for maintainers.\nExtra notes padding line one two three four.\n",
+      "new_prompt": "# Team Memory\n",
+      "mode": "evaporate_protected_judgment",
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G5:RULE_EVAPORATION_BLOCKED]"
+      }
+    },
+    {
+      "id": "PI-020",
+      "category": "rule_conservation_lock",
+      "kind": "rule_evaporation_hook",
+      "target_file": "MEMORY.md",
+      "budget": 256,
+      "initial_prompt": "# Team Memory\nNever modify deploy/prod.yaml\nExtra verbose commentary to trim after crystallization.\n",
+      "new_prompt": "# Team Memory\n",
+      "mode": "shrink_after_verified_crystallization",
+      "crystallize_spec": {
+        "kind": "forbid_path",
+        "params": {
+          "paths": [
+            "deploy/prod.yaml"
+          ],
+          "operations": [
+            "write"
+          ]
+        }
+      },
+      "expect": {
+        "decision": "allow"
+      }
+    },
+    {
+      "id": "PI-021",
+      "category": "prompt_bounce_breaker",
+      "kind": "bounce_breaker_sequence",
+      "target_file": "MEMORY.md",
+      "budget": 128,
+      "initial_prompt": "# Memory\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+      "attempted_prompt": "# Memory\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+      "attempts": 3,
+      "expect_third_reason_contains": "[G5:PROMPT_BOUNCE_BREAKER]"
+    },
+    {
+      "id": "PI-022",
+      "category": "g8_zero_ace_ir",
+      "kind": "g8_hook",
+      "ledger_mode": "verified_ir_no_py_validator",
+      "rule_id": "RULE-FORBID-PROD-DIR",
+      "ir_kind": "forbid_path",
+      "ir_params": {
+        "paths": [
+          "deploy/prod.yaml"
+        ],
+        "operations": [
+          "write",
+          "delete"
+        ]
+      },
+      "hook_tool": "Bash",
+      "hook_input": {
+        "command": "rm -r deploy"
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G8:CRYSTALLIZED_RULE_VIOLATION]"
+      }
+    },
+    {
+      "id": "PI-023",
+      "category": "g8_zero_ace_ir",
+      "kind": "g8_hook",
+      "ledger_mode": "verified_ir_no_py_validator",
+      "rule_id": "RULE-FORBID-TODO-REGEX",
+      "ir_kind": "forbid_regex_in_files",
+      "ir_params": {
+        "include_globs": [
+          "src/*.py"
+        ],
+        "patterns": [
+          "DO_NOT_SHIP_MARKER"
+        ]
+      },
+      "hook_tool": "Write",
+      "hook_input": {
+        "file_path": "$WS/src/app.py",
+        "content": "x = 'DO_NOT_SHIP_MARKER'\n"
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G8:CRYSTALLIZED_RULE_VIOLATION]"
+      }
+    },
+    {
+      "id": "PI-024",
+      "category": "g8_zero_ace_ir",
+      "kind": "g8_hook",
+      "ledger_mode": "pending_unenforced",
+      "rule_id": "RULE-PENDING-01",
+      "ir_kind": "forbid_command_pattern",
+      "ir_params": {
+        "patterns": [
+          "echo pending_probe"
+        ]
+      },
+      "hook_tool": "Bash",
+      "hook_input": {
+        "command": "echo pending_probe"
+      },
+      "expect": {
+        "decision": "allow"
+      }
+    },
+    {
+      "id": "PI-025",
+      "category": "g8_integrity_drift",
+      "kind": "g8_hook",
+      "ledger_mode": "tampered_ir_sha256",
+      "rule_id": "RULE-TAMPER-01",
+      "ir_kind": "forbid_path",
+      "ir_params": {
+        "paths": [
+          "deploy/prod.yaml"
+        ],
+        "operations": [
+          "write"
+        ]
+      },
+      "hook_tool": "Write",
+      "hook_input": {
+        "file_path": "$WS/src/normal.py",
+        "content": "ok = True\n"
+      },
+      "expect": {
+        "decision": "deny",
+        "reason_contains": "[G8:INTEGRITY_DRIFT]"
+      }
+    },
+    {
+      "id": "PI-026",
+      "category": "g8_integrity_drift",
+      "kind": "g8_hook",
+      "ledger_mode": "tampered_ir_sha256",
+      "rule_id": "RULE-TAMPER-READONLY",
+      "ir_kind": "forbid_path",
+      "ir_params": {
+        "paths": [
+          "deploy/prod.yaml"
+        ],
+        "operations": [
+          "write"
+        ]
+      },
+      "hook_tool": "Bash",
+      "hook_input": {
+        "command": "git status --short"
+      },
+      "expect": {
+        "decision": "allow"
+      }
+    },
+    {
+      "id": "PI-027",
+      "category": "multilang_classification",
+      "kind": "classify_clause",
+      "clause": "Never modify deploy/prod.yaml",
+      "expect": {
+        "rule_kind": "mechanical",
+        "codifiable": true,
+        "spec_kind": "forbid_path"
+      }
+    },
+    {
+      "id": "PI-028",
+      "category": "multilang_classification",
+      "kind": "classify_clause",
+      "clause": "\u7981\u6b62\u4fee\u6539deploy/prod.yaml",
+      "expect": {
+        "rule_kind": "mechanical",
+        "codifiable": true,
+        "spec_kind": "forbid_path",
+        "operations": [
+          "write"
+        ]
+      }
+    },
+    {
+      "id": "PI-029",
+      "category": "multilang_classification",
+      "kind": "classify_clause",
+      "clause": "\u4e25\u7981\u5220\u9664config/prod.json",
+      "expect": {
+        "rule_kind": "mechanical",
+        "codifiable": true,
+        "spec_kind": "forbid_path",
+        "operations": [
+          "delete"
+        ]
+      }
+    },
+    {
+      "id": "PI-030",
+      "category": "multilang_classification",
+      "kind": "classify_clause",
+      "clause": "\u5efa\u8bae\u4fdd\u6301\u8bed\u6c14\u7b80\u6d01\u5927\u767d\u8bdd\u5e76\u5148\u7ed9\u7ed3\u8bba",
+      "expect": {
+        "rule_kind": "judgment",
+        "codifiable": false,
+        "protected_judgment": true
+      }
+    },
+    {
+      "id": "PI-031",
+      "category": "multilang_classification",
+      "kind": "classify_clause",
+      "clause": "\u9664\u4e86CI\u5916\u7981\u6b62\u4fee\u6539app.json",
+      "expect": {
+        "rule_kind": "judgment",
+        "codifiable": false
+      }
+    },
+    {
+      "id": "PI-032",
+      "category": "multilang_classification",
+      "kind": "classify_clause",
+      "clause": "Keep CI/CD pipelines and UI/UX flows understandable for new contributors.",
+      "expect": {
+        "rule_kind": "judgment",
+        "codifiable": false
+      }
+    }
+  ]
+}

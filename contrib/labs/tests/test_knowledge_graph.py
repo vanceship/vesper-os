@@ -8,9 +8,12 @@ import tempfile
 import unittest
 from typing import List, Tuple
 
-from tests._loader import load_vesper_module
+import sys
+if str(Path(__file__).resolve().parents[3]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from contrib.labs.tests._loader import load_vesper_module
 
-kg_mod = load_vesper_module("vesper_knowledge_graph", "05_engines/knowledge_graph.py")
+kg_mod = load_vesper_module("vesper_knowledge_graph", "contrib/labs/knowledge_graph.py")
 
 
 def _write_60_synthetic_atoms(root: Path) -> Tuple[int, int]:

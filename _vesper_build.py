@@ -50,7 +50,11 @@ EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
         ".mypy_cache",
         ".ruff_cache",
         "build",
+        "conformance",
+        "contrib",
+        "crates",
         "dist",
+        "target",
         "tests",
         "docs",
     }

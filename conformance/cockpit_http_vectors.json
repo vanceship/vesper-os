@@ -1,0 +1,288 @@
+{
+  "suite": "cockpit_http_vectors",
+  "schema_version": "1.0",
+  "description": "127.0.0.1 read-only cockpit HTTP vectors: Host/Origin/Sec-Fetch-Site/Method/Token 403/405/409 precedence, HEAD zero-body framing, CSP/no-CORS headers, \\u003c script escaping, and 64KB boundary-straddling secret redaction.",
+  "vector_count": 17,
+  "vectors": [
+    {
+      "id": "CK-001",
+      "category": "shell_get_security_headers",
+      "kind": "http_request",
+      "method": "GET",
+      "path": "/",
+      "headers": {
+        "Host": "127.0.0.1:$PORT"
+      },
+      "expect": {
+        "status": 200,
+        "require_security_headers": true,
+        "forbid_cors": true,
+        "body_not_contains": [
+          "CANARY_WS_PRIVATE_MARKER",
+          "innerHTML"
+        ]
+      }
+    },
+    {
+      "id": "CK-002",
+      "category": "precedence_host_beats_method_and_token",
+      "kind": "http_request",
+      "method": "POST",
+      "path": "/api/snapshot",
+      "headers": {
+        "Host": "evil.attacker.invalid"
+      },
+      "expect": {
+        "status": 403,
+        "json_error_contains": "Forbidden Host header",
+        "require_security_headers": true
+      }
+    },
+    {
+      "id": "CK-003",
+      "category": "precedence_duplicate_host_rejected",
+      "kind": "raw_http",
+      "raw_lines": [
+        "GET / HTTP/1.1",
+        "Host: 127.0.0.1:$PORT",
+        "Host: evil.attacker.invalid"
+      ],
+      "expect": {
+        "status": 403,
+        "json_error_contains": "Forbidden Host header"
+      }
+    },
+    {
+      "id": "CK-004",
+      "category": "precedence_origin_beats_method",
+      "kind": "http_request",
+      "method": "POST",
+      "path": "/api/snapshot",
+      "headers": {
+        "Host": "127.0.0.1:$PORT",
+        "Origin": "https://evil.example"
+      },
+      "expect": {
+        "status": 403,
+        "json_error_contains": "Forbidden cross-origin request"
+      }
+    },
+    {
+      "id": "CK-005",
+      "category": "precedence_sec_fetch_site",
+      "kind": "http_request",
+      "method": "GET",
+      "path": "/api/snapshot",
+      "headers": {
+        "Host": "127.0.0.1:$PORT",
+        "Sec-Fetch-Site": "cross-site",
+        "X-Vesper-Token": "$TOKEN"
+      },
+      "expect": {
+        "status": 403,
+        "json_error_contains": "Forbidden cross-origin request"
+      }
+    },
+    {
+      "id": "CK-006",
+      "category": "precedence_method_405_beats_missing_token",
+      "kind": "http_request",
+      "method": "POST",
+      "path": "/api/snapshot",
+      "headers": {
+        "Host": "127.0.0.1:$PORT"
+      },
+      "expect": {
+        "status": 405,
+        "allow_header": "GET, HEAD",
+        "json_error_contains": "Method not allowed"
+      }
+    },
+    {
+      "id": "CK-007",
+      "category": "options_405_no_cors",
+      "kind": "http_request",
+      "method": "OPTIONS",
+      "path": "/api/snapshot",
+      "headers": {
+        "Host": "127.0.0.1:$PORT"
+      },
+      "expect": {
+        "status": 405,
+        "forbid_cors": true,
+        "require_security_headers": true
+      }
+    },
+    {
+      "id": "CK-008",
+      "category": "shell_query_param_forbidden",
+      "kind": "http_request",
+      "method": "GET",
+      "path": "/?token=$TOKEN",
+      "headers": {
+        "Host": "127.0.0.1:$PORT"
+      },
+      "expect": {
+        "status": 403,
+        "json_error_contains": "Query parameters forbidden"
+      }
+    },
+    {
+      "id": "CK-009",
+      "category": "api_query_token_forbidden_even_with_header",
+      "kind": "http_request",
+      "method": "GET",
+      "path": "/api/snapshot?token=$TOKEN",
+      "headers": {
+        "Host": "127.0.0.1:$PORT",
+        "X-Vesper-Token": "$TOKEN"
+      },
+      "expect": {
+        "status": 403,
+        "json_error_contains": "Token query parameter forbidden"
+      }
+    },
+    {
+      "id": "CK-010",
+      "category": "api_missing_or_wrong_token",
+      "kind": "http_request",
+      "method": "GET",
+      "path": "/api/snapshot",
+      "headers": {
+        "Host": "127.0.0.1:$PORT",
+        "X-Vesper-Token": "wrong-token-value"
+      },
+      "expect": {
+        "status": 403,
+        "json_error_contains": "Missing or invalid X-Vesper-Token"
+      }
+    },
+    {
+      "id": "CK-011",
+      "category": "api_snapshot_authenticated_200",
+      "kind": "http_request",
+      "method": "GET",
+      "path": "/api/snapshot",
+      "headers": {
+        "Host": "127.0.0.1:$PORT",
+        "X-Vesper-Token": "$TOKEN"
+      },
+      "expect": {
+        "status": 200,
+        "json_schema_version": "1.0",
+        "require_security_headers": true,
+        "forbid_cors": true
+      }
+    },
+    {
+      "id": "CK-012",
+      "category": "head_zero_body_framing_api",
+      "kind": "http_head_framing",
+      "path": "/api/snapshot",
+      "with_token": true,
+      "expect": {
+        "status": 200,
+        "zero_body_bytes": true,
+        "content_length_matches_get": true
+      }
+    },
+    {
+      "id": "CK-013",
+      "category": "head_zero_body_framing_shell",
+      "kind": "http_head_framing",
+      "path": "/",
+      "with_token": false,
+      "expect": {
+        "status": 200,
+        "zero_body_bytes": true,
+        "content_length_matches_get": true
+      }
+    },
+    {
+      "id": "CK-014",
+      "category": "tampered_page_409_conflict",
+      "kind": "http_request",
+      "method": "GET",
+      "path": "/api/page?id=$TAMPERED_PAGE_ID",
+      "headers": {
+        "Host": "127.0.0.1:$PORT",
+        "X-Vesper-Token": "$TOKEN"
+      },
+      "expect": {
+        "status": 409,
+        "json_error_contains": "SHA-256 mismatch",
+        "body_not_contains": [
+          "FORGED_TAMPER_PAYLOAD"
+        ]
+      }
+    },
+    {
+      "id": "CK-015",
+      "category": "page_400_and_404",
+      "kind": "http_request",
+      "method": "GET",
+      "path": "/api/page?id=page-nonexistent99",
+      "headers": {
+        "Host": "127.0.0.1:$PORT",
+        "X-Vesper-Token": "$TOKEN"
+      },
+      "expect": {
+        "status": 404,
+        "json_error_contains": "Page not found"
+      }
+    },
+    {
+      "id": "CK-016",
+      "category": "json_script_u003c_escaping",
+      "kind": "json_script_escape",
+      "payload": {
+        "xss": "</script><script>alert('xss')</script>",
+        "amp": "a&b",
+        "line_seps": "line1\u2028line2\u2029line3"
+      },
+      "expect": {
+        "must_contain": [
+          "\\u003c/script\\u003e",
+          "\\u0026",
+          "\\u2028",
+          "\\u2029"
+        ],
+        "must_not_contain": [
+          "</script>",
+          "<script>"
+        ]
+      }
+    },
+    {
+      "id": "CK-017",
+      "category": "boundary_straddling_secret_redaction",
+      "kind": "boundary_secret_redaction",
+      "max_preview_bytes": 65536,
+      "chunks": [
+        {
+          "repeat": "A",
+          "count": 65522
+        },
+        "\nTOKEN=sk-",
+        "proj-",
+        "BoundaryStraddleSecret9876543210abcdef\n",
+        "-----BE",
+        "GIN PRIVATE KEY-----\nMIIBVwIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7\n-----END PRIVATE KEY-----\n",
+        {
+          "repeat": "B",
+          "count": 1024
+        }
+      ],
+      "expect": {
+        "must_contain": [
+          "[REDACTED]"
+        ],
+        "must_not_contain": [
+          "BoundaryStraddleSecret",
+          "sk-proj-",
+          "PRIVATE KEY"
+        ]
+      }
+    }
+  ]
+}

@@ -10,9 +10,11 @@ import time
 import unittest
 from typing import Dict, List
 
-from tests._loader import load_vesper_module
+if str(Path(__file__).resolve().parents[3]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from contrib.labs.tests._loader import load_vesper_module
 
-racer_mod = load_vesper_module("vesper_nightwatch_racer", "05_engines/nightwatch_racer.py")
+racer_mod = load_vesper_module("vesper_nightwatch_racer", "contrib/labs/nightwatch_racer.py")
 
 
 def _make_standard_oracle(candidate: Dict[str, object], work_dir: Path) -> Dict[str, object]:

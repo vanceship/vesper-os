@@ -18,9 +18,13 @@ import json
 import statistics
 import unittest
 
-from tests._loader import load_vesper_module
+from pathlib import Path
+import sys
+if str(Path(__file__).resolve().parents[3]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from contrib.labs.tests._loader import load_vesper_module
 
-compiler_6op = load_vesper_module("vesper_compiler_6op", "02_kernel/compiler_6op.py")
+compiler_6op = load_vesper_module("vesper_compiler_6op", "contrib/labs/compiler_6op.py")
 
 
 def _build_weekly_1000_fixtures() -> tuple[list[dict], list[dict]]:

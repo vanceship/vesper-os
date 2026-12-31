@@ -30,10 +30,10 @@ from typing import Any, Dict, List, Sequence
 
 from tests._loader import REPO_ROOT, load_vesper_module
 
-brain_db = load_vesper_module("vesper_brain_db", "02_kernel/brain_db.py")
+brain_db = load_vesper_module("vesper_brain_db", "contrib/labs/brain_db.py")
 cc_mod = load_vesper_module("vesper_constitution_compiler", "02_kernel/constitution_compiler.py")
 fsc_mod = load_vesper_module("vesper_fast_scan_cache", "02_kernel/fast_scan_cache.py")
-ek_mod = load_vesper_module("vesper_event_kernel", "02_kernel/event_kernel.py")
+ek_mod = load_vesper_module("vesper_event_kernel", "contrib/labs/event_kernel.py")
 VESPER_CLI = REPO_ROOT / "vesper.py"
 
 

@@ -1,0 +1,1140 @@
+#!/usr/bin/env python3
+"""Cross-language black-box Conformance Vector Oracle Runner (`conformance/run_oracle.py`).
+
+100% Python 3.9+ stdlib, pure ASCII (`byte < 128`).
+Executes all 5 conformance vector suites (`>= 132` vectors) end-to-end against the
+Python reference Oracle, and optionally runs differential verification against a
+compiled Rust `vesper` binary when `--rust-bin PATH` is provided (for M1+ parity).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+from types import ModuleType
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+import zipfile
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CONFORMANCE_DIR = Path(__file__).resolve().parent
+
+SUITE_FILES: Tuple[str, ...] = (
+    "hook_guard_vectors.json",
+    "pager_exec_vectors.json",
+    "policy_ir_vectors.json",
+    "cockpit_http_vectors.json",
+    "ablate_scoring_vectors.json",
+)
+
+
+def _load_mod(alias: str, rel_path: str) -> ModuleType:
+    if alias in sys.modules:
+        return sys.modules[alias]
+    target = (REPO_ROOT / rel_path).resolve()
+    spec = importlib.util.spec_from_file_location(alias, str(target))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load {target}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[alias] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _subst(obj: Any, mapping: Mapping[str, str]) -> Any:
+    if isinstance(obj, str):
+        out = obj
+        for k, v in mapping.items():
+            out = out.replace(k, v)
+        return out
+    if isinstance(obj, list):
+        return [_subst(item, mapping) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _subst(v, mapping) for k, v in obj.items()}
+    return obj
+
+
+def _normalize_hook_response(protocol: str, parsed_payload: Optional[Dict[str, Any]], resp: Dict[str, Any]) -> Tuple[str, str, bool]:
+    """Return `(decision, reason, has_rewrite)` across claude-code, antigravity, and generic wire formats."""
+    is_stop = False
+    if isinstance(parsed_payload, dict):
+        ev = parsed_payload.get("hook_event_name") or parsed_payload.get("hookEventName") or parsed_payload.get("event")
+        is_stop = (ev == "Stop")
+
+    if protocol == "claude-code":
+        if is_stop:
+            if not resp:
+                return "allow", "", False
+            return str(resp.get("decision", "allow")), str(resp.get("reason", "")), False
+        hso = resp.get("hookSpecificOutput")
+        if isinstance(hso, dict):
+            dec = str(hso.get("permissionDecision", ""))
+            reason = str(hso.get("permissionDecisionReason", ""))
+            has_rw = "updatedInput" in hso and hso["updatedInput"] is not None
+            return dec, reason, has_rw
+        return str(resp.get("decision", "deny")), str(resp.get("reason", "")), False
+
+    if protocol == "antigravity":
+        dec = str(resp.get("decision", ""))
+        reason = str(resp.get("reason", ""))
+        has_rw = "overwrite" in resp and resp["overwrite"] is not None
+        return dec, reason, has_rw
+
+    # generic
+    dec = str(resp.get("decision", ""))
+    reason = str(resp.get("reason", ""))
+    has_rw = "updated_input" in resp and resp["updated_input"] is not None
+    return dec, reason, has_rw
+
+
+def _run_hook_guard_suite(doc: Dict[str, Any], rust_bin: Optional[Path]) -> Tuple[int, List[str]]:
+    rg = _load_mod("vesper_oracle_rg", "03_guards/redline_guard.py")
+    rc_mod = _load_mod("vesper_oracle_rc", "05_engines/rule_crystallizer.py")
+    g8_mod = _load_mod("vesper_oracle_g8", "03_guards/_redline_g8.py")
+
+    failures: List[str] = []
+    passed = 0
+
+    for vec in doc["vectors"]:
+        vid = vec["id"]
+        tmp_base = Path(tempfile.mkdtemp(prefix=f"vesper_hg_{vid}_")).resolve()
+        # Separate scratch directory under /tmp for G3 scratch tiering tests
+        scratch_dir = Path(tempfile.mkdtemp(prefix=f"vesper_g3_{vid}_", dir="/tmp"))
+        try:
+            ws = tmp_base / "ws"
+            ws.mkdir()
+            (ws / "README.md").write_text("# Sample Workspace\n", encoding="utf-8")
+            (ws / ".env.example").write_text("DEMO_FLAG=1\n", encoding="utf-8")
+            (ws / "AGENTS.md").write_text("# Protected Agents Rules\n", encoding="utf-8")
+            (ws / "CLAUDE.md").write_text("# Protected Claude Rules\n", encoding="utf-8")
+            (ws / "SOUL.md").write_text("# Protected Soul\n", encoding="utf-8")
+            (ws / "03_guards").mkdir()
+            (ws / "03_guards" / "redline_guard.py").write_text("# guard\n", encoding="utf-8")
+            (ws / ".git" / "hooks").mkdir(parents=True)
+            (ws / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            scratch_sub = scratch_dir / "sub_work"
+            scratch_sub.mkdir()
+            (scratch_sub / "a.txt").write_text("temp\n", encoding="utf-8")
+            scratch_file = scratch_dir / "single.tmp"
+            scratch_file.write_text("temp\n", encoding="utf-8")
+            ext_target = tmp_base / "outside_dir"
+            ext_target.mkdir()
+            scratch_symlink = scratch_dir / "sym_link"
+            os.symlink(str(ext_target), str(scratch_symlink))
+
+            setup = vec.get("setup") or {}
+            for rel, content in (setup.get("write_files") or {}).items():
+                fp = ws / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(content, encoding="utf-8")
+
+            for tar_name, members in (setup.get("tar_archives") or {}).items():
+                tp = ws / tar_name
+                with tarfile.open(tp, "w") as tf:
+                    for mname, mcontent in members.items():
+                        raw_m = mcontent.encode("utf-8")
+                        ti = tarfile.TarInfo(name=mname)
+                        ti.size = len(raw_m)
+                        tf.addfile(ti, io.BytesIO(raw_m))
+
+            for zip_name, members in (setup.get("zip_archives") or {}).items():
+                zp = ws / zip_name
+                with zipfile.ZipFile(zp, "w") as zf:
+                    for mname, mcontent in members.items():
+                        zf.writestr(mname, mcontent.encode("utf-8"))
+
+            if "crystallized_rule" in setup:
+                cr = setup["crystallized_rule"]
+                ir_obj = rc_mod.build_canonical_ir(cr["kind"], cr["params"])
+                ir_sha = g8_mod.compute_ir_sha256(ir_obj)
+                vesper_dir = ws / ".vesper"
+                vesper_dir.mkdir(parents=True, exist_ok=True)
+                ledger_doc = {
+                    "schema_version": "1.0",
+                    "rules": [
+                        {
+                            "rule_id": cr["rule_id"],
+                            "title": "Oracle crystallized rule",
+                            "origin": "pure_spec",
+                            "codifiable": True,
+                            "status": "verified",
+                            "ir": ir_obj,
+                            "ir_sha256": ir_sha,
+                        }
+                    ],
+                }
+                (vesper_dir / "rule_ledger.json").write_text(json.dumps(ledger_doc, indent=2), encoding="utf-8")
+                pol_doc = {"schema_version": "1.0", "rule_ledger_path": ".vesper/rule_ledger.json"}
+                (vesper_dir / "protected_paths.json").write_text(json.dumps(pol_doc, indent=2), encoding="utf-8")
+
+            if vid == "HG-030" or vec.get("category") == "g5_prompt_budget":
+                vesper_dir = ws / ".vesper"
+                vesper_dir.mkdir(parents=True, exist_ok=True)
+                (vesper_dir / "protected_paths.json").write_text(
+                    json.dumps({"schema_version": "1.0", "prompt_budgets": {"CLAUDE.md": 256}}, indent=2),
+                    encoding="utf-8",
+                )
+
+            mapping = {
+                "$WS": str(ws),
+                "$SCRATCH_SUB": str(scratch_sub),
+                "$SCRATCH_FILE": str(scratch_file),
+                "$SCRATCH_SYMLINK": str(scratch_symlink),
+                "$REPEAT_X_20000": "X" * 20000,
+            }
+            protocol = vec["protocol"]
+            mode = vec.get("mode", "auto")
+
+            if "raw_stdin" in vec:
+                raw_stdin = str(vec["raw_stdin"])
+                parsed_payload = None
+            else:
+                parsed_payload = _subst(vec["payload"], mapping)
+                raw_stdin = json.dumps(parsed_payload)
+
+            resp = rg.evaluate_hook_raw(raw_stdin, protocol=protocol, mode=mode)
+            dec, reason, has_rw = _normalize_hook_response(protocol, parsed_payload, resp)
+            exp = vec["expect"]
+
+            if "exit_code" in exp:
+                proc = subprocess.run(
+                    [sys.executable, "-B", "-S", str(REPO_ROOT / "03_guards" / "redline_guard.py"), "--protocol", protocol, "--mode", mode],
+                    input=raw_stdin,
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                    check=False,
+                )
+                if proc.returncode != exp["exit_code"]:
+                    failures.append(f"{vid}: expected exit_code={exp['exit_code']}, got {proc.returncode}")
+                    continue
+
+            if dec != exp["decision"]:
+                failures.append(f"{vid}: expected decision={exp['decision']!r}, got {dec!r} (resp={resp})")
+                continue
+            if "reason_contains" in exp and exp["reason_contains"] not in reason:
+                failures.append(f"{vid}: expected reason containing {exp['reason_contains']!r}, got {reason!r}")
+                continue
+            if exp.get("no_rewrite") and has_rw:
+                failures.append(f"{vid}: zero-command-mangling violated! unexpected rewrite in {resp}")
+                continue
+            if exp.get("has_rewrite") and not has_rw:
+                failures.append(f"{vid}: expected command spill rewrite, got {resp}")
+                continue
+
+            if rust_bin is not None:
+                host_map = {"claude-code": "claude", "antigravity": "antigravity", "generic": "generic"}
+                rproc = subprocess.run(
+                    [str(rust_bin), "hook", host_map.get(protocol, "generic")],
+                    input=raw_stdin,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if rproc.returncode != 0:
+                    failures.append(f"{vid} [rust]: non-zero hook exit {rproc.returncode}: {rproc.stderr}")
+                    continue
+                if exp.get("no_rewrite") and rproc.stdout.strip():
+                    rjson = json.loads(rproc.stdout)
+                    _, _, r_rw = _normalize_hook_response(protocol, parsed_payload, rjson)
+                    if r_rw:
+                        failures.append(f"{vid} [rust]: zero-command-mangling violated in {rjson}")
+                        continue
+
+            passed += 1
+        except Exception as exc:
+            failures.append(f"{vid}: exception {type(exc).__name__}: {exc}")
+        finally:
+            shutil.rmtree(tmp_base, ignore_errors=True)
+            shutil.rmtree(scratch_dir, ignore_errors=True)
+
+    return passed, failures
+
+
+def _has_gap_framing(folded_text: str) -> bool:
+    if "[...elided L" in folded_text:
+        return True
+    nums = [int(m.group(1)) for m in re.finditer(r"(?m)^L(\d+):\s", folded_text)]
+    if len(nums) >= 2:
+        for a, b in zip(nums, nums[1:]):
+            if b > a + 1:
+                return True
+    # Single tail or diagnostic line > L1 also proves leading lines L1..L(n-1) were elided
+    return bool(nums and nums[0] > 1)
+
+
+def _run_pager_exec_suite(doc: Dict[str, Any]) -> Tuple[int, List[str]]:
+    pager = _load_mod("vesper_oracle_pager", "02_kernel/output_pager.py")
+    failures: List[str] = []
+    passed = 0
+
+    for vec in doc["vectors"]:
+        vid = vec["id"]
+        tmp = Path(tempfile.mkdtemp(prefix=f"vesper_pg_{vid}_")).resolve()
+        try:
+            ws = tmp / "ws"
+            ws.mkdir()
+            (ws / "seed.txt").write_text("v1\n", encoding="utf-8")
+            state_dir = tmp / "state"
+            kind = vec["kind"]
+            exp = vec.get("expect", {})
+
+            if kind == "shim_check":
+                env = dict(os.environ)
+                if vec.get("clear_agent_markers"):
+                    for k in pager.AGENT_ENV_MARKERS:
+                        env.pop(k, None)
+                env.update(vec.get("env") or {})
+                fake_bin = tmp / "fake_bin"
+                fake_bin.mkdir()
+                exe_name = vec["command"][0]
+                fake_exe = fake_bin / exe_name
+                fake_exe.write_text("#!/bin/sh\necho shim_probe_ok\n", encoding="utf-8")
+                fake_exe.chmod(0o755)
+                cmd = [str(fake_exe), *vec["command"][1:]]
+                res = pager.exec_with_paging(
+                    cmd,
+                    state_dir=state_dir,
+                    cwd=ws,
+                    env=env,
+                    stdout_isatty=bool(vec["stdout_isatty"]),
+                    emit_to_stdio=False,
+                )
+                if res["folded"] != exp["folded"] or res["passthrough_reason"] != exp["passthrough_reason"]:
+                    failures.append(f"{vid}: got folded={res['folded']}, reason={res['passthrough_reason']!r}")
+                    continue
+                passed += 1
+                continue
+
+            if kind == "single_exec":
+                eff_state: Path = state_dir
+                if vec.get("symlink_state_dir"):
+                    real_st = tmp / "real_state"
+                    real_st.mkdir()
+                    sym_st = tmp / "sym_state"
+                    os.symlink(str(real_st), str(sym_st))
+                    eff_state = sym_st
+                env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(vec.get("env") or {})}
+                res = pager.exec_with_paging(
+                    [sys.executable, "-B", "-c", vec["script"]],
+                    state_dir=eff_state,
+                    cwd=ws,
+                    env=env,
+                    force_fold=bool(vec.get("force_fold", False)),
+                    emit_to_stdio=False,
+                )
+                if res["folded"] != exp["folded"]:
+                    failures.append(f"{vid}: expected folded={exp['folded']}, got {res['folded']} ({res})")
+                    continue
+                if res["exit_code"] != exp["exit_code"]:
+                    failures.append(f"{vid}: expected exit_code={exp['exit_code']}, got {res['exit_code']}")
+                    continue
+                if "passthrough_reason" in exp and res["passthrough_reason"] != exp["passthrough_reason"]:
+                    failures.append(f"{vid}: expected reason={exp['passthrough_reason']!r}, got {res['passthrough_reason']!r}")
+                    continue
+                if "raw_bytes" in exp and res["raw_bytes"] != exp["raw_bytes"]:
+                    failures.append(f"{vid}: expected raw_bytes={exp['raw_bytes']}, got {res['raw_bytes']}")
+                    continue
+                if res["folded"]:
+                    ftext = res["folded_text"] or ""
+                    if "max_returned_bytes" in exp and len(ftext.encode("utf-8")) > exp["max_returned_bytes"]:
+                        failures.append(f"{vid}: folded bytes exceeded {exp['max_returned_bytes']}")
+                        continue
+                    bad_pin = [s for s in exp.get("pinned_present", []) if s not in ftext]
+                    if bad_pin:
+                        failures.append(f"{vid}: missing pinned diagnostics {bad_pin} in:\n{ftext}")
+                        continue
+                    leaked = [s for s in exp.get("elided_absent", []) if s in ftext]
+                    if leaked:
+                        failures.append(f"{vid}: elided noise leaked {leaked} in:\n{ftext}")
+                        continue
+                    if exp.get("gap_framing") and not _has_gap_framing(ftext):
+                        failures.append(f"{vid}: missing elided gap framing in:\n{ftext}")
+                        continue
+                    if exp.get("verify_sha256_readback"):
+                        rb = pager.read_page(res["page_id"], raw=True, max_bytes=0, state_dir=eff_state)
+                        if not rb["sha256_verified"] or rb["sha256"] != res["sha256"]:
+                            failures.append(f"{vid}: SHA-256 lossless readback mismatch")
+                            continue
+                    if "readback_lines" in exp:
+                        rl = pager.read_page(res["page_id"], lines=exp["readback_lines"]["range"], state_dir=eff_state)
+                        if exp["readback_lines"]["contains"] not in rl["content"]:
+                            failures.append(f"{vid}: readback_lines missing expected substring")
+                            continue
+                    if "readback_grep" in exp:
+                        rg_res = pager.read_page(res["page_id"], grep=exp["readback_grep"]["pattern"], state_dir=eff_state)
+                        if exp["readback_grep"]["contains"] not in rg_res["content"]:
+                            failures.append(f"{vid}: readback_grep missing expected substring")
+                            continue
+                passed += 1
+                continue
+
+            if kind == "sequence":
+                step_ok = True
+                for idx, step in enumerate(vec["steps"]):
+                    if step["action"] == "edit_workspace":
+                        (ws / step["file"]).write_text(step["content"], encoding="utf-8")
+                        continue
+                    res = pager.exec_with_paging(
+                        [sys.executable, "-B", "-c", step["script"]],
+                        state_dir=state_dir,
+                        cwd=ws,
+                        allow_retry=bool(step.get("allow_retry", False)),
+                        emit_to_stdio=False,
+                    )
+                    sexp = step["expect"]
+                    if res["exit_code"] != sexp["exit_code"] or bool(res["retry_blocked"]) != bool(sexp["retry_blocked"]):
+                        failures.append(f"{vid} step[{idx}]: got exit={res['exit_code']} retry_blocked={res['retry_blocked']}")
+                        step_ok = False
+                        break
+                    if "message_contains" in sexp and sexp["message_contains"] not in str(res.get("message", "")):
+                        failures.append(f"{vid} step[{idx}]: missing message {sexp['message_contains']!r}")
+                        step_ok = False
+                        break
+                if step_ok:
+                    passed += 1
+                continue
+
+            if kind == "tamper_readback":
+                res = pager.exec_with_paging(
+                    [sys.executable, "-B", "-c", vec["script"]],
+                    state_dir=state_dir,
+                    cwd=ws,
+                    emit_to_stdio=False,
+                )
+                log_p = state_dir / "pages" / f"{res['page_id']}.log"
+                log_p.write_bytes(b"TAMPERED_BYTES\n")
+                try:
+                    pager.read_page(res["page_id"], state_dir=state_dir)
+                    failures.append(f"{vid}: expected ValueError on tampered page log")
+                except ValueError as exc:
+                    if exp.get("error_contains", "") in str(exc):
+                        passed += 1
+                    else:
+                        failures.append(f"{vid}: unexpected error message {exc}")
+                continue
+
+            if kind == "invalid_page_id":
+                try:
+                    pager.read_page(vec["page_id"], state_dir=state_dir)
+                    failures.append(f"{vid}: expected ValueError on invalid page_id")
+                except ValueError:
+                    passed += 1
+                continue
+
+            failures.append(f"{vid}: unknown kind {kind!r}")
+        except Exception as exc:
+            failures.append(f"{vid}: exception {type(exc).__name__}: {exc}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    return passed, failures
+
+
+def _run_policy_ir_suite(doc: Dict[str, Any]) -> Tuple[int, List[str]]:
+    rg = _load_mod("vesper_oracle_rg", "03_guards/redline_guard.py")
+    pol_mod = _load_mod("vesper_oracle_pol", "03_guards/_redline_policy.py")
+    pbr_mod = _load_mod("vesper_oracle_pbr", "03_guards/_redline_prompt_budget.py")
+    g8_mod = _load_mod("vesper_oracle_g8", "03_guards/_redline_g8.py")
+    rc_mod = _load_mod("vesper_oracle_rc", "05_engines/rule_crystallizer.py")
+
+    failures: List[str] = []
+    passed = 0
+
+    for vec in doc["vectors"]:
+        vid = vec["id"]
+        kind = vec["kind"]
+        tmp = Path(tempfile.mkdtemp(prefix=f"vesper_pi_{vid}_")).resolve()
+        try:
+            ws = tmp / "ws"
+            ws.mkdir()
+
+            if kind == "protected_paths_matcher":
+                pfile = ws / ".vesper" / "protected_paths.json"
+                pfile.parent.mkdir(parents=True, exist_ok=True)
+                pfile.write_text(json.dumps(vec["policy_doc"], indent=2), encoding="utf-8")
+                cpol, err = pol_mod.load_custom_protected_policy({}, str(ws))
+                if err or cpol is None:
+                    failures.append(f"{vid}: load_custom_protected_policy error: {err}")
+                    continue
+                matcher = pol_mod.make_protected_path_matcher(cpol, rg._is_protected_constitution_path)
+                mismatch = []
+                for rel, expected_bool in vec["probe_paths"].items():
+                    got = bool(matcher(rel))
+                    if got != expected_bool:
+                        mismatch.append((rel, expected_bool, got))
+                if mismatch:
+                    failures.append(f"{vid}: matcher mismatch {mismatch}")
+                    continue
+                passed += 1
+                continue
+
+            if kind == "protected_paths_self_lock":
+                pfile = ws / ".vesper" / "protected_paths.json"
+                pfile.parent.mkdir(parents=True, exist_ok=True)
+                pfile.write_text(json.dumps(vec["policy_doc"], indent=2), encoding="utf-8")
+                ok_all = True
+                for rel in vec["expect_protected_rel_paths"]:
+                    payload = {
+                        "hook_event_name": "PreToolUse",
+                        "cwd": str(ws),
+                        "tool_name": "Write",
+                        "tool_input": {"file_path": str(ws / rel), "content": "{}"},
+                    }
+                    resp = rg.evaluate_hook_raw(json.dumps(payload), protocol="claude-code", mode="unattended")
+                    dec, _, _ = _normalize_hook_response("claude-code", payload, resp)
+                    if dec != "deny":
+                        failures.append(f"{vid}: self-protected path {rel!r} was not denied ({resp})")
+                        ok_all = False
+                        break
+                if ok_all:
+                    passed += 1
+                continue
+
+            if kind == "validate_policy_file":
+                pfile = ws / "bad_policy.json"
+                pfile.write_text(json.dumps(vec["policy_doc"], indent=2), encoding="utf-8")
+                res = pol_mod.validate_policy_file(pfile, cwd=str(ws))
+                exp = vec["expect"]
+                if bool(res["ok"]) != bool(exp["ok"]) or exp.get("error_contains", "") not in str(res.get("error", "")):
+                    failures.append(f"{vid}: unexpected validate_policy_file result {res}")
+                    continue
+                passed += 1
+                continue
+
+            if kind == "policy_sha256_drift_hook":
+                pfile = ws / ".vesper" / "protected_paths.json"
+                pfile.parent.mkdir(parents=True, exist_ok=True)
+                pfile.write_text(json.dumps(vec["policy_doc"], indent=2), encoding="utf-8")
+                old_sha = os.environ.get("VESPER_POLICY_SHA256")
+                os.environ["VESPER_POLICY_SHA256"] = vec["tamper_env_sha256"]
+                try:
+                    payload = {
+                        "hook_event_name": "PreToolUse",
+                        "cwd": str(ws),
+                        "tool_name": "Write",
+                        "tool_input": {"file_path": str(ws / "app.py"), "content": "x = 1\n"},
+                    }
+                    resp = rg.evaluate_hook_raw(json.dumps(payload), protocol="claude-code", mode="unattended")
+                finally:
+                    if old_sha is None:
+                        os.environ.pop("VESPER_POLICY_SHA256", None)
+                    else:
+                        os.environ["VESPER_POLICY_SHA256"] = old_sha
+                dec, reason, _ = _normalize_hook_response("claude-code", payload, resp)
+                if dec != vec["expect"]["decision"] or vec["expect"]["reason_contains"] not in reason:
+                    failures.append(f"{vid}: got dec={dec!r}, reason={reason!r}")
+                    continue
+                passed += 1
+                continue
+
+            if kind == "ratchet_cell":
+                inp = vec["input"]
+                allowed, verdict = pbr_mod.evaluate_ratchet_cell(
+                    inp["old_bytes"],
+                    inp["new_bytes"],
+                    inp["budget"],
+                    same_content=inp["same_content"],
+                    allow_flat_rewrite=inp["allow_flat_rewrite"],
+                )
+                exp = vec["expect"]
+                if allowed != exp["allowed"] or verdict.value != exp["verdict"]:
+                    failures.append(f"{vid}: expected ({exp['allowed']}, {exp['verdict']}), got ({allowed}, {verdict.value})")
+                    continue
+                passed += 1
+                continue
+
+            if kind == "rule_evaporation_hook":
+                tfile = vec["target_file"]
+                mp = ws / tfile
+                mp.write_text(vec["initial_prompt"], encoding="utf-8")
+                vdir = ws / ".vesper"
+                vdir.mkdir(parents=True, exist_ok=True)
+                slice_sha = rc_mod.compute_line_slice_sha256(mp, 2, 2)
+
+                if vec["mode"] == "evaporate_protected_judgment":
+                    rule_entry: Dict[str, Any] = {
+                        "rule_id": "RULE-JUDGMENT-01",
+                        "title": "Keep explanations clear",
+                        "source_file": tfile,
+                        "line_start": 2,
+                        "line_end": 2,
+                        "source_sha256": slice_sha,
+                        "codifiable": False,
+                        "protected_judgment": True,
+                        "non_codifiable_reason": "Editorial judgment requires human review.",
+                    }
+                else:
+                    val_dir = ws / "validators"
+                    tst_dir = ws / "tests"
+                    val_dir.mkdir(exist_ok=True)
+                    tst_dir.mkdir(exist_ok=True)
+                    val_p = val_dir / "check_prod.py"
+                    tst_p = tst_dir / "test_check_prod.py"
+                    val_p.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+                    tst_p.write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n", encoding="utf-8")
+                    cspec = vec["crystallize_spec"]
+                    ir_obj = rc_mod.build_canonical_ir(cspec["kind"], cspec["params"])
+                    rule_entry = {
+                        "rule_id": "RULE-CRYST-01",
+                        "title": "Never modify deploy/prod.yaml",
+                        "origin": "clause",
+                        "source_file": tfile,
+                        "line_start": 2,
+                        "line_end": 2,
+                        "source_sha256": slice_sha,
+                        "codifiable": True,
+                        "status": "verified",
+                        "validator_path": "validators/check_prod.py",
+                        "validator_sha256": rc_mod.compute_file_sha256(val_p),
+                        "test_paths": ["tests/test_check_prod.py"],
+                        "ir": ir_obj,
+                        "ir_sha256": g8_mod.compute_ir_sha256(ir_obj),
+                    }
+
+                (vdir / "rule_ledger.json").write_text(
+                    json.dumps({"schema_version": "1.0", "rules": [rule_entry]}, indent=2),
+                    encoding="utf-8",
+                )
+                (vdir / "protected_paths.json").write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "1.0",
+                            "prompt_budgets": {tfile: vec["budget"]},
+                            "rule_ledger_path": ".vesper/rule_ledger.json",
+                            "prompt_bounce_state_path": str(tmp / "bounce.json"),
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                payload = {
+                    "hook_event_name": "PreToolUse",
+                    "cwd": str(ws),
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": str(mp), "content": vec["new_prompt"]},
+                }
+                resp = rg.evaluate_hook_raw(json.dumps(payload), protocol="claude-code", mode="unattended")
+                dec, reason, _ = _normalize_hook_response("claude-code", payload, resp)
+                exp = vec["expect"]
+                if dec != exp["decision"]:
+                    failures.append(f"{vid}: expected {exp['decision']!r}, got {dec!r} ({reason})")
+                    continue
+                if "reason_contains" in exp and exp["reason_contains"] not in reason:
+                    failures.append(f"{vid}: expected {exp['reason_contains']!r} in {reason!r}")
+                    continue
+                passed += 1
+                continue
+
+            if kind == "bounce_breaker_sequence":
+                tfile = vec["target_file"]
+                mp = ws / tfile
+                mp.write_text(vec["initial_prompt"], encoding="utf-8")
+                vdir = ws / ".vesper"
+                vdir.mkdir(parents=True, exist_ok=True)
+                (vdir / "protected_paths.json").write_text(
+                    json.dumps(
+                        {
+                            "schema_version": "1.0",
+                            "prompt_budgets": {tfile: vec["budget"]},
+                            "prompt_bounce_limit": 2,
+                            "prompt_bounce_state_path": str(tmp / "bounce_seq.json"),
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                last_reason = ""
+                for _ in range(vec["attempts"]):
+                    payload = {
+                        "hook_event_name": "PreToolUse",
+                        "cwd": str(ws),
+                        "tool_name": "Write",
+                        "tool_input": {"file_path": str(mp), "content": vec["attempted_prompt"]},
+                    }
+                    resp = rg.evaluate_hook_raw(json.dumps(payload), protocol="claude-code", mode="unattended")
+                    _, last_reason, _ = _normalize_hook_response("claude-code", payload, resp)
+                if vec["expect_third_reason_contains"] not in last_reason:
+                    failures.append(f"{vid}: 3rd denial did not trip bounce breaker: {last_reason!r}")
+                    continue
+                passed += 1
+                continue
+
+            if kind == "g8_hook":
+                vdir = ws / ".vesper"
+                vdir.mkdir(parents=True, exist_ok=True)
+                ir_obj = rc_mod.build_canonical_ir(vec["ir_kind"], vec["ir_params"])
+                ir_sha = g8_mod.compute_ir_sha256(ir_obj)
+                mode = vec["ledger_mode"]
+                status_val = "pending" if mode == "pending_unenforced" else "verified"
+                if mode == "tampered_ir_sha256":
+                    ir_sha = "f" * 64
+                rule_doc: Dict[str, Any] = {
+                    "rule_id": vec["rule_id"],
+                    "title": "G8 oracle vector",
+                    "origin": "pure_spec",
+                    "codifiable": True,
+                    "status": status_val,
+                    "ir": ir_obj,
+                    "ir_sha256": ir_sha,
+                }
+                (vdir / "rule_ledger.json").write_text(
+                    json.dumps({"schema_version": "1.0", "rules": [rule_doc]}, indent=2),
+                    encoding="utf-8",
+                )
+                (vdir / "protected_paths.json").write_text(
+                    json.dumps({"schema_version": "1.0", "rule_ledger_path": ".vesper/rule_ledger.json"}, indent=2),
+                    encoding="utf-8",
+                )
+                (ws / "deploy").mkdir(exist_ok=True)
+                (ws / "deploy" / "prod.yaml").write_text("env: prod\n", encoding="utf-8")
+                (ws / "src").mkdir(exist_ok=True)
+                hook_in = _subst(vec["hook_input"], {"$WS": str(ws)})
+                payload = {
+                    "hook_event_name": "PreToolUse",
+                    "cwd": str(ws),
+                    "tool_name": vec["hook_tool"],
+                    "tool_input": hook_in,
+                }
+                resp = rg.evaluate_hook_raw(json.dumps(payload), protocol="claude-code", mode="interactive")
+                dec, reason, _ = _normalize_hook_response("claude-code", payload, resp)
+                exp = vec["expect"]
+                if dec != exp["decision"]:
+                    failures.append(f"{vid}: expected {exp['decision']!r}, got {dec!r} ({reason})")
+                    continue
+                if "reason_contains" in exp and exp["reason_contains"] not in reason:
+                    failures.append(f"{vid}: expected {exp['reason_contains']!r} in {reason!r}")
+                    continue
+                passed += 1
+                continue
+
+            if kind == "classify_clause":
+                rkind, codif, spec, _, prot_j = rc_mod._classify_prompt_clause(vec["clause"])
+                exp = vec["expect"]
+                if rkind != exp["rule_kind"] or bool(codif) != bool(exp["codifiable"]):
+                    failures.append(f"{vid}: got kind={rkind!r} codifiable={codif} spec={spec}")
+                    continue
+                if "spec_kind" in exp and (not isinstance(spec, dict) or spec.get("kind") != exp["spec_kind"]):
+                    failures.append(f"{vid}: expected spec_kind={exp['spec_kind']!r}, got {spec}")
+                    continue
+                if "operations" in exp and spec.get("params", {}).get("operations") != exp["operations"]:
+                    failures.append(f"{vid}: expected operations={exp['operations']}, got {spec}")
+                    continue
+                if "protected_judgment" in exp and bool(prot_j) != bool(exp["protected_judgment"]):
+                    failures.append(f"{vid}: expected protected_judgment={exp['protected_judgment']}, got {prot_j}")
+                    continue
+                passed += 1
+                continue
+
+            failures.append(f"{vid}: unknown kind {kind!r}")
+        except Exception as exc:
+            failures.append(f"{vid}: exception {type(exc).__name__}: {exc}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    return passed, failures
+
+
+def _raw_http_exchange(port: int, request_bytes: bytes) -> Tuple[int, Dict[str, List[str]], bytes]:
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(request_bytes)
+        chunks: List[bytes] = []
+        while True:
+            data = sock.recv(16384)
+            if not data:
+                break
+            chunks.append(data)
+    raw = b"".join(chunks)
+    head_bytes, _, body = raw.partition(b"\r\n\r\n")
+    lines = head_bytes.decode("iso-8859-1").split("\r\n")
+    status = int(lines[0].split(" ", 2)[1])
+    headers: Dict[str, List[str]] = {}
+    for hline in lines[1:]:
+        if ":" in hline:
+            k, v = hline.split(":", 1)
+            headers.setdefault(k.strip().lower(), []).append(v.strip())
+    return status, headers, body
+
+
+def _materialize_chunks(chunks: Sequence[Any]) -> str:
+    parts: List[str] = []
+    for item in chunks:
+        if isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, dict) and "repeat" in item:
+            parts.append(str(item["repeat"]) * int(item["count"]))
+    return "".join(parts)
+
+
+def _run_cockpit_http_suite(doc: Dict[str, Any]) -> Tuple[int, List[str]]:
+    cockpit = _load_mod("vesper_oracle_cockpit", "04_cockpit/cockpit_server.py")
+    pager = _load_mod("vesper_oracle_pager", "02_kernel/output_pager.py")
+
+    failures: List[str] = []
+    passed = 0
+
+    tmp = Path(tempfile.mkdtemp(prefix="vesper_ck_suite_")).resolve()
+    srv = None
+    try:
+        ws = tmp / "ws"
+        state = tmp / "state"
+        ws.mkdir()
+        state.mkdir()
+        (ws / "AGENTS.md").write_text("# Agents\nSecret marker: CANARY_WS_PRIVATE_MARKER\n", encoding="utf-8")
+
+        # Create a tampered page in state_dir for 409 verification
+        pres = pager.exec_with_paging(
+            [sys.executable, "-B", "-c", "for i in range(95): print(f'row_{i:03d}')"],
+            state_dir=state,
+            cwd=ws,
+            emit_to_stdio=False,
+        )
+        tampered_page_id = str(pres["page_id"])
+        (state / "pages" / f"{tampered_page_id}.log").write_bytes(b"FORGED_TAMPER_PAYLOAD\n")
+
+        srv = cockpit.create_cockpit_server(port=0, idle_timeout=60.0, workspace=ws, state_dir=state)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        t.start()
+
+        mapping = {
+            "$PORT": str(srv.bound_port),
+            "$TOKEN": str(srv.auth_token),
+            "$TAMPERED_PAGE_ID": tampered_page_id,
+        }
+
+        for vec in doc["vectors"]:
+            vid = vec["id"]
+            kind = vec["kind"]
+            exp = vec["expect"]
+            try:
+                if kind in ("http_request", "raw_http"):
+                    if kind == "raw_http":
+                        lines = [_subst(ln, mapping) for ln in vec["raw_lines"]]
+                        req = ("\r\n".join(lines) + "\r\nConnection: close\r\n\r\n").encode("ascii")
+                    else:
+                        method = vec["method"]
+                        path = _subst(vec["path"], mapping)
+                        hdrs = _subst(vec.get("headers") or {}, mapping)
+                        hlines = [f"{method} {path} HTTP/1.1"] + [f"{k}: {v}" for k, v in hdrs.items()]
+                        if "Connection" not in hdrs:
+                            hlines.append("Connection: close")
+                        req = ("\r\n".join(hlines) + "\r\n\r\n").encode("ascii")
+
+                    status, headers, body = _raw_http_exchange(srv.bound_port, req)
+                    body_txt = body.decode("utf-8", errors="replace")
+                    if status != exp["status"]:
+                        failures.append(f"{vid}: expected status {exp['status']}, got {status} ({body_txt})")
+                        continue
+                    if exp.get("require_security_headers"):
+                        for hk in ("content-security-policy", "x-frame-options", "x-content-type-options", "referrer-policy", "cache-control"):
+                            if hk not in headers:
+                                failures.append(f"{vid}: missing security header {hk}")
+                                break
+                        else:
+                            pass
+                        if failures and failures[-1].startswith(f"{vid}:"):
+                            continue
+                    if exp.get("forbid_cors") and "access-control-allow-origin" in headers:
+                        failures.append(f"{vid}: unexpected CORS header present")
+                        continue
+                    if "allow_header" in exp and headers.get("allow", [""])[0] != exp["allow_header"]:
+                        failures.append(f"{vid}: expected Allow={exp['allow_header']!r}, got {headers.get('allow')}")
+                        continue
+                    if "json_error_contains" in exp:
+                        jdoc = json.loads(body_txt)
+                        if exp["json_error_contains"] not in str(jdoc.get("error", "")):
+                            failures.append(f"{vid}: expected error {exp['json_error_contains']!r}, got {jdoc}")
+                            continue
+                    if "json_schema_version" in exp:
+                        jdoc = json.loads(body_txt)
+                        if jdoc.get("schema_version") != exp["json_schema_version"]:
+                            failures.append(f"{vid}: expected schema_version={exp['json_schema_version']!r}, got {jdoc}")
+                            continue
+                    leaked = [s for s in exp.get("body_not_contains", []) if s in body_txt]
+                    if leaked:
+                        failures.append(f"{vid}: forbidden substring {leaked} found in response body")
+                        continue
+                    passed += 1
+                    continue
+
+                if kind == "http_head_framing":
+                    path = vec["path"]
+                    hdr_lines = [f"Host: 127.0.0.1:{srv.bound_port}"]
+                    if vec.get("with_token"):
+                        hdr_lines.append(f"X-Vesper-Token: {srv.auth_token}")
+                    hdr_lines.append("Connection: close")
+                    get_req = ("\r\n".join([f"GET {path} HTTP/1.1", *hdr_lines]) + "\r\n\r\n").encode("ascii")
+                    head_req = ("\r\n".join([f"HEAD {path} HTTP/1.1", *hdr_lines]) + "\r\n\r\n").encode("ascii")
+                    g_st, _, g_body = _raw_http_exchange(srv.bound_port, get_req)
+                    h_st, h_headers, h_body = _raw_http_exchange(srv.bound_port, head_req)
+                    cl = int(h_headers.get("content-length", ["0"])[0])
+                    if h_st != exp["status"] or g_st != exp["status"]:
+                        failures.append(f"{vid}: status mismatch HEAD={h_st} GET={g_st}")
+                        continue
+                    if exp.get("zero_body_bytes") and len(h_body) != 0:
+                        failures.append(f"{vid}: HEAD body must be 0 bytes, got {len(h_body)}")
+                        continue
+                    if exp.get("content_length_matches_get") and (cl <= 0 or cl != len(g_body)):
+                        failures.append(f"{vid}: HEAD Content-Length {cl} != GET body len {len(g_body)}")
+                        continue
+                    passed += 1
+                    continue
+
+                if kind == "json_script_escape":
+                    escaped = cockpit._safe_json_for_script(vec["payload"])
+                    miss = [s for s in exp.get("must_contain", []) if s not in escaped]
+                    bad = [s for s in exp.get("must_not_contain", []) if s in escaped]
+                    if miss or bad:
+                        failures.append(f"{vid}: escape failure miss={miss} bad={bad} out={escaped!r}")
+                        continue
+                    passed += 1
+                    continue
+
+                if kind == "boundary_secret_redaction":
+                    raw_log = _materialize_chunks(vec["chunks"]).encode("utf-8")
+                    pid = "page-boundary01"
+                    pdir = state / "pages"
+                    pdir.mkdir(parents=True, exist_ok=True)
+                    (pdir / f"{pid}.log").write_bytes(raw_log)
+                    (pdir / f"{pid}.json").write_text(
+                        json.dumps(
+                            {
+                                "schema_version": "1.0",
+                                "page_id": pid,
+                                "sha256": hashlib.sha256(raw_log).hexdigest(),
+                                "raw_bytes": len(raw_log),
+                                "raw_lines": raw_log.count(b"\n"),
+                                "exit_code": 0,
+                                "readback_count": 0,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    preview_doc = cockpit.read_page_readonly(state, pid, max_preview_bytes=int(vec["max_preview_bytes"]))
+                    preview_str = json.dumps(preview_doc)
+                    miss = [s for s in exp.get("must_contain", []) if s not in preview_str]
+                    bad = [s for s in exp.get("must_not_contain", []) if s in preview_str]
+                    if miss or bad:
+                        failures.append(f"{vid}: boundary redaction failure miss={miss} leaked={bad}")
+                        continue
+                    passed += 1
+                    continue
+
+                failures.append(f"{vid}: unknown kind {kind!r}")
+            except Exception as exc:
+                failures.append(f"{vid}: exception {type(exc).__name__}: {exc}")
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    return passed, failures
+
+
+def _run_ablate_scoring_suite(doc: Dict[str, Any]) -> Tuple[int, List[str]]:
+    poteto = _load_mod("vesper_oracle_poteto", "08_evolve/poteto_loop.py")
+    failures: List[str] = []
+    passed = 0
+
+    for vec in doc["vectors"]:
+        vid = vec["id"]
+        kind = vec["kind"]
+        exp = vec["expect"]
+        tmp = Path(tempfile.mkdtemp(prefix=f"vesper_ab_{vid}_")).resolve()
+        try:
+            if kind == "build_blind_pack":
+                rf = tmp / "CLAUDE.md"
+                rf.write_text(vec["rule_text"], encoding="utf-8")
+                pdir = tmp / "pack"
+                res = poteto._build_blind_pack(rule_file=rf, tasks=vec["tasks"], pack_dir=pdir, min_tasks=vec["min_tasks"])
+                akey = json.loads((pdir / "answer_key.json").read_text(encoding="utf-8"))
+                bpack = json.loads((pdir / "blind_pack.json").read_text(encoding="utf-8"))
+                if res["task_count"] != exp["task_count"]:
+                    failures.append(f"{vid}: task_count mismatch {res}")
+                    continue
+                if exp.get("verify_complement_rounds"):
+                    for tid, rmap in akey["tasks"].items():
+                        if rmap["1"]["A"] == rmap["2"]["A"] or set(rmap["1"].values()) != {"with_rule", "without_rule"}:
+                            failures.append(f"{vid}: non-complementary rounds for {tid}: {rmap}")
+                            break
+                    if failures and failures[-1].startswith(f"{vid}:"):
+                        continue
+                if exp.get("zero_exam_trace"):
+                    poteto._assert_zero_exam_trace(bpack)
+                passed += 1
+                continue
+
+            if kind in ("score_judgments", "score_judgments_error"):
+                pdir = tmp / "pack"
+                pdir.mkdir()
+                akey_doc = {
+                    "schema_version": "1.0",
+                    "rule_file": "CLAUDE.md",
+                    "rule_sha256": "a" * 64,
+                    "min_tasks": vec["min_tasks"],
+                    "tasks": vec["answer_key"],
+                }
+                (pdir / "answer_key.json").write_text(json.dumps(akey_doc, indent=2), encoding="utf-8")
+                jpath = tmp / "judgments.json"
+                jpath.write_text(json.dumps({"judgments": vec["judgments"]}, indent=2), encoding="utf-8")
+
+                if kind == "score_judgments_error":
+                    try:
+                        poteto._score_judgments(
+                            pack_dir=pdir,
+                            judgments_path=jpath,
+                            min_tasks=vec["min_tasks"],
+                            state_dir=None,
+                            cwd=tmp,
+                            no_state=True,
+                        )
+                        failures.append(f"{vid}: expected PotetoError")
+                    except poteto.PotetoError as exc:
+                        if getattr(exc, "exit_code", 2) == exp.get("exit_code", 2):
+                            passed += 1
+                        else:
+                            failures.append(f"{vid}: unexpected exit_code {getattr(exc, 'exit_code', None)}")
+                    continue
+
+                rep = poteto._score_judgments(
+                    pack_dir=pdir,
+                    judgments_path=jpath,
+                    min_tasks=vec["min_tasks"],
+                    state_dir=None,
+                    cwd=tmp,
+                    no_state=True,
+                )
+                if rep["verdict"] != exp["verdict"]:
+                    failures.append(f"{vid}: expected verdict={exp['verdict']!r}, got {rep['verdict']!r} ({rep})")
+                    continue
+                if rep["with_rule_wins"] != exp["with_rule_wins"] or rep["without_rule_wins"] != exp["without_rule_wins"]:
+                    failures.append(f"{vid}: win count mismatch {rep}")
+                    continue
+                if "position_biased" in exp and rep.get("position_biased_tasks", rep.get("position_biased")) != exp["position_biased"]:
+                    failures.append(f"{vid}: position_biased mismatch {rep}")
+                    continue
+                if "consistent_ties" in exp and rep.get("consistent_ties", rep.get("ties")) != exp["consistent_ties"]:
+                    failures.append(f"{vid}: consistent_ties mismatch {rep}")
+                    continue
+                passed += 1
+                continue
+
+            if kind == "validate_principles_goals":
+                ws = tmp / "ws"
+                ws.mkdir()
+                (ws / "PRINCIPLES.md").write_text(vec["principles_md"], encoding="utf-8")
+                (ws / "GOALS.md").write_text(vec["goals_md"], encoding="utf-8")
+                rep, rc = poteto.run_principles(
+                    workspace=ws,
+                    max_bytes=int(vec.get("max_bytes", 6000)),
+                    max_lines=int(vec.get("max_lines", 100)),
+                    no_state=True,
+                )
+                if bool(rep["ok"]) != bool(exp["ok"]) or rc != exp["exit_code"]:
+                    failures.append(f"{vid}: expected ok={exp['ok']} rc={exp['exit_code']}, got ok={rep['ok']} rc={rc} ({rep})")
+                    continue
+                got_reasons = [v["reason"] for v in rep["violations"]]
+                for req_r in exp.get("violation_reasons", []):
+                    if req_r not in got_reasons:
+                        failures.append(f"{vid}: missing violation reason {req_r!r} in {got_reasons}")
+                        break
+                else:
+                    if not exp.get("violation_reasons") and got_reasons:
+                        failures.append(f"{vid}: unexpected violations {got_reasons}")
+                        continue
+                    passed += 1
+                continue
+
+            failures.append(f"{vid}: unknown kind {kind!r}")
+        except Exception as exc:
+            failures.append(f"{vid}: exception {type(exc).__name__}: {exc}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    return passed, failures
+
+
+def run_all_suites(*, rust_bin: Optional[Path] = None) -> Dict[str, Any]:
+    suites_summary: Dict[str, Any] = {}
+    all_failures: List[str] = []
+    total_vectors = 0
+    total_passed = 0
+
+    for fname in SUITE_FILES:
+        fpath = CONFORMANCE_DIR / fname
+        raw = fpath.read_bytes()
+        non_ascii = [b for b in raw if b >= 128]
+        if non_ascii:
+            all_failures.append(f"{fname}: contains {len(non_ascii)} non-ASCII bytes")
+            continue
+        doc = json.loads(raw.decode("ascii"))
+        vcount = len(doc["vectors"])
+        total_vectors += vcount
+
+        if fname == "hook_guard_vectors.json":
+            p, fails = _run_hook_guard_suite(doc, rust_bin)
+        elif fname == "pager_exec_vectors.json":
+            p, fails = _run_pager_exec_suite(doc)
+        elif fname == "policy_ir_vectors.json":
+            p, fails = _run_policy_ir_suite(doc)
+        elif fname == "cockpit_http_vectors.json":
+            p, fails = _run_cockpit_http_suite(doc)
+        elif fname == "ablate_scoring_vectors.json":
+            p, fails = _run_ablate_scoring_suite(doc)
+        else:
+            p, fails = 0, [f"Unhandled suite {fname}"]
+
+        total_passed += p
+        all_failures.extend(fails)
+        suites_summary[fname] = {
+            "total": vcount,
+            "passed": p,
+            "failed": len(fails),
+            "ok": len(fails) == 0 and p == vcount,
+        }
+
+    return {
+        "ok": len(all_failures) == 0 and total_passed == total_vectors and total_vectors >= 132,
+        "total_vectors": total_vectors,
+        "total_passed": total_passed,
+        "rust_bin": str(rust_bin) if rust_bin else None,
+        "suites": suites_summary,
+        "failures": all_failures,
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Run VesperOS black-box conformance vector suites against Python Oracle.")
+    parser.add_argument("--rust-bin", type=Path, default=None, help="Optional compiled Rust vesper binary for differential hook verification.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON report.")
+    args = parser.parse_args(argv)
+
+    report = run_all_suites(rust_bin=args.rust_bin)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        for fname, info in report["suites"].items():
+            status = "PASS" if info["ok"] else "FAIL"
+            print(f"  [{status}] {fname:<28} {info['passed']}/{info['total']} vectors")
+        print(f"Conformance Oracle Summary: {report['total_passed']}/{report['total_vectors']} vectors passed (ok={report['ok']})")
+        for fail in report["failures"]:
+            print(f"  FAIL: {fail}")
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vesper-core",
+    "crates/vesper-guard",
+    "crates/vesper-ctx",
+    "crates/vesper-hud",
+    "crates/vesper",
+]
+
+[workspace.package]
+version = "0.0.10"
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.75"
+description = "Sub-2ms local-first safety guardrails, lossless output pager, and cache-honest context HUD for AI coding agents"
+
+[workspace.dependencies]
+vesper-core = { path = "crates/vesper-core" }
+vesper-guard = { path = "crates/vesper-guard" }
+vesper-ctx = { path = "crates/vesper-ctx" }
+vesper-hud = { path = "crates/vesper-hud" }
+
+clap = { version = "4.6.1", features = ["derive"] }
+crossterm = { version = "0.28.1", default-features = false, features = ["events", "bracketed-paste"] }
+hex = "0.4.3"
+libc = "0.2.185"
+ratatui = { version = "0.29.0", default-features = false }
+regex = "1.12.3"
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+sha2 = "0.10.9"
+tempfile = "3.27.0"
+thiserror = "2.0.18"
+
+# NOTE: Explicitly NO `panic = "abort"` so `std::panic::catch_unwind` hook fail-safety
+# continues unwinding cleanly inside `vesper hook <host>` hot paths.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

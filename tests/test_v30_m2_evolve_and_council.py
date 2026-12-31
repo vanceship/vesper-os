@@ -78,7 +78,10 @@ class TestV30M2StaticAndBudgets(unittest.TestCase):
         # Total production .py LOC <= 44,450 (M3 v3.0.0 ceiling)
         tracked = set(subprocess.check_output(["git", "ls-files", "*.py"], cwd=str(REPO_ROOT), text=True).splitlines())
         untracked = set(subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "*.py"], cwd=str(REPO_ROOT), text=True).splitlines())
-        prod_files = sorted(f for f in (tracked | untracked) if not f.startswith("tests/") and (REPO_ROOT / f).is_file())
+        prod_files = sorted(
+            f for f in (tracked | untracked)
+            if not f.startswith(("tests/", "contrib/", "conformance/")) and (REPO_ROOT / f).is_file()
+        )
         total_loc = sum(len((REPO_ROOT / f).read_bytes().splitlines()) for f in prod_files)
         self.assertLessEqual(total_loc, 44450, msg=f"Total prod LOC {total_loc} > 44450")
 

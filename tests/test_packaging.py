@@ -62,9 +62,12 @@ class TestStdlibPackaging(unittest.TestCase):
                 self.assertIn("vesper_os/03_guards/shim_generator.py", names)
                 self.assertIn("vesper_os/03_guards/privacy_lint.py", names)
                 self.assertIn("vesper_os/03_guards/evolution_guard.py", names)
-                self.assertIn("vesper_os/02_kernel/event_kernel.py", names)
-                self.assertIn("vesper_os/05_engines/jit_crystallizer.py", names)
-                self.assertIn("vesper_os/05_engines/tournament_arena.py", names)
+                self.assertNotIn("vesper_os/02_kernel/event_kernel.py", names)
+                self.assertNotIn("vesper_os/05_engines/jit_crystallizer.py", names)
+                self.assertNotIn("vesper_os/05_engines/tournament_arena.py", names)
+                self.assertFalse(any(n.startswith("vesper_os/contrib/") for n in names))
+                self.assertFalse(any(n.startswith("vesper_os/crates/") for n in names))
+                self.assertFalse(any(n.startswith("vesper_os/conformance/") for n in names))
                 self.assertIn("vesper_os/05_engines/rule_crystallizer.py", names)
                 self.assertIn("vesper_os/05_engines/_rule_lexicon.py", names)
                 self.assertIn("vesper_os/05_engines/mutation_tester.py", names)
@@ -212,7 +215,7 @@ class TestStdlibPackaging(unittest.TestCase):
             scanned = doc["checks"]["privacy_lint"]["scanned_files"]
             self.assertGreaterEqual(scanned, 10)
             self.assertLess(scanned, 80)
-            for check_key in ("jit_crystallizer", "tournament_arena", "evolution_guard", "undo_tombstone"):
+            for check_key in ("redline_guard", "constitution_compiler", "evolution_guard", "undo_tombstone"):
                 self.assertTrue(doc["checks"][check_key]["ok"], msg=doc["checks"][check_key])
 
             shim_proc = subprocess.run(

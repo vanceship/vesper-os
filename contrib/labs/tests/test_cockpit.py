@@ -11,11 +11,13 @@ import tempfile
 import unittest
 from typing import Dict, List, Tuple
 
-from tests._loader import load_vesper_module
+if str(Path(__file__).resolve().parents[3]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from contrib.labs.tests._loader import load_vesper_module
 
-intent_compiler = load_vesper_module("vesper_intent_compiler", "04_cockpit/intent_compiler.py")
-decision_card = load_vesper_module("vesper_decision_card", "04_cockpit/decision_card.py")
-cockpit_ui = load_vesper_module("vesper_cockpit_ui", "04_cockpit/cockpit_ui.py")
+intent_compiler = load_vesper_module("vesper_intent_compiler", "contrib/labs/intent_compiler.py")
+decision_card = load_vesper_module("vesper_decision_card", "contrib/labs/decision_card.py")
+cockpit_ui = load_vesper_module("vesper_cockpit_ui", "contrib/labs/cockpit_ui.py")
 
 
 # 30 条合成口令回放集：覆盖单件、两件连说、三件连说、跨车道试探、红灯 5 线试探

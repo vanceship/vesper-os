@@ -20,9 +20,13 @@ import sqlite3
 import tempfile
 import unittest
 
-from tests._loader import load_vesper_module
+import sys
+from pathlib import Path
+if str(Path(__file__).resolve().parents[3]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from contrib.labs.tests._loader import load_vesper_module
 
-brain_db = load_vesper_module("vesper_brain_db", "02_kernel/brain_db.py")
+brain_db = load_vesper_module("vesper_brain_db", "contrib/labs/brain_db.py")
 
 
 class TestBrainDBSchemaAndContracts(unittest.TestCase):

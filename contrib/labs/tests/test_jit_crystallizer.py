@@ -13,9 +13,11 @@ import sys
 import tempfile
 import unittest
 
-from tests._loader import REPO_ROOT, load_vesper_module
+if str(Path(__file__).resolve().parents[3]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from contrib.labs.tests._loader import REPO_ROOT, load_vesper_module
 
-jit_mod = load_vesper_module("vesper_jit_crystallizer", "05_engines/jit_crystallizer.py")
+jit_mod = load_vesper_module("vesper_jit_crystallizer", "contrib/labs/jit_crystallizer.py")
 
 
 def _sha256(data: bytes) -> str:

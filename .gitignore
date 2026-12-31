@@ -22,6 +22,8 @@ __pycache__/
 .vesper_worktrees/
 
 # Build, packaging & test caches
+/target
+target/
 build/
 dist/
 *.egg-info/

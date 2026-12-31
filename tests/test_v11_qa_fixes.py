@@ -17,8 +17,8 @@ from tests._loader import REPO_ROOT, load_vesper_module
 
 triage = load_vesper_module("vesper_escalation_triage", "03_guards/escalation_triage.py")
 redline_guard = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
-decision_card = load_vesper_module("vesper_decision_card", "04_cockpit/decision_card.py")
-cockpit_ui = load_vesper_module("vesper_cockpit_ui", "04_cockpit/cockpit_ui.py")
+decision_card = load_vesper_module("vesper_decision_card", "contrib/labs/decision_card.py")
+cockpit_ui = load_vesper_module("vesper_cockpit_ui", "contrib/labs/cockpit_ui.py")
 vesper_cli = load_vesper_module("vesper_main_cli", "vesper.py")
 
 

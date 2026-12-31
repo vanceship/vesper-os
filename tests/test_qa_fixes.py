@@ -19,9 +19,9 @@ adapters_mod = load_vesper_module("vesper_kernel_adapters", "02_kernel/adapters.
 privacy_lint = load_vesper_module("vesper_privacy_lint", "03_guards/privacy_lint.py")
 undo_journal = load_vesper_module("vesper_undo_journal", "03_guards/undo_journal.py")
 redline_guard = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
-intent_compiler = load_vesper_module("vesper_intent_compiler", "04_cockpit/intent_compiler.py")
-decision_card = load_vesper_module("vesper_decision_card", "04_cockpit/decision_card.py")
-cockpit_ui = load_vesper_module("vesper_cockpit_ui", "04_cockpit/cockpit_ui.py")
+intent_compiler = load_vesper_module("vesper_intent_compiler", "contrib/labs/intent_compiler.py")
+decision_card = load_vesper_module("vesper_decision_card", "contrib/labs/decision_card.py")
+cockpit_ui = load_vesper_module("vesper_cockpit_ui", "contrib/labs/cockpit_ui.py")
 
 VESPER_CLI = REPO_ROOT / "vesper.py"
 

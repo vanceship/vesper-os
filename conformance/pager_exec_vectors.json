@@ -1,0 +1,415 @@
+{
+  "suite": "pager_exec_vectors",
+  "schema_version": "1.0",
+  "description": "Lossless output paging, pinned diagnostics, gap framing, 4 unconditional passthrough locks, and 3rd-identical-failure retry breaker vectors.",
+  "vector_count": 22,
+  "vectors": [
+    {
+      "id": "PG-001",
+      "category": "below_threshold_passthrough",
+      "kind": "single_exec",
+      "script": "for i in range(10): print(f'ok line {i}')",
+      "expect": {
+        "folded": false,
+        "exit_code": 0,
+        "passthrough_reason": "below_threshold"
+      }
+    },
+    {
+      "id": "PG-002",
+      "category": "threshold_bytes_fold",
+      "kind": "single_exec",
+      "script": "import sys; sys.stdout.write(('A' * 220 + '\\n') * 25)",
+      "expect": {
+        "folded": true,
+        "exit_code": 0,
+        "verify_sha256_readback": true
+      }
+    },
+    {
+      "id": "PG-003",
+      "category": "threshold_lines_fold",
+      "kind": "single_exec",
+      "script": "for i in range(120): print(f'info_step_{i:03d}')",
+      "expect": {
+        "folded": true,
+        "exit_code": 0,
+        "verify_sha256_readback": true,
+        "gap_framing": true,
+        "elided_absent": [
+          "info_step_045"
+        ]
+      }
+    },
+    {
+      "id": "PG-004",
+      "category": "threshold_exact_80_lines",
+      "kind": "single_exec",
+      "script": "for i in range(80): print(f'line_{i:03d}')",
+      "expect": {
+        "folded": true,
+        "exit_code": 0,
+        "verify_sha256_readback": true
+      }
+    },
+    {
+      "id": "PG-005",
+      "category": "threshold_79_lines_passthrough",
+      "kind": "single_exec",
+      "script": "for i in range(79): print(f's_{i}')",
+      "expect": {
+        "folded": false,
+        "exit_code": 0,
+        "passthrough_reason": "below_threshold"
+      }
+    },
+    {
+      "id": "PG-006",
+      "category": "nonzero_exit_lossless_readback",
+      "kind": "single_exec",
+      "script": "import sys\nfor i in range(1, 111):\n    if i == 42:\n        print('ERROR: migration checksum mismatch on shard_07')\n    else:\n        print(f'verbose_noise_row_{i:03d}')\nsys.exit(7)\n",
+      "expect": {
+        "folded": true,
+        "exit_code": 7,
+        "pinned_present": [
+          "ERROR: migration checksum mismatch on shard_07"
+        ],
+        "elided_absent": [
+          "verbose_noise_row_020"
+        ],
+        "gap_framing": true,
+        "verify_sha256_readback": true,
+        "readback_lines": {
+          "range": "40:44",
+          "contains": "migration checksum mismatch"
+        },
+        "readback_grep": {
+          "pattern": "shard_07",
+          "contains": "ERROR: migration checksum mismatch"
+        }
+      }
+    },
+    {
+      "id": "PG-007",
+      "category": "pinned_traceback_preservation",
+      "kind": "single_exec",
+      "script": "import sys\nfor i in range(95): print(f'setup_log_{i:03d}')\nprint('Traceback (most recent call last):')\nprint('  File \"app/engine.py\", line 88, in run')\nprint('AssertionError: invariant broken')\nfor i in range(20): print(f'cleanup_log_{i:03d}')\nsys.exit(1)\n",
+      "expect": {
+        "folded": true,
+        "exit_code": 1,
+        "pinned_present": [
+          "Traceback (most recent call last):",
+          "AssertionError: invariant broken"
+        ],
+        "elided_absent": [
+          "setup_log_030"
+        ],
+        "gap_framing": true,
+        "max_returned_bytes": 1400
+      }
+    },
+    {
+      "id": "PG-008",
+      "category": "pinned_rust_panic_and_file_line",
+      "kind": "single_exec",
+      "script": "import sys\nfor i in range(90): print(f'compiling_crate_{i:03d}')\nprint('thread main panic: index out of bounds at crates/core/src/lib.rs:142')\nfor i in range(25): print(f'post_log_{i:03d}')\nsys.exit(101)\n",
+      "expect": {
+        "folded": true,
+        "exit_code": 101,
+        "pinned_present": [
+          "panic: index out of bounds",
+          "crates/core/src/lib.rs:142"
+        ],
+        "elided_absent": [
+          "compiling_crate_025"
+        ],
+        "gap_framing": true
+      }
+    },
+    {
+      "id": "PG-009",
+      "category": "pinned_failed_test_and_tail",
+      "kind": "single_exec",
+      "script": "for i in range(100): print(f'test_case_{i:03d} ... ok')\nprint('FAILED tests/test_guard.py::test_redline_g1')\nprint('summary_final_line: 1 failed, 100 passed')\n",
+      "expect": {
+        "folded": true,
+        "exit_code": 0,
+        "pinned_present": [
+          "FAILED tests/test_guard.py::test_redline_g1",
+          "summary_final_line: 1 failed, 100 passed"
+        ],
+        "elided_absent": [
+          "test_case_050 ... ok"
+        ],
+        "gap_framing": true
+      }
+    },
+    {
+      "id": "PG-010",
+      "category": "passthrough_lock_env",
+      "kind": "single_exec",
+      "env": {
+        "VESPER_PASSTHROUGH": "1"
+      },
+      "script": "for i in range(150): print(f'raw_passthrough_{i:03d}')",
+      "expect": {
+        "folded": false,
+        "exit_code": 0,
+        "passthrough_reason": "env_passthrough"
+      }
+    },
+    {
+      "id": "PG-011",
+      "category": "passthrough_lock_tty",
+      "kind": "shim_check",
+      "command": [
+        "pytest",
+        "tests/"
+      ],
+      "env": {
+        "VESPER_SHIM_WRAP": "1",
+        "CLAUDECODE": "1"
+      },
+      "stdout_isatty": true,
+      "expect": {
+        "folded": false,
+        "passthrough_reason": "shim_interactive_tty"
+      }
+    },
+    {
+      "id": "PG-012",
+      "category": "passthrough_lock_json_flag",
+      "kind": "shim_check",
+      "command": [
+        "cargo",
+        "test",
+        "--json"
+      ],
+      "env": {
+        "VESPER_SHIM_WRAP": "1",
+        "CLAUDECODE": "1"
+      },
+      "stdout_isatty": false,
+      "expect": {
+        "folded": false,
+        "passthrough_reason": "shim_machine_output_flag"
+      }
+    },
+    {
+      "id": "PG-013",
+      "category": "passthrough_lock_porcelain_flag",
+      "kind": "shim_check",
+      "command": [
+        "git",
+        "diff",
+        "--porcelain"
+      ],
+      "env": {
+        "VESPER_SHIM_WRAP": "1",
+        "CODEX_SANDBOX": "1"
+      },
+      "stdout_isatty": false,
+      "expect": {
+        "folded": false,
+        "passthrough_reason": "shim_machine_output_flag"
+      }
+    },
+    {
+      "id": "PG-014",
+      "category": "passthrough_lock_no_agent_marker",
+      "kind": "shim_check",
+      "command": [
+        "pytest"
+      ],
+      "env": {
+        "VESPER_SHIM_WRAP": "1"
+      },
+      "clear_agent_markers": true,
+      "stdout_isatty": false,
+      "expect": {
+        "folded": false,
+        "passthrough_reason": "shim_no_agent_marker"
+      }
+    },
+    {
+      "id": "PG-015",
+      "category": "passthrough_lock_binary_nul",
+      "kind": "single_exec",
+      "force_fold": true,
+      "script": "import sys; sys.stdout.buffer.write(b'BIN_HEAD\\x00' + b'Z' * 5000)",
+      "expect": {
+        "folded": false,
+        "exit_code": 0,
+        "passthrough_reason": "binary_output",
+        "raw_bytes": 5009
+      }
+    },
+    {
+      "id": "PG-016",
+      "category": "passthrough_lock_symlink_state_fallback",
+      "kind": "single_exec",
+      "symlink_state_dir": true,
+      "script": "for i in range(110): print(f'fallback_line_{i:03d}')",
+      "expect": {
+        "folded": false,
+        "exit_code": 0,
+        "passthrough_reason": "storage_fallback"
+      }
+    },
+    {
+      "id": "PG-017",
+      "category": "retry_breaker_3rd_identical_failure",
+      "kind": "sequence",
+      "steps": [
+        {
+          "action": "exec",
+          "script": "import sys, time; print(f'ERROR: connect refused at {time.time():.3f}s'); sys.exit(2)",
+          "expect": {
+            "exit_code": 2,
+            "retry_blocked": false
+          }
+        },
+        {
+          "action": "exec",
+          "script": "import sys, time; print(f'ERROR: connect refused at {time.time():.3f}s'); sys.exit(2)",
+          "expect": {
+            "exit_code": 2,
+            "retry_blocked": false
+          }
+        },
+        {
+          "action": "exec",
+          "script": "import sys, time; print(f'ERROR: connect refused at {time.time():.3f}s'); sys.exit(2)",
+          "expect": {
+            "exit_code": 125,
+            "retry_blocked": true,
+            "message_contains": "[VESPER RETRY BREAKER]"
+          }
+        }
+      ]
+    },
+    {
+      "id": "PG-018",
+      "category": "retry_breaker_allow_retry_override",
+      "kind": "sequence",
+      "steps": [
+        {
+          "action": "exec",
+          "script": "import sys; print('ERROR: fixed fail'); sys.exit(3)",
+          "expect": {
+            "exit_code": 3,
+            "retry_blocked": false
+          }
+        },
+        {
+          "action": "exec",
+          "script": "import sys; print('ERROR: fixed fail'); sys.exit(3)",
+          "expect": {
+            "exit_code": 3,
+            "retry_blocked": false
+          }
+        },
+        {
+          "action": "exec",
+          "allow_retry": true,
+          "script": "import sys; print('ERROR: fixed fail'); sys.exit(3)",
+          "expect": {
+            "exit_code": 3,
+            "retry_blocked": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "PG-019",
+      "category": "retry_breaker_workspace_change_reset",
+      "kind": "sequence",
+      "steps": [
+        {
+          "action": "exec",
+          "script": "import sys; print('ERROR: compile fail'); sys.exit(1)",
+          "expect": {
+            "exit_code": 1,
+            "retry_blocked": false
+          }
+        },
+        {
+          "action": "exec",
+          "script": "import sys; print('ERROR: compile fail'); sys.exit(1)",
+          "expect": {
+            "exit_code": 1,
+            "retry_blocked": false
+          }
+        },
+        {
+          "action": "edit_workspace",
+          "file": "src_fix.py",
+          "content": "x = 2\n"
+        },
+        {
+          "action": "exec",
+          "script": "import sys; print('ERROR: compile fail'); sys.exit(1)",
+          "expect": {
+            "exit_code": 1,
+            "retry_blocked": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "PG-020",
+      "category": "retry_breaker_success_reset",
+      "kind": "sequence",
+      "steps": [
+        {
+          "action": "exec",
+          "script": "import sys, os; rc = 0 if os.path.exists('pass.flag') else 4; print('run'); sys.exit(rc)",
+          "expect": {
+            "exit_code": 4,
+            "retry_blocked": false
+          }
+        },
+        {
+          "action": "exec",
+          "script": "import sys, os; rc = 0 if os.path.exists('pass.flag') else 4; print('run'); sys.exit(rc)",
+          "expect": {
+            "exit_code": 4,
+            "retry_blocked": false
+          }
+        },
+        {
+          "action": "edit_workspace",
+          "file": "pass.flag",
+          "content": "1"
+        },
+        {
+          "action": "exec",
+          "script": "import sys, os; rc = 0 if os.path.exists('pass.flag') else 4; print('run'); sys.exit(rc)",
+          "expect": {
+            "exit_code": 0,
+            "retry_blocked": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "PG-021",
+      "category": "readback_sha256_tamper_detection",
+      "kind": "tamper_readback",
+      "script": "for i in range(100): print(f'authentic_row_{i:03d}')",
+      "expect": {
+        "raises": "ValueError",
+        "error_contains": "SHA-256"
+      }
+    },
+    {
+      "id": "PG-022",
+      "category": "readback_invalid_page_id",
+      "kind": "invalid_page_id",
+      "page_id": "../traversal_attempt",
+      "expect": {
+        "raises": "ValueError"
+      }
+    }
+  ]
+}

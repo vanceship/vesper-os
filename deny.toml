@@ -1,0 +1,44 @@
+# VesperOS `cargo-deny` Zero-Network-Client & License Policy (`deny.toml`)
+# Enforces 100% air-gapped, zero-telemetry single-binary invariants across the workspace.
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Hard architectural ban on outbound HTTP, async network runtimes, and TLS stacks.
+deny = [
+    { name = "reqwest" },
+    { name = "ureq" },
+    { name = "hyper" },
+    { name = "tokio" },
+    { name = "axum" },
+    { name = "curl" },
+    { name = "attohttpc" },
+    { name = "isahc" },
+    { name = "rustls" },
+    { name = "openssl" },
+    { name = "openssl-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

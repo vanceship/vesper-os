@@ -11,9 +11,11 @@ import sys
 import tempfile
 import unittest
 
-from tests._loader import REPO_ROOT, load_vesper_module
+if str(Path(__file__).resolve().parents[3]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from contrib.labs.tests._loader import REPO_ROOT, load_vesper_module
 
-arena_mod = load_vesper_module("vesper_tournament_arena", "05_engines/tournament_arena.py")
+arena_mod = load_vesper_module("vesper_tournament_arena", "contrib/labs/tournament_arena.py")
 
 
 class TestTournamentArena(unittest.TestCase):
