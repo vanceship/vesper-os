@@ -802,6 +802,142 @@ class TestV19PromptBudgetAndState(unittest.TestCase):
         self.assertEqual(st_after["activation_status"], "INACTIVE")
         self.assertEqual(st_after["state_source"], "default")
 
+    # ------------------------------------------------------------------
+    # Codex QA Regressions (Patches 001 & 002)
+    # ------------------------------------------------------------------
+    def test_codex_qa_01_markdown_encoded_space_reference(self) -> None:
+        self._write_policy(
+            {
+                "schema_version": "1.0",
+                "prompt_closure_files": ["MEMORY.md"],
+                "prompt_closure_budget": 180,
+                "prompt_bounce_limit": 5,
+            }
+        )
+        spaced_file = self.ws / "notes dir" / "my guide.md"
+        spaced_file.parent.mkdir(parents=True, exist_ok=True)
+        spaced_file.write_text("# Guide\nok\n", encoding="utf-8")
+        (self.ws / "MEMORY.md").write_text(
+            "# Root\n- [Space Guide](./notes%20dir/my%20guide.md#intro)\n",
+            encoding="utf-8",
+        )
+
+        with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+            loaded_pol, err = pol.load_custom_protected_policy({}, str(self.ws))
+            self.assertIsNone(err)
+            assert loaded_pol is not None
+            cache_path = pb._forward_index_cache_path(self.ws, loaded_pol)
+            # Seed a stale v1.0 cached index missing the space-containing target
+            stale_stat = pb._stat_for_index(self.ws / "MEMORY.md", allow_1hop=False)
+            self.assertIsNotNone(stale_stat)
+            pb._write_cached_forward_index(
+                cache_path,
+                {
+                    "schema_version": "1.0",
+                    "root_stats": {"memory.md": stale_stat},
+                    "node_stats": {},
+                    "members": ["memory.md"],
+                    "missing_targets": [],
+                },
+            )
+            # Stale schema_version="1.0" must be rejected and refreshed to "1.1"
+            self.assertIsNone(pb._read_cached_forward_index(cache_path))
+            members, _ = pb._load_or_build_forward_index(self.ws, loaded_pol)
+            self.assertIn("notes dir/my guide.md", members)
+            refreshed = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(refreshed["schema_version"], "1.1")
+            self.assertIn("notes dir/my guide.md", refreshed["members"])
+
+        # End-to-end guard must enforce closure budget on the space-containing file
+        r_deny = self._eval("write_file", {"Path": "notes dir/my guide.md", "Content": "X" * 300})
+        self.assertEqual(r_deny["decision"], "deny", msg=r_deny)
+        self.assertIn("[G5:PROMPT_BUDGET_EXCEEDED]", r_deny["reason"])
+
+    def test_codex_qa_02_forward_index_metadata_invalidation(self) -> None:
+        self._write_policy(
+            {
+                "schema_version": "1.0",
+                "prompt_closure_files": ["MEMORY.md"],
+                "prompt_closure_budget": 180,
+                "prompt_bounce_limit": 5,
+            }
+        )
+        mem = self.ws / "MEMORY.md"
+        first_body = "# Root\n- [A](./part_a.md)\n"
+        second_body = "# Root\n- [B](./part_b.md)\n"
+        self.assertEqual(len(first_body.encode("utf-8")), len(second_body.encode("utf-8")))
+        mem.write_text(first_body, encoding="utf-8")
+        (self.ws / "part_a.md").write_text("# A\n", encoding="utf-8")
+        (self.ws / "part_b.md").write_text("# B\n", encoding="utf-8")
+
+        st = os.lstat(mem)
+        expected_tuple = [st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size]
+        self.assertEqual(pb._stat_for_index(mem, allow_1hop=False), expected_tuple)
+
+        with mock.patch.dict(os.environ, self._clean_env(), clear=True):
+            loaded_pol, err = pol.load_custom_protected_policy({}, str(self.ws))
+            self.assertIsNone(err)
+            assert loaded_pol is not None
+
+            # Initial build indexes part_a.md
+            members1, _ = pb._load_or_build_forward_index(self.ws, loaded_pol)
+            self.assertIn("part_a.md", members1)
+            self.assertNotIn("part_b.md", members1)
+
+            # 1. Atomic replace with identical size & mtime_ns (new st_ino) invalidates cache
+            orig_st = os.lstat(mem)
+            tmp_rep = self.ws / ".memory_swap.tmp"
+            tmp_rep.write_text(second_body, encoding="utf-8")
+            os.utime(tmp_rep, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+            os.replace(tmp_rep, mem)
+            new_st = os.lstat(mem)
+            self.assertEqual(new_st.st_mtime_ns, orig_st.st_mtime_ns)
+            self.assertEqual(new_st.st_size, orig_st.st_size)
+            self.assertNotEqual(new_st.st_ino, orig_st.st_ino)
+
+            members2, _ = pb._load_or_build_forward_index(self.ws, loaded_pol)
+            self.assertIn("part_b.md", members2)
+            self.assertNotIn("part_a.md", members2)
+
+            # 2. Same st_dev/st_ino/st_mtime_ns/st_size with changed st_ctime_ns invalidates cache
+            third_body = "# Root\n- [C](./part_c.md)\n"
+            self.assertEqual(len(third_body.encode("utf-8")), len(second_body.encode("utf-8")))
+            mem.write_text(third_body, encoding="utf-8")
+            os.utime(mem, ns=(new_st.st_atime_ns, new_st.st_mtime_ns))
+            cur_st = os.lstat(mem)
+            bumped = os.stat_result(
+                (
+                    cur_st.st_mode,
+                    new_st.st_ino,
+                    new_st.st_dev,
+                    cur_st.st_nlink,
+                    cur_st.st_uid,
+                    cur_st.st_gid,
+                    new_st.st_size,
+                    new_st.st_atime,
+                    new_st.st_mtime,
+                    new_st.st_ctime + 5,
+                )
+            )
+            real_lstat = os.lstat
+
+            def _ctime_bumped_lstat(p, *a, **kw):
+                if Path(p) == mem:
+                    return mock.Mock(
+                        st_mode=bumped.st_mode,
+                        st_dev=new_st.st_dev,
+                        st_ino=new_st.st_ino,
+                        st_mtime_ns=new_st.st_mtime_ns,
+                        st_ctime_ns=new_st.st_ctime_ns + 5_000_000_000,
+                        st_size=new_st.st_size,
+                    )
+                return real_lstat(p, *a, **kw)
+
+            with mock.patch.object(pb.os, "lstat", side_effect=_ctime_bumped_lstat):
+                members3, _ = pb._load_or_build_forward_index(self.ws, loaded_pol)
+            self.assertIn("part_c.md", members3)
+            self.assertNotIn("part_b.md", members3)
+
 
 if __name__ == "__main__":
     unittest.main()

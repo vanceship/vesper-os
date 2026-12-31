@@ -50,6 +50,7 @@ _MAX_LEDGER_BYTES = 2 * 1024 * 1024
 _MAX_BOUNCE_STATE_BYTES = 1 * 1024 * 1024
 _MAX_SCAN_ENTRIES = 5000
 _MAX_FORWARD_INDEX_DEPTH = 3
+_FORWARD_INDEX_SCHEMA_VERSION = "1.1"
 
 _ALLOWED_ENV_TEMPLATES: frozenset[str] = frozenset(
     {".env.example", ".env.sample", ".env.template", ".env.test.example"}
@@ -638,7 +639,7 @@ def _extract_local_links(text: str) -> List[str]:
             links.append(inc_m.group(1))
 
         for m in _MD_LINK_RE.finditer(line):
-            links.append(m.group(1))
+            links.append(m.group(1).replace("%20", " "))
 
         for m in _AT_IMPORT_RE.finditer(line):
             links.append(m.group(1))
@@ -1155,13 +1156,12 @@ def _stat_for_index(abs_path: Path, *, allow_1hop: bool) -> Optional[List[int]]:
         if err is not None or resolved is None:
             return None
         try:
-            st = os.lstat(resolved)
+            lst = os.lstat(resolved)
         except OSError:
             return None
-        return [int(st.st_mtime_ns), int(st.st_size)]
     if not stat.S_ISREG(lst.st_mode):
         return None
-    return [int(lst.st_mtime_ns), int(lst.st_size)]
+    return [lst.st_dev, lst.st_ino, lst.st_mtime_ns, lst.st_ctime_ns, lst.st_size]
 
 
 def _read_cached_forward_index(cache_path: Path) -> Optional[Dict[str, Any]]:
@@ -1191,7 +1191,7 @@ def _read_cached_forward_index(cache_path: Path) -> Optional[Dict[str, Any]]:
             os.close(fd)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    if not isinstance(data, dict) or data.get("schema_version") != "1.0":
+    if not isinstance(data, dict) or data.get("schema_version") != _FORWARD_INDEX_SCHEMA_VERSION:
         return None
     return data
 
@@ -1321,7 +1321,7 @@ def _load_or_build_forward_index(
     _write_cached_forward_index(
         cache_path,
         {
-            "schema_version": "1.0",
+            "schema_version": _FORWARD_INDEX_SCHEMA_VERSION,
             "root_stats": root_stats,
             "node_stats": node_stats,
             "members": sorted(members),
