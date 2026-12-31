@@ -35,17 +35,20 @@ class CockpitError(ValueError):
         super().__init__(message)
         self.exit_code = exit_code
 
+_LOAD_LOCK = threading.RLock()
+
 def _load_mod(alias: str, rel_path: str) -> ModuleType:
-    if alias in sys.modules:
-        return sys.modules[alias]
-    target = (REPO_ROOT / rel_path).resolve()
-    spec = importlib.util.spec_from_file_location(alias, str(target))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load module from {target}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[alias] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    with _LOAD_LOCK:  # ThreadingHTTPServer: never hand a half-initialized module to a concurrent request
+        if alias in sys.modules:
+            return sys.modules[alias]
+        target = (REPO_ROOT / rel_path).resolve()
+        spec = importlib.util.spec_from_file_location(alias, str(target))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load module from {target}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[alias] = mod
+        spec.loader.exec_module(mod)
+        return mod
 
 def _refuse_symlink(raw: Union[str, Path], label: str) -> Path:
     p = Path(raw).expanduser()
@@ -82,9 +85,9 @@ def validate_ui_options(
     exp_path: Optional[Path] = None
     if export_html is not None:
         exp_raw = _refuse_symlink(export_html, "--export-html")
-        if os.path.islink(exp_raw.parent) or (exp_raw.exists() and exp_raw.is_dir()):
+        if exp_raw.exists() and exp_raw.is_dir():
             raise CockpitError(f"Invalid --export-html target: {exp_raw}", exit_code=2)
-        exp_path = exp_raw
+        exp_path = exp_raw.parent.resolve() / exp_raw.name  # refuse a symlinked final file only (e.g. macOS /tmp parent is fine)
     return int(port), timeout_val, ws, eff_state, exp_path
 
 def _safe_read_bytes_nofollow(path: Path, max_bytes: int = MAX_JSON_BYTES) -> Optional[bytes]:
@@ -122,6 +125,12 @@ def _safe_read_json(path: Path, max_bytes: int = MAX_JSON_BYTES) -> Optional[Dic
     except ValueError:
         return None
 
+def _num(v: Any, default: int = 0) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
 def _redact_obj(obj: Any) -> Any:
     cmod = _load_mod("vesper_model_council", "08_evolve/model_council.py")
     def _walk(v: Any) -> Any:
@@ -137,6 +146,9 @@ def _redact_obj(obj: Any) -> Any:
 def _safe_json_for_script(obj: Mapping[str, Any]) -> str:
     raw = json.dumps(obj, ensure_ascii=True, separators=(",", ":"))
     return raw.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+class PageIntegrityError(ValueError):
+    """Folded page log failed SHA-256 verification; its unverified bytes are never served (HTTP 409)."""
 
 def read_page_readonly(state_dir: Path, page_id: str, *, max_preview_bytes: int = MAX_RAW_PREVIEW_BYTES) -> Dict[str, Any]:
     """Read a folded page strictly read-only (zero disk writes, O_NOFOLLOW, SHA-256 check, redacted)."""
@@ -154,10 +166,13 @@ def read_page_readonly(state_dir: Path, page_id: str, *, max_preview_bytes: int 
     meta = _safe_read_json(meta_path)
     if meta is None or meta.get("page_id") != page_id:
         raise ValueError(f"Corrupt page metadata for {page_id}")
+    meta.update({k: _num(meta[k]) for k in ("exit_code", "returned_bytes", "created_us", "readback_count") if k in meta})
     raw_data = _safe_read_bytes_nofollow(log_path, max_bytes=32 * 1024 * 1024)
     if raw_data is None:
         raise FileNotFoundError(f"Page log unreadable: {page_id}")
     actual_sha, expected_sha = pager._sha256_bytes(raw_data), str(meta.get("sha256") or "")
+    if not expected_sha or not hmac.compare_digest(actual_sha, expected_sha):
+        raise PageIntegrityError(f"Page SHA-256 mismatch for {page_id}")
     decoded, raw_lines = raw_data.decode("utf-8", errors="replace"), pager._count_lines(raw_data)
     folded_text, _ = pager._build_folded_summary(
         raw_bytes=len(raw_data), raw_lines=raw_lines, exit_code=int(meta.get("exit_code", 0)), page_id=page_id, text=decoded
@@ -172,7 +187,7 @@ def read_page_readonly(state_dir: Path, page_id: str, *, max_preview_bytes: int 
         "cmd": [cmod.redact_text(str(x))[0] for x in cmd_list[:16]],
         "sha256": actual_sha, "sha256_verified": bool(expected_sha) and hmac.compare_digest(actual_sha, expected_sha),
         "folded_text": cmod.redact_text(folded_text)[0],
-        "raw_preview": cmod.redact_text(raw_data[:max_preview_bytes].decode("utf-8", errors="replace"))[0],
+        "raw_preview": cmod.redact_text(raw_data[:2 * max_preview_bytes].decode("utf-8", errors="replace"))[0].encode("utf-8")[:max_preview_bytes].decode("utf-8", errors="ignore"),
         "raw_truncated": len(raw_data) > max_preview_bytes, "cli_hint": f"vesper page {page_id} --lines 1:80",
     }
 
@@ -194,9 +209,9 @@ def _collect_pages_readonly(state_dir: Path, include_details: bool = False) -> T
         cmd = meta.get("cmd") if isinstance(meta.get("cmd"), list) else []
         rows.append({
             "page_id": p.stem, "cmd_label": " ".join(str(x) for x in cmd[:4]) if cmd else p.stem,
-            "exit_code": int(meta.get("exit_code", 0)), "raw_bytes": int(meta.get("raw_bytes", 0)),
-            "raw_lines": int(meta.get("raw_lines", 0)), "returned_bytes": int(meta.get("returned_bytes", 0)),
-            "created_us": int(meta.get("created_us", 0)), "readback_count": int(meta.get("readback_count", 0)),
+            "exit_code": _num(meta.get("exit_code")), "raw_bytes": _num(meta.get("raw_bytes")),
+            "raw_lines": _num(meta.get("raw_lines")), "returned_bytes": _num(meta.get("returned_bytes")),
+            "created_us": _num(meta.get("created_us")), "readback_count": _num(meta.get("readback_count")),
             "is_drill": bool(meta.get("is_drill", False)),
         })
     rows.sort(key=lambda r: (r["created_us"], r["page_id"]), reverse=True)
@@ -225,7 +240,7 @@ def _collect_journals_readonly(state_dir: Path) -> Dict[str, Any]:
                             "target": Path(str(it.get("target_path", ""))).name or str(it.get("target_path", "")),
                             "status": "expired" if float(it.get("expires_at", 0.0)) < now_ts else "active",
                         })
-            except (ValueError, TypeError, OSError):
+            except (ValueError, TypeError, OSError, OverflowError):
                 pass
     slim_dir = state_dir / "slim_journal"
     if not os.path.islink(slim_dir) and slim_dir.is_dir():
@@ -234,7 +249,7 @@ def _collect_journals_readonly(state_dir: Path) -> Dict[str, Any]:
                 m = _safe_read_json(p)
                 if not m or not isinstance(m.get("tx_id"), str):
                     continue
-                st, saved = str(m.get("status") or "unknown"), int(m.get("saved_bytes") or 0)
+                st, saved = str(m.get("status") or "unknown"), _num(m.get("saved_bytes"))
                 if st == "applied":
                     active_saved += saved
                 dests = m.get("destinations") if isinstance(m.get("destinations"), list) else []
@@ -268,10 +283,10 @@ def _collect_evolve_readonly(workspace: Path, state_dir: Path, ledger: Mapping[s
         "principles_pass_count": int(ledger.get("principles_pass_count", 0)),
         "council_review_count": int(ledger.get("council_review_count", 0)),
         "heterogeneous_verified_count": int(ledger.get("heterogeneous_verified_count", 0)),
-        "latest_ruminate": {"sessions_scanned": int(rum.get("sessions_scanned", 0)), "candidate_count": int(rum.get("candidate_count", 0)), "created_at": str(rum.get("created_at", ""))} if rum else None,
-        "latest_ablate": {"verdict": str(abl.get("verdict", "INCONCLUSIVE")), "total_tasks": int(abl.get("total_tasks", 0)), "with_rule_wins": int(abl.get("with_rule_wins", 0)), "position_biased": int(abl.get("position_biased", 0)), "created_at": str(abl.get("created_at", ""))} if abl else None,
-        "latest_principles": {"ok": bool(pri.get("ok", False)), "principle_count": int(pri.get("principle_count", 0)), "goal_count": int(pri.get("goal_count", 0)), "violation_count": int(pri.get("violation_count", 0))} if pri else None,
-        "latest_review": {"verdict": str(rev.get("verdict", "BLOCK")), "verification_tier": str(rev.get("verification_tier", "same_vendor_advisory")), "heterogeneous_verified": bool(rev.get("heterogeneous_verified", False)), "reviewer_vendors": list(rev.get("reviewer_vendors", []))[:6], "created_at": str(rev.get("created_at", ""))} if rev else None,
+        "latest_ruminate": {"sessions_scanned": _num(rum.get("sessions_scanned")), "candidate_count": _num(rum.get("candidate_count")), "created_at": str(rum.get("created_at", ""))} if rum else None,
+        "latest_ablate": {"verdict": str(abl.get("verdict", "INCONCLUSIVE")), "total_tasks": _num(abl.get("total_tasks")), "with_rule_wins": _num(abl.get("with_rule_wins")), "position_biased": _num(abl.get("position_biased")), "created_at": str(abl.get("created_at", ""))} if abl else None,
+        "latest_principles": {"ok": bool(pri.get("ok", False)), "principle_count": _num(pri.get("principle_count")), "goal_count": _num(pri.get("goal_count")), "violation_count": _num(pri.get("violation_count"))} if pri else None,
+        "latest_review": {"verdict": str(rev.get("verdict", "BLOCK")), "verification_tier": str(rev.get("verification_tier", "same_vendor_advisory")), "heterogeneous_verified": bool(rev.get("heterogeneous_verified", False)), "reviewer_vendors": [str(v) for v in (rev.get("reviewer_vendors") if isinstance(rev.get("reviewer_vendors"), list) else [])][:6], "created_at": str(rev.get("created_at", ""))} if rev else None,
         "principles_budget": _file_budget_stat(workspace / "PRINCIPLES.md"),
         "goals_budget": _file_budget_stat(workspace / "GOALS.md"),
     }
@@ -284,7 +299,10 @@ def build_xray_svg(workspace: Path) -> str:
 
 def build_snapshot(workspace: Path, state_dir: Path, *, offline: bool = False) -> Dict[str, Any]:
     """Assemble all 5 real-data instrument cards with zero disk writes and full redaction."""
-    ledger = _load_mod("vesper_ledger_spine", "02_kernel/ledger_spine.py").summarize_ledger(state_dir)
+    try:
+        ledger = _load_mod("vesper_ledger_spine", "02_kernel/ledger_spine.py").summarize_ledger(state_dir)
+    except (OSError, ValueError):  # e.g. refused symlinked ledger.jsonl: degrade, never crash the cockpit
+        ledger = {}
     act = _load_mod("vesper_activation_manager", "03_guards/activation_manager.py").inspect_activation_status(cwd=str(workspace))
     xray_mod = _load_mod("vesper_context_xray", "07_context/context_xray.py")
     cov = act.get("coverage") if isinstance(act.get("coverage"), dict) else {}
@@ -528,6 +546,8 @@ class _CockpitRequestHandler(http.server.BaseHTTPRequestHandler):
                     return self._send_json(400, {"ok": False, "error": "Missing page id"})
                 try:
                     return self._send_json(200, read_page_readonly(srv.state_dir, ids[0]))
+                except PageIntegrityError:
+                    return self._send_json(409, {"ok": False, "error": "Page SHA-256 mismatch; unverified bytes withheld"})
                 except FileNotFoundError:
                     return self._send_json(404, {"ok": False, "error": "Page not found"})
                 except ValueError as exc:
