@@ -116,6 +116,30 @@ def compute_spec_sha256(spec_obj: Mapping[str, Any]) -> str:
     return hashlib.sha256(_canonical_json_bytes(spec_obj)).hexdigest()
 
 
+def _compile_ir_regex(pattern: str) -> None:
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"Invalid regex {pattern!r}: {exc}") from exc
+
+
+def _spec_binding_error(rule: Mapping[str, Any]) -> Optional[str]:
+    """Return an error when recorded spec_sha256 / ir_sha256 do not derive from the live `rule_spec`."""
+    spec = rule.get("rule_spec")
+    if not isinstance(spec, Mapping):
+        return "rule_spec is missing, so its IR cannot be verified"
+    recorded = rule.get("spec_sha256")
+    if recorded is not None and recorded != compute_spec_sha256(spec):
+        return "spec_sha256 does not match the current rule_spec"
+    try:
+        derived = compute_ir_sha256(build_canonical_ir(spec.get("kind"), spec.get("params")))
+    except ValueError as exc:
+        return f"rule_spec cannot be compiled to IR: {exc}"
+    if derived != rule.get("ir_sha256"):
+        return "ir_sha256 does not derive from the current rule_spec"
+    return None
+
+
 def build_canonical_ir(kind: str, params: Mapping[str, Any]) -> Dict[str, Any]:
     """Construct canonical pure-data declarative IR object validated for `kind`."""
     if not isinstance(kind, str) or kind not in DECLARATIVE_RULE_KINDS:
@@ -141,7 +165,7 @@ def build_canonical_ir(kind: str, params: Mapping[str, Any]) -> Dict[str, Any]:
         if not isinstance(raw_pats, list) or not raw_pats or not all(isinstance(x, str) and x.strip() for x in raw_pats):
             raise ValueError("forbid_command_pattern requires non-empty string array params.patterns")
         for p in raw_pats:
-            re.compile(p)
+            _compile_ir_regex(p)
         norm_params = {"patterns": [str(p) for p in raw_pats]}
     elif kind == "require_file_exists":
         raw_paths = params.get("paths")
@@ -164,7 +188,7 @@ def build_canonical_ir(kind: str, params: Mapping[str, Any]) -> Dict[str, Any]:
         if not isinstance(raw_pats, list) or not raw_pats or not all(isinstance(x, str) and x.strip() for x in raw_pats):
             raise ValueError("forbid_regex_in_files requires non-empty string array params.patterns")
         for p in raw_pats:
-            re.compile(p)
+            _compile_ir_regex(p)
         include_globs = params.get("include_globs", ["**/*"])
         if not isinstance(include_globs, list) or not include_globs or not all(isinstance(x, str) and x.strip() for x in include_globs):
             raise ValueError("forbid_regex_in_files params.include_globs must be a non-empty string array")
@@ -790,6 +814,17 @@ def _read_verified_ledger(
                                 "path": str(lp),
                             }
                         )
+                    elif isinstance(rule.get("rule_spec"), dict):
+                        binding_err = _spec_binding_error(rule)
+                        if binding_err is not None:
+                            rule_findings.append(
+                                {
+                                    "rule_id": rule_id_label,
+                                    "code": "SPEC_INTEGRITY_DRIFT",
+                                    "detail": binding_err,
+                                    "path": str(lp),
+                                }
+                            )
 
         # Validate optional fields strictly whenever present, regardless of `codifiable`.
         if "non_codifiable_reason" in rule:
@@ -1092,6 +1127,19 @@ def _read_verified_ledger(
     return verification, data, repo_root
 
 
+def _validator_matches_spec(rule: Mapping[str, Any], repo_root: Path) -> bool:
+    """True iff the on-disk validator is byte-identical to the deterministic render of `rule_spec`."""
+    val_rel = str(rule["validator_path"]).strip()
+    spec = rule["rule_spec"]
+    try:
+        expected, _ = _render_compiled_artifacts(
+            spec["kind"], spec["params"], spec.get("examples") or {}, rule_id=str(rule["rule_id"]), validator_rel=val_rel
+        )
+        return (repo_root / val_rel).read_bytes() == expected.encode("utf-8")
+    except (KeyError, OSError, TypeError, ValueError, re.error):
+        return False
+
+
 def gate_ledger(
     ledger_path: Union[str, Path],
     repo_dir: Union[str, Path],
@@ -1111,6 +1159,8 @@ def gate_ledger(
     NEVER mutates rule `status` (`pending -> verified`); explicit operator approval via
     `vesper rules promote` is required to activate runtime G8 enforcement.
     """
+    if receipt_out is not None and _lexical_abs_path(receipt_out).resolve() == _lexical_abs_path(ledger_path).resolve():
+        raise ValueError("Refusing to write gate receipt over the rule ledger")
     verification, data, repo_root = _read_verified_ledger(ledger_path, repo_dir)
     if not verification["ok"] or data is None:
         digest = _build_morning_digest(verification=verification, arbitration_results=[], mutation_results=[])
@@ -1141,6 +1191,29 @@ def gate_ledger(
             continue
         rule_id = str(rule["rule_id"])
         enforced_immutable = [str(tp).strip() for tp in rule["test_paths"]]
+
+        # Compiled (IR-carrying) rules: never execute validator bytes that differ from the deterministic render.
+        if "ir" in rule and isinstance(rule.get("rule_spec"), dict) and not _validator_matches_spec(rule, repo_root):
+            all_mutation_passed = False
+            mutation_results.append(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "rule_id": rule_id,
+                    "ok": False,
+                    "status": "VALIDATOR_SPEC_MISMATCH",
+                    "validator_path": str(rule["validator_path"]).strip(),
+                    "test_paths": enforced_immutable,
+                    "total_mutants": 0,
+                    "killed": 0,
+                    "survived": 0,
+                    "timed_out": 0,
+                    "mutation_score": 0.0,
+                    "min_score": float(rule.get("min_mutation_score", min_mutation_score)),
+                    "survivors": [],
+                    "hollow_reasons": ["Validator on disk is not the deterministic render of rule_spec; not executed."],
+                }
+            )
+            continue
 
         if run_mutation and mt_mod is not None:
             eff_min = float(rule.get("min_mutation_score", min_mutation_score))
@@ -1271,6 +1344,8 @@ def gate_ledger(
         rule_mut_ok = mut_by_id.get(rid, True)
         rule_arb_ok = arb_by_id.get(rid, True)
         rule_verdict = "PASS" if (verification["ok"] and rule_mut_ok and rule_arb_ok) else "FAIL"
+        if rule_verdict == "PASS" and not run_mutation:
+            rule_verdict = "MUTATION_SKIPPED"  # smoke-check evidence only; never promotable
         spec_sha = rule.get("spec_sha256")
         if not isinstance(spec_sha, str) and isinstance(rule.get("rule_spec"), dict):
             spec_sha = compute_spec_sha256(rule["rule_spec"])
@@ -1290,7 +1365,7 @@ def gate_ledger(
             "timestamp": ts_iso,
             "next_step": (
                 f"vesper rules promote --ledger {lp_abs} --rule-id {rid} "
-                f"--gate-receipt {rec_out_hint}"
+                f"--gate-receipt {rec_out_hint} --repo {repo_root}"
             ),
         }
         gate_receipts[rid] = receipt_body
@@ -2371,6 +2446,7 @@ def compile_rule_spec(
 
     canonical_ir = build_canonical_ir(kind, params)
     ir_sha256 = compute_ir_sha256(canonical_ir)
+    params = canonical_ir["params"]
 
     repo_root = Path(repo_dir).expanduser().resolve()
     if not repo_root.is_dir():
@@ -2937,6 +3013,26 @@ def apply_rule_spec(
             "min_mutation_score": eff_min_score,
         }
 
+    # Re-applying over a verified rule would drop it to pending without the operator auth `demote` requires.
+    if lp.is_file():
+        existing_doc, _ = _load_ledger_json(lp)
+        existing_rules = existing_doc.get("rules") if isinstance(existing_doc, dict) else None
+        if isinstance(existing_rules, list) and any(
+            isinstance(r, dict) and r.get("rule_id") == rule_id and r.get("status") == "verified" for r in existing_rules
+        ):
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "ok": False,
+                "stage": "apply",
+                "rolled_back": False,
+                "default_action": DEFAULT_DIGEST_ACTION,
+                "rule_id": rule_id,
+                "error": (
+                    f"Rule {rule_id!r} is verified and enforced; refusing to replace it. "
+                    "Run 'vesper rules demote' with operator authorization first."
+                ),
+            }
+
     # Snapshot all files and parent directories that may be created/modified for atomic rollback.
     tracked_files: List[Path] = [val_abs, test_abs, lp]
     if finding_abs is not None:
@@ -3200,7 +3296,7 @@ def _verify_operator_authorization(
             return None, "Approval token root must be a JSON object"
         tok_rid = tok_doc.get("rule_id")
         tok_sha = tok_doc.get("ir_sha256")
-        tok_act = tok_doc.get("action", action)
+        tok_act = tok_doc.get("action", "promote")
         if tok_rid != rule_id:
             return None, f"Approval token rule_id mismatch (expected={rule_id!r}, got={tok_rid!r})"
         if tok_act != action:
@@ -3281,6 +3377,17 @@ def promote_rule(
             "ok": False,
             "rule_id": rule_id,
             "error": f"IR SHA-256 mismatch (recorded={ir_sha}, actual={expected_ir_sha})",
+        }
+
+    binding_err = _spec_binding_error(target_rule)
+    if binding_err is not None:
+        return {"ok": False, "rule_id": rule_id, "error": f"Rule spec drifted: {binding_err}"}
+    if target_rule.get("status", "pending") not in ("pending", "verified"):
+        return {
+            "ok": False,
+            "rule_id": rule_id,
+            "status": target_rule.get("status"),
+            "error": f"Only pending rules can be promoted (status={target_rule.get('status')!r})",
         }
 
     # Load and strictly verify bound gate_receipt

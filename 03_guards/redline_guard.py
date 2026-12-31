@@ -477,6 +477,41 @@ def _is_protected_constitution_path(raw_path: str) -> bool:
     return ".agents" in parts and "rules" in parts
 
 
+def _policy_file_mentions_rule_ledger(payload: dict, cwd: str | None) -> bool:
+    candidates: list[str] = []
+    for key in ("protectedPathsFile", "protected_paths_file"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
+    env_pol = os.environ.get("VESPER_PROTECTED_PATHS_FILE", "").strip()
+    if env_pol:
+        candidates.append(env_pol)
+    if cwd:
+        candidates.append(os.path.join(cwd, ".vesper", "protected_paths.json"))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    for raw_path in candidates:
+        p = os.path.expanduser(raw_path)
+        if not os.path.isabs(p) and cwd:
+            p = os.path.join(cwd, p)
+        fd = -1
+        try:
+            fd = os.open(p, flags)
+            if (os.fstat(fd).st_mode & 0o170000) != 0o100000:
+                continue
+            raw = os.read(fd, 131072)
+            if b"rule_ledger_path" in raw:
+                return True
+        except OSError:
+            continue
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return False
+
+
 def _has_custom_protected_policy(payload: dict, cwd: str | None) -> bool:
     if (
         payload.get("protectedPathsFile") is not None
@@ -493,7 +528,12 @@ def _has_custom_protected_policy(payload: dict, cwd: str | None) -> bool:
             return True
         if os.path.lexists(os.path.join(cwd, ".vesper", "rule_ledger.json")):
             return True
-    return False
+    state_home = os.environ.get("XDG_STATE_HOME", "").strip() or os.path.join(
+        os.path.expanduser("~"), ".local", "state"
+    )
+    state_dir = os.path.join(os.path.expanduser(state_home), "vesper")
+    return any(os.path.lexists(os.path.join(state_dir, name))
+               for name in ("activation.json", "activation.pointer.json"))
 
 
 def _resolve_protected_path_policy(payload: dict, cwd: str | None):
@@ -890,16 +930,29 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None, *, g3_mo
             return pb_denial
 
     # G8: Zero-ACE Declarative IR Runtime Gate (lazy-loaded on mutating ops even when protected_paths is empty)
-    if (not is_readonly_shell_fast) and (tool_lower in WRITE_TOOL_NAMES or is_shell):
-        _xdg_state = os.environ.get("XDG_STATE_HOME", "").strip() or os.path.join(
-            os.path.expanduser("~"), ".local", "state"
+    # Fast-path read-only shell commands still honor verified `forbid_command_pattern` rules when a
+    # ledger is active, without importing policy/G8 modules when no ledger hint exists and without
+    # failing closed on `[G8:INTEGRITY_DRIFT]`.
+    if tool_lower in WRITE_TOOL_NAMES or is_shell:
+        if is_readonly_shell_fast:
+            g8_policy = (
+                _resolve_protected_path_policy(payload, cwd)[2]
+                if _policy_file_mentions_rule_ledger(payload, cwd)
+                else None
+            )
+        else:
+            g8_policy = custom_policy
+        _xdg_state = os.path.expanduser(
+            os.environ.get("XDG_STATE_HOME", "").strip()
+            or os.path.join(os.path.expanduser("~"), ".local", "state")
         )
         has_g8_hint = bool(
-            (custom_policy is not None and custom_policy.get("rule_ledger_path"))
+            (g8_policy is not None and g8_policy.get("rule_ledger_path"))
             or os.environ.get("VESPER_RULE_LEDGER_PATH", "").strip()
             or os.environ.get("VESPER_ACTIVATION_STATE_FILE", "").strip()
             or (cwd and os.path.lexists(os.path.join(cwd, ".vesper", "rule_ledger.json")))
             or os.path.lexists(os.path.join(_xdg_state, "vesper", "activation.json"))
+            or os.path.lexists(os.path.join(_xdg_state, "vesper", "activation.pointer.json"))
         )
         if has_g8_hint:
             g8_denial = _load_g8().evaluate_g8_gate(
@@ -909,12 +962,14 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None, *, g3_mo
                 is_shell=is_shell,
                 cmd_text=cmd_text,
                 cwd=cwd,
-                custom_policy=custom_policy,
+                custom_policy=g8_policy,
                 write_targets=sem_all_wr,
                 delete_targets=sem_all_del,
                 dir_prefix_targets=sem_dir_prefixes,
             )
-            if g8_denial is not None:
+            if g8_denial is not None and not (
+                is_readonly_shell_fast and g8_denial["reason"].startswith("[G8:INTEGRITY_DRIFT]")
+            ):
                 return g8_denial
 
     protected_hits: list[str] = []

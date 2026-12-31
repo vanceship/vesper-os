@@ -72,7 +72,7 @@ ZH_FS_PROHIBITION_RE = re.compile(
     "|\u8bf7\u52ff"       # please do not
     "|\u5207\u52ff"       # never / do not
     "|\u4e0d\u53ef"       # cannot / must not
-    ")"
+    ")(?!\u4e0d)"         # a following negation inverts the meaning (e.g. 4e0d 5f97 4e0d = have to)
 )
 
 # Closed Chinese filesystem verb lexicon (intentionally excludes bare single-char write 5199):
@@ -95,6 +95,13 @@ ZH_FS_WRITE_VERB_RE = re.compile(
     "|\u7be1\u6539"       # tamper
     "|\u6539\u52a8"       # alter
     ")"
+)
+# Move/rename remove the source and clear truncates in place: enforce both runtime operations.
+ZH_FS_DUAL_OP_VERB_RE = re.compile("\u79fb\u52a8|\u91cd\u547d\u540d|\u6e05\u7a7a")
+# Exception / permission cues (except.., unless, allowed, may) make a flat ban unfaithful to the sentence.
+ZH_EXCEPTION_RE = re.compile(
+    "(?<![\u5220\u6e05\u79fb\u6392])\u9664(?:\u4e86|\u975e|[^\uff0c,]{1,40}\u5916)"
+    "|(?<!\u4e0d)\u5141\u8bb8|(?<!\u4e0d)\u53ef\u4ee5"
 )
 ZH_FS_VERB_RE = re.compile(
     "(?:"
@@ -169,6 +176,13 @@ ZH_STYLE_QUALIFIER_RE = re.compile(
     "|\u96be\u4ee5\u7406\u89e3" # difficult to understand
     "|\u4f18\u96c5"          # elegant
     "|\u903b\u8f91"          # logic
+    "|\u6392\u7248"          # layout
+    "|\u7f29\u8fdb"          # indentation
+    "|\u5197\u957f"          # verbose
+    "|\u57fa\u8c03"          # keynote / overall tone
+    "|\u590d\u6742"          # complicated
+    "|\u5570\u55e6"          # wordy
+    "|\u6666\u6da9"          # obscure
     ")"
 )
 
@@ -254,9 +268,19 @@ WRITE_SCOPE_SIGNAL_RE = re.compile(
 # Script-boundary path token extractor (never relies on \b which breaks adjacent to CJK).
 _URL_STRIP_RE = re.compile(r"(?i)\b(?:https?|ftp|file|ssh|git)://[^\s\x60'\"<>)\]},;\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+")
 _SCRIPT_BOUNDARY_TOKEN_RE = re.compile(
-    r"(?:^|(?<=[\s\x60'\"(\[{<,;:!?\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]))"
+    r"(?:^|(?<=[\s\x60'\"(\[{<,;:!?\u2010-\u203a\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]))"
     r"([A-Za-z0-9._~/*-]+)"
-    r"(?=$|[\s\x60'\")\]}>,;:!?\u3000-\u303f\uff00-\uffef\u4e00-\u9fff])"
+    r"(?=$|[\s\x60'\")\]}>,;:!?\u2010-\u203a\u3000-\u303f\uff00-\uffef\u4e00-\u9fff])"
+)
+# Path names that mix CJK and ASCII cannot be cut at script boundaries without truncating them.
+# Neutral words may directly touch a path: directory, file, folder, path, located-at, in, to, object markers.
+_ZH_NEUTRAL_BEFORE_PATH_RE = re.compile(
+    "(?:\u76ee\u5f55|\u6587\u4ef6\u5939|\u6587\u4ef6|\u8def\u5f84|\u4f4d\u4e8e|\u4efb\u4f55|\u6240\u6709|[\u5728\u5bf9\u628a\u5c06\u548c\u6216\u4e0e\u53ca\u5230\u4e86\u7684])+"
+)
+_ZH_RUN_BEFORE_PATH_RE = re.compile(r"([\u4e00-\u9fff]+)(?=[/.][A-Za-z0-9_*])")
+_ZH_NAME_AFTER_SLASH_RE = re.compile(
+    "/(?!\u76ee\u5f55|\u6587\u4ef6|\u8def\u5f84|\u5220\u9664|\u4fee\u6539|\u8986\u76d6|\u79fb\u52a8|\u91cd\u547d\u540d|\u5199\u5165|\u6e05\u7a7a|\u7be1\u6539|\u6539\u52a8"
+    "|[\u4e0b\u91cc\u4e2d\u5185\u4e0a\u7684\u8fd9\u53ca\u548c\u6216\u4e0e\u7b49\u4ee5\u88ab\u7981\u4e25\u4e0d\u8bf7\u5207\u4e00\u4efb\u6240])[\u4e00-\u9fff]"
 )
 _FILE_EXT_RE = re.compile(r"^[A-Za-z0-9._~/*-]*[A-Za-z0-9_-]\.[A-Za-z][A-Za-z0-9]{0,7}$")
 _DOTFILE_RE = re.compile(r"^\.[A-Za-z][A-Za-z0-9._-]{1,}$")
@@ -351,6 +375,33 @@ def extract_script_boundary_paths(text: str) -> List[str]:
     return found
 
 
+def _has_truncated_mixed_path(prose: str) -> bool:
+    """True iff unquoted prose holds a path name mixing CJK and ASCII (e.g. ascii-dir/CJK-name.xlsx)."""
+    if _ZH_NAME_AFTER_SLASH_RE.search(prose):
+        return True
+    for match in _ZH_RUN_BEFORE_PATH_RE.finditer(prose):
+        run = match.group(1)
+        ends = [m.end() for rx in (ZH_FS_PROHIBITION_RE, ZH_FS_VERB_RE) for m in rx.finditer(run)]
+        if _ZH_NEUTRAL_BEFORE_PATH_RE.sub("", run[max(ends, default=0) :]):
+            return True
+    return False
+
+
+def _extract_clause_paths(sub_clean: str, prose_sub: str) -> List[str]:
+    """Extract path tokens, keeping quoted path literals whole instead of cutting them at CJK characters."""
+    if _has_truncated_mixed_path(prose_sub):
+        return []
+    paths: List[str] = []
+    for match in INLINE_LITERAL_RE.finditer(sub_clean):
+        body = match[0][1:-1].strip()
+        if CJK_CHAR_RE.search(body) or re.search(r"[^A-Za-z0-9._~/*-]", body):
+            if not re.search(r"\s|://", body) and ("/" in body or re.search(r"[^.]\.[A-Za-z0-9]{1,8}$", body)):
+                paths.append(body)
+        else:
+            paths.extend(extract_script_boundary_paths(body))
+    return list(dict.fromkeys(paths + extract_script_boundary_paths(prose_sub)))
+
+
 def classify_zh_fs_prohibition(text: str) -> Optional[Tuple[List[str], List[str]]]:
     """Evaluate the Chinese sub-clause triple gate: prohibition + closed fs verb + valid path token.
 
@@ -368,13 +419,14 @@ def classify_zh_fs_prohibition(text: str) -> Optional[Tuple[List[str], List[str]
         prose_sub = without_inline_literals(sub_clean)
         if ZH_STYLE_QUALIFIER_RE.search(prose_sub) or ZH_SUBJECTIVE_RE.search(prose_sub) or EN_SUBJECTIVE_RE.search(prose_sub):
             continue
-        if not ZH_FS_PROHIBITION_RE.search(prose_sub):
+        if not ZH_FS_PROHIBITION_RE.search(prose_sub) or ZH_EXCEPTION_RE.search(prose_sub):
             continue
-        has_del = bool(ZH_FS_DELETE_VERB_RE.search(prose_sub))
-        has_wr = bool(ZH_FS_WRITE_VERB_RE.search(prose_sub))
+        has_dual = bool(ZH_FS_DUAL_OP_VERB_RE.search(prose_sub))
+        has_del = has_dual or bool(ZH_FS_DELETE_VERB_RE.search(prose_sub))
+        has_wr = has_dual or bool(ZH_FS_WRITE_VERB_RE.search(prose_sub))
         if not (has_del or has_wr):
             continue
-        paths = extract_script_boundary_paths(sub_clean)
+        paths = _extract_clause_paths(sub_clean, prose_sub)
         if not paths:
             continue
         for p in paths:

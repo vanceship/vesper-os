@@ -266,6 +266,13 @@ def inspect_redlines_config(
             is_optional = True
 
     if cand is None:
+        # The file the guard really reads: surface it only when present-but-broken, else keep "absent".
+        base = repo_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        shipped = os.path.join(base, "00_constitution", "redlines.json")
+        if os.path.lexists(shipped):
+            res = inspect_redlines_config(explicit_path=shipped, env=eff_env)
+            if res["status"] in ("dangling_symlink", "corrupt"):
+                return {**res, "optional": True}
         return {
             "ok": True,
             "status": "absent",
@@ -548,11 +555,14 @@ def load_custom_protected_policy(
         if drift_err is not None:
             return None, drift_err
 
+    xdg_vesper_dir = os.path.normpath(os.path.join(_xdg_state_home(), "vesper"))
     has_auto_g6_context = bool(
         env_manifest
         or os.environ.get("VESPER_RULE_LEDGER_PATH", "").strip()
         or os.environ.get("VESPER_ACTIVATION_STATE_FILE", "").strip()
         or (cwd and os.path.lexists(os.path.join(cwd, ".vesper", "rule_ledger.json")))
+        or os.path.lexists(os.path.join(xdg_vesper_dir, "activation.json"))
+        or os.path.lexists(os.path.join(xdg_vesper_dir, "activation.pointer.json"))
     )
     if not candidates and not has_auto_g6_context:
         return None, None
@@ -778,7 +788,6 @@ def load_custom_protected_policy(
                     self_paths.add(clean_d)
                     self_dirs.add(clean_d)
 
-    xdg_vesper_dir = os.path.normpath(os.path.join(_xdg_state_home(), "vesper"))
     _add_self_dir(os.path.join(xdg_vesper_dir, "bounce"))
     _add_self_file(os.path.join(xdg_vesper_dir, "activation.json"))
     _add_self_file(os.path.join(xdg_vesper_dir, "activation.pointer.json"))

@@ -397,6 +397,10 @@ def harden(
         for e in existing_wal.get("entries", []):
             if isinstance(e, dict) and isinstance(e.get("path"), str):
                 existing_by_path[e["path"]] = e
+    requested = {str(tgt) for tgt in targets}
+    retained_entries = [entry for path, entry in existing_by_path.items() if path not in requested]
+    if len(retained_entries) + len(targets) > MAX_HARDEN_FILES:
+        raise ValueError(f"Refusing to track more than {MAX_HARDEN_FILES} hardened files in one WAL.")
 
     target_level_label = "L2_IMMUTABLE" if level == "immutable" else "L1_CHMOD_ONLY"
     entries: List[Dict[str, Any]] = []
@@ -404,7 +408,9 @@ def harden(
         st = os.lstat(tgt)
         p_str = str(tgt)
         prev = existing_by_path.get(p_str)
-        if prev is not None and prev.get("dev") == st.st_dev and prev.get("ino") == st.st_ino:
+        if prev is not None:
+            if prev.get("dev") != st.st_dev or prev.get("ino") != st.st_ino:
+                raise ValueError(f"Refusing to replace original WAL identity for {p_str}; run 'vesper unharden --recover'.")
             orig_mode = int(prev["orig_mode"])
             orig_flags = int(prev["orig_flags"])
         else:
@@ -443,7 +449,7 @@ def harden(
         "schema_version": HARDEN_SCHEMA_VERSION,
         "created_at": existing_wal.get("created_at", now_iso) if existing_wal else now_iso,
         "updated_at": now_iso,
-        "entries": entries,
+        "entries": retained_entries + entries,
     }
     _atomic_write_json_0600(wal_path, wal_doc)
 
@@ -771,7 +777,7 @@ def _check_expired_envelopes(
             continue
         try:
             doc = json.loads(cand.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             corrupt.append({"path": key, "detail": f"invalid envelope JSON: {exc}"})
             continue
         if not isinstance(doc, dict):
@@ -857,7 +863,7 @@ def run_audit(
                     state_rule_ledger = sdoc["rule_ledger_path"].strip()
             else:
                 state_corrupt = True
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             state_corrupt = True
     elif os.path.lexists(state_p):
         state_corrupt = True

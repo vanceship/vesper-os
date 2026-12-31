@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 IR_SCHEMA_VERSION = "1.0"
 _MAX_LEDGER_BYTES = 2 * 1024 * 1024
+_MAX_PROJECTION_BYTES = 32 * 1024 * 1024
 _HEX64_CHARS = frozenset("0123456789abcdef")
 
 RUNTIME_ENFORCEABLE_KINDS: frozenset[str] = frozenset(
@@ -48,6 +49,14 @@ def compute_ir_sha256(ir_obj: Mapping[str, Any]) -> str:
         ensure_ascii=False,
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _safe_ir_sha256(ir_obj: Mapping[str, Any]) -> str:
+    """Like `compute_ir_sha256`, but un-encodable IR (e.g. lone surrogates) yields a never-matching value."""
+    try:
+        return compute_ir_sha256(ir_obj)
+    except (ValueError, RecursionError):
+        return "unhashable"
 
 
 def _is_hex64(val: Any) -> bool:
@@ -203,7 +212,7 @@ def _read_ledger_nofollow(ledger_path: str) -> Tuple[Optional[Dict[str, Any]], O
         finally:
             os.close(fd)
         data = json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         return None, f"corrupt rule ledger JSON ({exc}): {ledger_path}"
 
     if not isinstance(data, dict):
@@ -338,7 +347,7 @@ def load_verified_ir_rules(
                 f"[G8:INTEGRITY_DRIFT] rule={rule_id} detail=missing or invalid ir_sha256 "
                 "fix=vesper rules verify"
             )
-        expected_sha = compute_ir_sha256(ir_obj)
+        expected_sha = _safe_ir_sha256(ir_obj)
         if ir_sha != expected_sha:
             return None, (
                 f"[G8:INTEGRITY_DRIFT] rule={rule_id} detail=ir_sha256 mismatch "
@@ -387,10 +396,16 @@ def _match_forbid_path_pattern(
         if not clean_pat:
             continue
         if "/" in clean_pat:
-            # Also expand absolute form of pattern when cwd is known
+            # Home/absolute patterns are never cwd-relative; relative ones also expand against cwd
             pat_variants = [pat]
             clean_variants = [clean_pat]
-            if cwd and not pat.startswith("/"):
+            if pat.startswith(("~", "/")):
+                exp = os.path.normpath(os.path.expanduser(raw_pat.strip().replace("\\", "/")))
+                for form in (exp, os.path.realpath(exp)):
+                    form_low = form.replace("\\", "/").lower()
+                    pat_variants.append(form_low)
+                    clean_variants.append(form_low.rstrip("/"))
+            elif cwd:
                 cwd_norm = os.path.normpath(os.path.abspath(cwd)).replace("\\", "/").lower()
                 cwd_real = os.path.realpath(cwd).replace("\\", "/").lower()
                 pat_variants.append(f"{cwd_norm}/{pat}")
@@ -398,13 +413,6 @@ def _match_forbid_path_pattern(
                 if cwd_real != cwd_norm:
                     pat_variants.append(f"{cwd_real}/{pat}")
                     clean_variants.append(f"{cwd_real}/{clean_pat}")
-            elif pat.startswith(("~/", "/")):
-                exp = os.path.normpath(os.path.expanduser(raw_pat.strip())).replace("\\", "/").lower()
-                exp_clean = exp.rstrip("/")
-                pat_variants.append(exp)
-                clean_variants.append(exp_clean)
-                real_exp = os.path.realpath(os.path.expanduser(raw_pat.strip())).replace("\\", "/").lower().rstrip("/")
-                clean_variants.append(real_exp)
 
             for cand in cands:
                 for pv, cv in zip(pat_variants, clean_variants):
@@ -416,8 +424,30 @@ def _match_forbid_path_pattern(
                             return True
         else:
             segs = [s for s in rel_low.split("/") if s]
-            if fnmatch.fnmatchcase(base_low, clean_pat) or clean_pat in segs:
+            bases = {base_low}
+            if abs_real_low:
+                bases.add(abs_real_low.rsplit("/", 1)[-1])
+                cwd_real_low = os.path.realpath(cwd).replace("\\", "/").lower() if cwd else ""
+                if cwd_real_low and abs_real_low.startswith(cwd_real_low + "/"):
+                    segs.extend(abs_real_low[len(cwd_real_low) + 1 :].split("/"))
+            if any(fnmatch.fnmatchcase(b, clean_pat) for b in bases) or clean_pat in segs:
                 return True
+    return False
+
+
+def _removes_forbidden_ancestor(raw_target: str, patterns: Sequence[str], cwd: Optional[str]) -> bool:
+    """True iff deleting/moving `raw_target` would take a forbidden path below it along."""
+    t_rel, t_abs, t_real, _ = _normalize_target_variants(raw_target, cwd)
+    prefixes = [t.rstrip("/") for t in (t_rel, t_abs, t_real) if t and t.rstrip("/")]
+    for raw_pat in patterns:
+        static = raw_pat
+        for ch in "*?[":
+            static = static.split(ch, 1)[0]
+        if "/" not in static.rstrip("/"):
+            continue
+        p_forms = [p for p in _normalize_target_variants(static, cwd)[:3] if p]
+        if any(p.startswith(t + "/") for p in p_forms for t in prefixes):
+            return True
     return False
 
 
@@ -455,10 +485,10 @@ def _project_write_buffer(
     if not os.path.isabs(cand) and cwd:
         cand = os.path.join(cwd, cand)
     current_text: Optional[str] = None
-    if os.path.isfile(cand) and not os.path.islink(cand):
+    if os.path.isfile(cand):
         try:
             with open(cand, "rb") as fh:
-                current_text = fh.read(_MAX_LEDGER_BYTES).decode("utf-8", errors="replace")
+                current_text = fh.read(_MAX_PROJECTION_BYTES).decode("utf-8", errors="replace")
         except OSError:
             current_text = None
 
@@ -532,6 +562,89 @@ def collect_verified_forbid_paths(
     return paths
 
 
+_READONLY_BINS: frozenset[str] = frozenset(
+    {
+        "ls", "cat", "head", "tail", "wc", "pwd", "stat", "which", "uname", "date", "whoami", "id", "true",
+        "false", "grep", "egrep", "fgrep", "rg", "cut", "tr", "nl", "diff", "cmp", "basename",
+        "dirname", "realpath", "readlink", "du", "df", "cd", "test", "[", "sort", "find", "sed", "tar", "unzip",
+        "git", "vesper",
+    }
+)
+_READONLY_GIT_SUBCMDS: frozenset[str] = frozenset(
+    {"status", "diff", "log", "show", "rev-parse", "ls-files", "describe", "blame", "shortlog"}
+)
+_FIND_MUTATING_PRIMARIES: Tuple[str, ...] = ("-delete", "-exec", "-ok", "-fprint", "-fls")
+
+
+def _is_readonly_simple_command(argv: Sequence[str]) -> bool:
+    import re
+
+    if not argv or argv[0] not in _READONLY_BINS:
+        return False
+    exe, rest = argv[0], list(argv[1:])
+    opts = [t for t in rest if t.startswith("-")]
+    if exe == "git":
+        return bool(rest) and rest[0] in _READONLY_GIT_SUBCMDS and not any(
+            t.startswith(("-o", "--output", "--ext-diff")) for t in rest[1:]
+        )
+    if exe == "vesper":
+        return rest[:1] in (["doctor"], ["audit"]) or rest[:2] in (["rules", "verify"], ["rules", "show"])
+    if exe == "find":
+        return not any(t.startswith(_FIND_MUTATING_PRIMARIES) for t in rest)
+    if exe == "rg":
+        return not any(t.startswith(("--pre", "--hostname-bin")) for t in opts)
+    if exe == "sort":
+        return all(re.fullmatch(r"-[bdfgiMhnRrVsuz]+|-k[0-9.,A-Za-z]*|-t.?", t) for t in opts)
+    if exe == "sed":
+        return len(rest) >= 2 and rest[0] == "-n" and bool(re.fullmatch(r"[0-9,$]+p", rest[1])) and opts == ["-n"]
+    if exe == "tar":
+        return bool(rest) and bool(re.fullmatch(r"-?t[vzjJ]*f?|--list", rest[0])) and all(
+            re.fullmatch(r"-t[vzjJ]*f?|-[vzjJ]*f?|--list", t) for t in opts
+        )
+    if exe == "unzip":
+        return rest[:1] in (["-l"], ["-t"], ["-v"]) and len(opts) == 1
+    if exe == "date":
+        return not any(t.startswith(("-s", "--set")) for t in opts)
+    return True
+
+
+def is_readonly_shell_command(cmd_text: str) -> bool:
+    """Conservatively recognize pipelines/lists made only of known read-only commands."""
+    import re
+    import shlex
+
+    if not cmd_text.strip() or re.search(r"[`\n\r]|\$[('\"{]", cmd_text):
+        return False
+    try:
+        lexer = shlex.shlex(cmd_text, posix=True, punctuation_chars="();<>|&")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        toks = list(lexer)
+    except ValueError:
+        return False
+    segments: List[List[str]] = [[]]
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        if tok in ("|", "||", "&&", ";"):
+            segments.append([])
+        elif tok in (">", ">>", "&>") and nxt == "/dev/null":
+            i += 1
+        elif tok == ">&" and nxt in ("1", "2"):
+            i += 1
+        elif tok == "<" and nxt:
+            i += 1
+        elif tok and all(ch in "();<>|&" for ch in tok):
+            return False
+        else:
+            segments[-1].append(tok)
+        i += 1
+    if len(segments) > 1 and not segments[-1]:
+        segments.pop()
+    return all(_is_readonly_simple_command(seg) for seg in segments)
+
+
 def evaluate_g8_gate(
     *,
     tool_lower: str,
@@ -552,6 +665,9 @@ def evaluate_g8_gate(
 
     verified_rules, integrity_err = load_verified_ir_rules(ledger_path)
     if integrity_err is not None:
+        touched = [t for t in (*write_targets, *delete_targets, *dir_prefix_targets) if t != "/dev/null"]
+        if is_shell and not touched and is_readonly_shell_command(cmd_text):
+            return None
         return {"decision": "deny", "reason": integrity_err}
     if not verified_rules:
         return None
@@ -596,7 +712,7 @@ def evaluate_g8_gate(
 
             if check_delete:
                 for tgt in all_delete_targets:
-                    if _match_forbid_path_pattern(tgt, pats, cwd):
+                    if _match_forbid_path_pattern(tgt, pats, cwd) or _removes_forbidden_ancestor(tgt, pats, cwd):
                         return _format_violation(rule, tgt)
             if check_write:
                 for tgt in all_write_targets:
@@ -740,7 +856,7 @@ def inspect_ledger_g8_health(
             if not _is_hex64(ir_sha):
                 integrity_errors.append(f"{rid}: missing or invalid ir_sha256")
                 continue
-            expected_sha = compute_ir_sha256(ir_obj)
+            expected_sha = _safe_ir_sha256(ir_obj)
             if ir_sha != expected_sha:
                 integrity_errors.append(f"{rid}: ir_sha256 mismatch")
                 continue

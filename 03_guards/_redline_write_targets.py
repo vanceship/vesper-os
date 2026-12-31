@@ -482,7 +482,10 @@ def _extract_sed(
             continue
         if tok.startswith("-") and len(tok) > 1:
             flags = tok[1:]
-            if "i" in flags:
+            # The first argument-taking option consumes the tail. Letters
+            # within an attached expression or filename are not more options.
+            value_flag = next((flag for flag in flags if flag in "ief"), None)
+            if value_flag == "i":
                 in_place = True
                 idx_i = flags.index("i")
                 tail = flags[idx_i + 1 :]
@@ -499,7 +502,7 @@ def _extract_sed(
                     continue
                 i += 1
                 continue
-            if "e" in flags:
+            if value_flag == "e":
                 has_script_flag = True
                 idx_e = flags.index("e")
                 tail = flags[idx_e + 1 :]
@@ -511,7 +514,7 @@ def _extract_sed(
                         scripts.append(argv[i + 1])
                     i += 2
                 continue
-            if "f" in flags:
+            if value_flag == "f":
                 has_script_flag = True
                 idx_f = flags.index("f")
                 i += 1 if flags[idx_f + 1 :] else 2
