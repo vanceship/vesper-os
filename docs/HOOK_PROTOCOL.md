@@ -360,3 +360,19 @@ vesper deactivate --json
 **Honest L1 vs L2 Coverage Boundary**:
 - **L1 (`L1_SHIMS_ONLY`)**: PATH shims are **advisory wrappers** that intercept PATH-resolved command invocations (`rm`, `mv`, `cp`, `dd`, etc.). They do **not** intercept direct absolute binary paths (`/bin/rm`) or in-process calls (`os.remove()`).
 - **L2 (`L2_HOOKS` / `L2_HOOKS_AND_SHIMS`)**: Combine native client `PreToolUse` hooks (Claude Code / Antigravity / `--protocol generic`) and OS-level sandboxes (`sandbox-exec` / `bwrap`) for stronger enforcement boundaries.
+
+### 5. Prompt-Budget Ratchet (`allow_flat_rewrite`, `closure_scan_roots`, XDG Bounce State & Global Keys)
+
+VesperOS `v1.9.0` adds strict optional policy fields in `01_contracts/protected_paths.schema.json`:
+
+- **`allow_flat_rewrite`** (`boolean`, default `false`): Allows content-changing equal-byte edits (`N == O` with `new_sha != old_sha`) ONLY when `O == B` (at exact budget). Over-budget flat edits (`O > B`) are ALWAYS denied even when `allow_flat_rewrite: true`. True no-ops (`new_sha == old_sha`) and strict shrinks (`N < O`) are always allowed without deadlocking legacy files.
+- **`closure_scan_roots`** (`string[]`, optional): Bounds recursive `**` glob expansion inside `prompt_closure_files` (single-level globs use literal-prefix `os.scandir`, never full-tree `os.walk`). Explicitly setting `prompt_closure_files` (including `[]`) disables `DEFAULT_CLOSURE_BASENAMES` fallback.
+- **XDG Bounce State Isolation & G6 Protection**: Default bounce counters live outside the workspace at `${XDG_STATE_HOME:-~/.local/state}/vesper/bounce/<scope_policy_sha256[:16]>.json` (`0700` dir, atomic `0600` file, `O_NOFOLLOW` + UID verification, fail-closed `COOLDOWN_DEFER` on tamper, automatic `max(old, new)` migration from legacy `<cwd>/.vesper/prompt_bounce_state.json`). Both the active bounce state path and the legacy workspace path are automatically protected under G6 whenever a prompt-budget policy is active.
+- **Dual-Domain Global Absolute Keys**: Keys beginning with `/` or `~/` in `prompt_budgets` or `prompt_closure_files` are matched globally across any `cwd` without folding into workspace-relative filenames or triggering `OUTSIDE_CWD`. Explicitly declared global absolute keys support controlled 1-hop symlinks to same-UID regular non-secret, non-system files; workspace-relative files, globs, and descendants remain strictly zero-tolerance for symlinks.
+
+### 6. Custom `--state-file` Propagation & `activation.pointer.json`
+
+When `vesper activate --state-file <custom-path>` commits a non-default state file:
+- `--print-env`, the managed shell profile sentinel block, and `--persist-hint` (`entrypoint_restore_script` `--state-file` + `export VESPER_ACTIVATION_STATE_FILE=...` and Dockerfile `ENV VESPER_ACTIVATION_STATE_FILE="..."`) all propagate the custom state path with proper quoting/escaping.
+- An atomic `0600` pointer file (`${XDG_STATE_HOME:-~/.local/state}/vesper/activation.pointer.json`, `{"schema_version": "1.0", "redirect": "<abs_state_file>"}`) is written in the default XDG state directory (rolled back on failure and removed cleanly by `vesper deactivate`).
+- `vesper doctor` and `vesper deactivate` resolve the state file strictly in order: `CLI --state-file` > `VESPER_ACTIVATION_STATE_FILE` > `activation.pointer.json` > default `activation.json`, reporting `state_source` (`"cli" | "env" | "pointer" | "default"`) and flagging `DRIFT` if `VESPER_ACTIVATION_STATE_FILE` and `activation.pointer.json` disagree.

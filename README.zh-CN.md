@@ -2,12 +2,12 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v1.8.0` · `100% Python 标准库` · `运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
+`v1.9.0` · `100% Python 标准库` · `运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
 
 > 10 秒为 Claude Code、Antigravity 或任意智能体客户端（`--protocol generic` + `vesper activate` / `vesper install-shims`）装上零依赖确定性物理护栏与**省 Token 提示词转代码棘轮**——支持 `vesper policy validate` 前置强校验、事务化 `vesper activate`/`deactivate` 闭环与诚实双态 `vesper doctor --require-active` 覆盖率体检、G3 递归删除分层物理防逃逸，离线确定性执行中英文 `scan -> init-spec -> apply（compile + >=80% AST 变异 + 登记 + verify + gate）` 将臃肿提示词编译为 0-Token Python 标准库校验器，拦截 `python -c` / heredoc 偷读 `.env`，用离线 `ssh-ed25519` 锁死受保护路径与脚本，并打回“请手动打开终端运行”推锅回复。
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.8.0
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.9.0
 vesper install-hooks --client claude-code --dry-run
 # 校验策略并事务化激活 L1 PATH 垫片与活体探针：
 vesper policy validate .vesper/protected_paths.json --json
@@ -35,7 +35,7 @@ vesper rules apply --spec specs/no_env.json --repo . --ledger .vesper/rule_ledge
 
 写在 `AGENTS.md`、`CLAUDE.md`、`SOUL.md`、`MEMORY.md` 或 `SKILL.md` 里的每一个字节，每轮对话都在重复烧 Token；而且把 1 个大文件拆成 10 个互相引用的小 Markdown 文件依然会让加载闭包膨胀。VesperOS `v1.7.0` 提供 100% 零 LLM、纯标准库棘轮，永久压缩提示词且绝不丢失任何规则：
 
-1. **只减不增棘轮拦截膨胀（`[G5:PROMPT_BUDGET_EXCEEDED]`）**：在 `.vesper/protected_paths.json` 中配置 `prompt_budgets` 与 `prompt_closure_budget`。试图增肥受控文件，或把膨胀拆到 `[sub](./sub.md)` / `@./sub.md` / `include: sub.md` 关联文件，均会被直接拒绝并附带机器可读 JSON 编译契约；对历史超标大文件的读取与**严格瘦身写入（`new_bytes < old_bytes`）**永久放行（零死锁），连续拒签超限触发 2-Bounce 熔断（`COOLDOWN_DEFER`）杜绝死循环烧 Token。
+1. **3×4 只减不增棘轮拦截膨胀（`[G5:PROMPT_BUDGET_EXCEEDED]`）**：在 `.vesper/protected_paths.json` 中配置 `prompt_budgets`（支持仓内相对路径与全局绝对/`~/` 路径）与 `prompt_closure_budget`（可选 `allow_flat_rewrite` 仅对 `O == B` 生效、`closure_scan_roots` 约束 `**` 遍历边界）。严格按 3×4 真值表与显式裁决枚举驱动：无变化空写与**严格瘦身写入（`new_bytes < old_bytes`）**三态全放行（零死锁），增肥、超标等长改写或拆到 `[sub](./sub.md)` / `@./sub.md` / `include: sub.md` 关联文件均被拒签并附带机器可读 JSON 编译契约；熔断状态默认隔离至 XDG 状态目录并自动纳入 G6 防自毁保护，连续拒签超限触发 2-Bounce 熔断（`COOLDOWN_DEFER`）。
 2. **规则守恒锁防偷删（`[G5:RULE_EVAPORATION_BLOCKED]`）**：账本追踪的机械规则在校验器未达 `status: "verified"`（磁盘 SHA-256 与测试齐备）前禁止从提示词中删除，除非提供匹配精确目标字节 SHA-256 的离线签名 `retire_prompt_rule` G6 解锁信封；标记 `protected_judgment: true` 的核心判断类文案同样受守恒锁保护。
 3. **一条龙管线（`scan -> compile -> mutate -> verify -> gate -> shrink -> report`）**：
 
@@ -139,7 +139,7 @@ vesper rules report --ledger .vesper/rule_ledger.json --baseline-bytes 8192 --re
 
 ```sh
 # 方式 A：使用 uv 从 GitHub 安装锁定版本（零第三方依赖）
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.8.0
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.9.0
 
 # 方式 B：克隆后离线使用 uv 或 pipx 安装
 git clone https://github.com/vanceship/vesper-os.git

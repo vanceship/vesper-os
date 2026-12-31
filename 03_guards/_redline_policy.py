@@ -32,6 +32,8 @@ CUSTOM_POLICY_ALLOWED_KEYS: frozenset[str] = frozenset(
         "prompt_budgets",
         "prompt_closure_budget",
         "prompt_closure_files",
+        "closure_scan_roots",
+        "allow_flat_rewrite",
         "rule_ledger_path",
         "prompt_bounce_limit",
         "prompt_bounce_state_path",
@@ -51,8 +53,34 @@ _STRING_ARRAY_FIELDS: Tuple[str, ...] = (
     "protected_globs",
     "guarded_script_patterns",
     "prompt_closure_files",
+    "closure_scan_roots",
     "scratch_roots",
 )
+
+
+def _is_global_path_spec(raw: str) -> bool:
+    s = raw.strip()
+    return s.startswith("/") or s == "~" or s.startswith("~/") or s.startswith("~\\")
+
+
+def _normalize_global_path_forms(raw: str) -> Tuple[str, str]:
+    """Expand ~ and normpath without resolving leaf symlinks (resolves parent aliases only)."""
+    expanded = os.path.expanduser(raw.strip())
+    norm_abs = os.path.normpath(expanded).replace("\\", "/")
+    parent_dir, leaf = os.path.split(norm_abs)
+    if parent_dir and leaf:
+        parent_real = os.path.realpath(parent_dir).replace("\\", "/").rstrip("/")
+        parent_real_abs = f"{parent_real}/{leaf}" if parent_real else f"/{leaf}"
+    else:
+        parent_real_abs = norm_abs
+    return norm_abs, parent_real_abs
+
+
+def _xdg_state_home() -> str:
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    if xdg:
+        return os.path.normpath(os.path.expanduser(xdg))
+    return os.path.normpath(os.path.join(os.path.expanduser("~"), ".local", "state"))
 
 
 def _basename_lower(raw: str) -> str:
@@ -163,11 +191,16 @@ def _read_and_validate_policy_file(
                     f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy 'prompt_budgets[{pb_k!r}]' must be an integer "
                     f"between {PROMPT_BUDGET_MIN_BYTES} and {PROMPT_BUDGET_MAX_BYTES}."
                 )
-            norm_k = pb_k.strip().replace("\\", "/")
-            while norm_k.startswith("./"):
-                norm_k = norm_k[2:]
-            if not norm_k:
-                return None, None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy 'prompt_budgets' contains empty normalized key."
+            if _is_global_path_spec(pb_k):
+                exp_k = os.path.normpath(os.path.expanduser(pb_k.strip())).replace("\\", "/")
+                if not exp_k or not exp_k.startswith("/"):
+                    return None, None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy 'prompt_budgets' contains invalid global path key."
+            else:
+                norm_k = pb_k.strip().replace("\\", "/")
+                while norm_k.startswith("./"):
+                    norm_k = norm_k[2:]
+                if not norm_k:
+                    return None, None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy 'prompt_budgets' contains empty normalized key."
 
     if "prompt_closure_budget" in data:
         pcb = data["prompt_closure_budget"]
@@ -176,6 +209,11 @@ def _read_and_validate_policy_file(
                 f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'prompt_closure_budget' must be an integer "
                 f"between {PROMPT_CLOSURE_BUDGET_MIN_BYTES} and {PROMPT_CLOSURE_BUDGET_MAX_BYTES}."
             )
+
+    if "allow_flat_rewrite" in data:
+        afr = data["allow_flat_rewrite"]
+        if not isinstance(afr, bool):
+            return None, None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'allow_flat_rewrite' must be a strict boolean."
 
     if "rule_ledger_path" in data:
         rlp = data["rule_ledger_path"]
@@ -281,8 +319,15 @@ def load_custom_protected_policy(
     guarded_scripts: list[str] = []
     scratch_roots: list[str] = []
     prompt_budgets: dict[str, int] = {}
+    global_prompt_budgets: dict[str, int] = {}
+    global_prompt_budget_aliases: dict[str, str] = {}
+    global_prompt_budget_display: dict[str, str] = {}
     prompt_closure_budget: Optional[int] = None
     prompt_closure_files: list[str] = []
+    global_prompt_closure_files: list[str] = []
+    prompt_closure_files_explicit = False
+    closure_scan_roots: list[str] = []
+    allow_flat_rewrite_flags: list[bool] = []
     rule_ledger_path: Optional[str] = None
     prompt_bounce_limit: Optional[int] = None
     prompt_bounce_state_path: Optional[str] = None
@@ -306,18 +351,32 @@ def load_custom_protected_policy(
 
         if "prompt_budgets" in data:
             for pb_k, pb_v in data["prompt_budgets"].items():
-                norm_k = pb_k.strip().replace("\\", "/")
-                while norm_k.startswith("./"):
-                    norm_k = norm_k[2:]
-                norm_k_low = norm_k.lower()
-                if norm_k_low in prompt_budgets:
-                    prompt_budgets[norm_k_low] = min(prompt_budgets[norm_k_low], pb_v)
+                if _is_global_path_spec(pb_k):
+                    norm_abs, parent_real_abs = _normalize_global_path_forms(pb_k)
+                    canon_low = parent_real_abs.lower()
+                    if canon_low in global_prompt_budgets:
+                        global_prompt_budgets[canon_low] = min(global_prompt_budgets[canon_low], pb_v)
+                    else:
+                        global_prompt_budgets[canon_low] = pb_v
+                    global_prompt_budget_aliases[norm_abs.lower()] = canon_low
+                    global_prompt_budget_aliases[canon_low] = canon_low
+                    global_prompt_budget_display.setdefault(canon_low, norm_abs)
                 else:
-                    prompt_budgets[norm_k_low] = pb_v
+                    norm_k = pb_k.strip().replace("\\", "/")
+                    while norm_k.startswith("./"):
+                        norm_k = norm_k[2:]
+                    norm_k_low = norm_k.lower()
+                    if norm_k_low in prompt_budgets:
+                        prompt_budgets[norm_k_low] = min(prompt_budgets[norm_k_low], pb_v)
+                    else:
+                        prompt_budgets[norm_k_low] = pb_v
 
         if "prompt_closure_budget" in data:
             pcb = data["prompt_closure_budget"]
             prompt_closure_budget = pcb if prompt_closure_budget is None else min(prompt_closure_budget, pcb)
+
+        if "allow_flat_rewrite" in data:
+            allow_flat_rewrite_flags.append(bool(data["allow_flat_rewrite"]))
 
         if "rule_ledger_path" in data:
             if rule_ledger_path is None:
@@ -361,23 +420,86 @@ def load_custom_protected_policy(
             if cleaned_sr and cleaned_sr not in scratch_roots:
                 scratch_roots.append(cleaned_sr)
 
-        for entry in data.get("prompt_closure_files", ()):
-            cleaned_cf = entry.strip().replace("\\", "/")
-            while cleaned_cf.startswith("./"):
-                cleaned_cf = cleaned_cf[2:]
-            if cleaned_cf:
-                prompt_closure_files.append(cleaned_cf)
+        for entry in data.get("closure_scan_roots", ()):
+            cleaned_csr = entry.strip().replace("\\", "/")
+            if cleaned_csr and cleaned_csr not in closure_scan_roots:
+                closure_scan_roots.append(cleaned_csr)
 
-    has_prompt_budget_policy = bool(prompt_budgets or prompt_closure_budget is not None)
-    if has_prompt_budget_policy and cwd_norm_fwd is not None and prompt_bounce_state_path is None:
-        default_bounce = os.path.join(cwd_norm_fwd, ".vesper", "prompt_bounce_state.json")
-        for form in _norm_policy_forms(default_bounce, cwd_norm_fwd, cwd_real_fwd):
-            if form is not None:
-                self_paths.add(form)
+        if "prompt_closure_files" in data:
+            prompt_closure_files_explicit = True
+            for entry in data.get("prompt_closure_files", ()):
+                if _is_global_path_spec(entry):
+                    norm_abs, _ = _normalize_global_path_forms(entry)
+                    if norm_abs and norm_abs not in global_prompt_closure_files:
+                        global_prompt_closure_files.append(norm_abs)
+                else:
+                    cleaned_cf = entry.strip().replace("\\", "/")
+                    while cleaned_cf.startswith("./"):
+                        cleaned_cf = cleaned_cf[2:]
+                    if cleaned_cf and cleaned_cf not in prompt_closure_files:
+                        prompt_closure_files.append(cleaned_cf)
+
+    has_prompt_budget_policy = bool(
+        prompt_budgets or global_prompt_budgets or prompt_closure_budget is not None
+    )
+    has_any_global_budget = bool(global_prompt_budgets or global_prompt_closure_files)
+    has_any_workspace_budget = bool(prompt_budgets or prompt_closure_files)
+    is_pure_global_budget_policy = has_any_global_budget and not has_any_workspace_budget
+    allow_flat_rewrite = bool(allow_flat_rewrite_flags) and all(allow_flat_rewrite_flags)
+    eff_bounce_limit = DEFAULT_PROMPT_BOUNCE_LIMIT if prompt_bounce_limit is None else prompt_bounce_limit
+
+    effective_bounce_state_path: Optional[str] = None
+    bounce_state_is_explicit = False
+    if has_prompt_budget_policy:
+        if prompt_bounce_state_path is not None:
+            bounce_state_is_explicit = True
+            exp_b = os.path.expanduser(prompt_bounce_state_path)
+            if not os.path.isabs(exp_b) and cwd_norm_fwd is not None:
+                effective_bounce_state_path = os.path.normpath(os.path.join(cwd_norm_fwd, exp_b))
+            else:
+                effective_bounce_state_path = os.path.normpath(exp_b)
+        else:
+            import hashlib
+
+            scope_payload = {
+                "scope": "global" if is_pure_global_budget_policy else (cwd_real_fwd or cwd_norm_fwd or ""),
+                "policy_files": sorted(os.path.realpath(p) for p in seen_files),
+                "prompt_budgets": sorted(prompt_budgets.items()),
+                "global_prompt_budgets": sorted(global_prompt_budgets.items()),
+                "prompt_closure_budget": prompt_closure_budget,
+                "prompt_closure_files": prompt_closure_files,
+                "global_prompt_closure_files": global_prompt_closure_files,
+                "prompt_closure_files_explicit": prompt_closure_files_explicit,
+                "rule_ledger_path": rule_ledger_path,
+                "prompt_bounce_limit": eff_bounce_limit,
+            }
+            scope_hash = hashlib.sha256(
+                json.dumps(scope_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:16]
+            effective_bounce_state_path = os.path.normpath(
+                os.path.join(_xdg_state_home(), "vesper", "bounce", f"{scope_hash}.json")
+            )
+
+        # Automatic G6 protection for BOTH effective bounce state path (and lockfile)
+        # AND legacy <cwd>/.vesper/prompt_bounce_state.json (and lockfile).
+        for prot_target in (
+            effective_bounce_state_path,
+            f"{effective_bounce_state_path}.lock",
+        ):
+            for form in _norm_policy_forms(prot_target, cwd_norm_fwd, cwd_real_fwd):
+                if form is not None:
+                    self_paths.add(form)
+        if cwd_norm_fwd is not None:
+            legacy_bounce = os.path.join(cwd_norm_fwd, ".vesper", "prompt_bounce_state.json")
+            for prot_target in (legacy_bounce, f"{legacy_bounce}.lock"):
+                for form in _norm_policy_forms(prot_target, cwd_norm_fwd, cwd_real_fwd):
+                    if form is not None:
+                        self_paths.add(form)
 
     return {
         "cwd_norm_fwd": cwd_norm_fwd,
         "cwd_real_fwd": cwd_real_fwd,
+        "policy_files": tuple(sorted(seen_files)),
         "self_paths": frozenset(self_paths),
         "exact_paths": frozenset(exact_paths),
         "basenames": frozenset(basenames),
@@ -386,11 +508,21 @@ def load_custom_protected_policy(
         "guarded_script_patterns": tuple(guarded_scripts),
         "scratch_roots": tuple(scratch_roots),
         "prompt_budgets": prompt_budgets,
+        "global_prompt_budgets": global_prompt_budgets,
+        "global_prompt_budget_aliases": global_prompt_budget_aliases,
+        "global_prompt_budget_display": global_prompt_budget_display,
         "prompt_closure_budget": prompt_closure_budget,
         "prompt_closure_files": tuple(prompt_closure_files),
+        "global_prompt_closure_files": tuple(global_prompt_closure_files),
+        "prompt_closure_files_explicit": prompt_closure_files_explicit,
+        "is_pure_global_budget_policy": is_pure_global_budget_policy,
+        "closure_scan_roots": tuple(closure_scan_roots),
+        "allow_flat_rewrite": allow_flat_rewrite,
         "rule_ledger_path": rule_ledger_path,
-        "prompt_bounce_limit": DEFAULT_PROMPT_BOUNCE_LIMIT if prompt_bounce_limit is None else prompt_bounce_limit,
+        "prompt_bounce_limit": eff_bounce_limit,
         "prompt_bounce_state_path": prompt_bounce_state_path,
+        "effective_bounce_state_path": effective_bounce_state_path,
+        "bounce_state_is_explicit": bounce_state_is_explicit,
         "has_prompt_budget_policy": has_prompt_budget_policy,
     }, None
 

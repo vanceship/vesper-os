@@ -34,7 +34,8 @@ from types import ModuleType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 ACTIVATION_SCHEMA_VERSION = "1.0"
-VESPER_VERSION = "1.8.0"
+POINTER_SCHEMA_VERSION = "1.0"
+VESPER_VERSION = "1.9.0"
 DEFAULT_ACTIVATION_COMMANDS: Tuple[str, ...] = ("rm", "mv", "cp", "dd")
 PROFILE_MARKER_START = "# >>> vesper-activate v1 >>>"
 PROFILE_MARKER_END = "# <<< vesper-activate v1 <<<"
@@ -106,15 +107,98 @@ def default_bin_dir(env: Optional[Mapping[str, str]] = None) -> Path:
     return _home_dir(eff_env) / ".local" / "share" / "vesper" / "shims"
 
 
+def default_state_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    eff_env = os.environ if env is None else env
+    xdg_state = eff_env.get("XDG_STATE_HOME", "").strip()
+    if xdg_state:
+        return Path(xdg_state).expanduser() / "vesper"
+    return _home_dir(eff_env) / ".local" / "state" / "vesper"
+
+
+def default_xdg_state_file(env: Optional[Mapping[str, str]] = None) -> Path:
+    return default_state_dir(env) / "activation.json"
+
+
+def default_pointer_file(env: Optional[Mapping[str, str]] = None) -> Path:
+    return default_state_dir(env) / "activation.pointer.json"
+
+
 def default_state_file(env: Optional[Mapping[str, str]] = None) -> Path:
     eff_env = os.environ if env is None else env
     override = eff_env.get("VESPER_ACTIVATION_STATE_FILE", "").strip()
     if override:
         return Path(override).expanduser()
-    xdg_state = eff_env.get("XDG_STATE_HOME", "").strip()
-    if xdg_state:
-        return Path(xdg_state).expanduser() / "vesper" / "activation.json"
-    return _home_dir(eff_env) / ".local" / "state" / "vesper" / "activation.json"
+    return default_xdg_state_file(eff_env)
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    na = os.path.normpath(str(a.expanduser().absolute()))
+    nb = os.path.normpath(str(b.expanduser().absolute()))
+    if na == nb:
+        return True
+    try:
+        return os.path.realpath(na) == os.path.realpath(nb)
+    except OSError:
+        return False
+
+
+def _read_pointer_file(ptr_path: Path) -> Tuple[Optional[Path], Optional[str]]:
+    """Read optional activation.pointer.json from the default XDG state directory."""
+    if not ptr_path.exists() and not ptr_path.is_symlink():
+        return None, None
+    try:
+        if ptr_path.is_symlink() or not ptr_path.is_file():
+            return None, f"Pointer file must be a regular non-symlink file: {ptr_path}"
+        data = json.loads(ptr_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None, f"Pointer file root must be a JSON object: {ptr_path}"
+        if data.get("schema_version") != POINTER_SCHEMA_VERSION:
+            return None, f"Pointer file schema_version must be {POINTER_SCHEMA_VERSION!r}: {ptr_path}"
+        redirect = data.get("redirect")
+        if not isinstance(redirect, str) or not redirect.strip() or "\x00" in redirect:
+            return None, f"Pointer file redirect must be a non-empty path string: {ptr_path}"
+        return Path(redirect.strip()).expanduser().absolute(), None
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"Invalid pointer file {ptr_path}: {exc}"
+
+
+def resolve_state_file(
+    *,
+    state_file: Optional[Union[str, Path]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Path, str, Optional[str]]:
+    """Resolve effective activation state file in strict order: cli > env > pointer > default.
+
+    Returns `(resolved_path, state_source, pointer_conflict_or_err)` where `state_source` is
+    one of `"cli"`, `"env"`, `"pointer"`, or `"default"`.
+    """
+    eff_env = os.environ if env is None else env
+    ptr_file = default_pointer_file(eff_env).absolute()
+    ptr_target, ptr_err = _read_pointer_file(ptr_file)
+    env_override = eff_env.get("VESPER_ACTIVATION_STATE_FILE", "").strip()
+
+    if state_file is not None:
+        return Path(state_file).expanduser().absolute(), "cli", None
+
+    if env_override:
+        env_path = Path(env_override).expanduser().absolute()
+        conflict: Optional[str] = None
+        if ptr_err is not None:
+            conflict = f"activation.pointer.json is invalid while VESPER_ACTIVATION_STATE_FILE is set ({ptr_err})"
+        elif ptr_target is not None and not _same_path(env_path, ptr_target):
+            conflict = (
+                f"VESPER_ACTIVATION_STATE_FILE ({env_path}) disagrees with "
+                f"activation.pointer.json ({ptr_target})"
+            )
+        return env_path, "env", conflict
+
+    if ptr_err is not None:
+        return ptr_file, "pointer", ptr_err
+
+    if ptr_target is not None:
+        return ptr_target, "pointer", None
+
+    return default_xdg_state_file(eff_env).absolute(), "default", None
 
 
 def detect_shell_profile(env: Optional[Mapping[str, str]] = None) -> Path:
@@ -132,17 +216,27 @@ def detect_shell_profile(env: Optional[Mapping[str, str]] = None) -> Path:
     return home / ".profile"
 
 
-def render_env_export(bin_dir: Union[str, Path], policy_path: Optional[Union[str, Path]] = None) -> str:
+def render_env_export(
+    bin_dir: Union[str, Path],
+    policy_path: Optional[Union[str, Path]] = None,
+    state_file: Optional[Union[str, Path]] = None,
+) -> str:
     """Render POSIX shell export statements suitable for `eval \"$(vesper activate --print-env)\"`."""
     lines = [f"export PATH={shlex.quote(str(bin_dir))}:\"$PATH\""]
     if policy_path is not None and str(policy_path).strip():
         lines.append(f"export VESPER_PROTECTED_PATHS_FILE={shlex.quote(str(policy_path))}")
+    if state_file is not None and str(state_file).strip():
+        lines.append(f"export VESPER_ACTIVATION_STATE_FILE={shlex.quote(str(state_file))}")
     return "\n".join(lines)
 
 
-def render_profile_block(bin_dir: Union[str, Path], policy_path: Optional[Union[str, Path]] = None) -> str:
+def render_profile_block(
+    bin_dir: Union[str, Path],
+    policy_path: Optional[Union[str, Path]] = None,
+    state_file: Optional[Union[str, Path]] = None,
+) -> str:
     """Render paired idempotent shell profile sentinel block."""
-    body = render_env_export(bin_dir, policy_path=policy_path)
+    body = render_env_export(bin_dir, policy_path=policy_path, state_file=state_file)
     return f"{PROFILE_MARKER_START}\n{body}\n{PROFILE_MARKER_END}"
 
 
@@ -156,11 +250,15 @@ def render_persist_hint(
     commands: Sequence[str],
     mode: str,
     policy_path: Optional[Union[str, Path]] = None,
+    state_file: Optional[Union[str, Path]] = None,
 ) -> Dict[str, str]:
     """Emit non-mutating POSIX container entrypoint restore snippet and Dockerfile ENV PATH snippet."""
     bin_str = str(bin_dir)
     cmd_args = " ".join(shlex.quote(c) for c in commands)
     pol_flag = f" --policy {shlex.quote(str(policy_path))}" if policy_path else ""
+    has_state = state_file is not None and bool(str(state_file).strip())
+    state_str = str(state_file) if has_state else ""
+    state_flag = f" --state-file {shlex.quote(state_str)}" if has_state else ""
     entrypoint_snippet = "\n".join(
         [
             "#!/bin/sh",
@@ -168,12 +266,17 @@ def render_persist_hint(
             "set -e",
             f"VESPER_BIN_DIR={shlex.quote(bin_str)}",
             'if [ ! -d "$VESPER_BIN_DIR" ] || [ ! -x "$VESPER_BIN_DIR/rm" ]; then',
-            f'  vesper activate --no-profile --mode {shlex.quote(mode)} --bin-dir "$VESPER_BIN_DIR"{pol_flag} --commands {cmd_args} >/dev/null',
+            f'  vesper activate --no-profile --mode {shlex.quote(mode)} --bin-dir "$VESPER_BIN_DIR"{pol_flag}{state_flag} --commands {cmd_args} >/dev/null',
             "fi",
             'export PATH="$VESPER_BIN_DIR:$PATH"',
             *(
                 [f"export VESPER_PROTECTED_PATHS_FILE={shlex.quote(str(policy_path))}"]
                 if policy_path
+                else []
+            ),
+            *(
+                [f"export VESPER_ACTIVATION_STATE_FILE={shlex.quote(state_str)}"]
+                if has_state
                 else []
             ),
             'exec "$@"',
@@ -185,6 +288,11 @@ def render_persist_hint(
         *(
             [f'ENV VESPER_PROTECTED_PATHS_FILE="{_escape_dockerfile_double_quoted(str(policy_path))}"']
             if policy_path
+            else []
+        ),
+        *(
+            [f'ENV VESPER_ACTIVATION_STATE_FILE="{_escape_dockerfile_double_quoted(state_str)}"']
+            if has_state
             else []
         ),
     ]
@@ -536,6 +644,11 @@ def activate(
         if state_file is not None
         else default_state_file(eff_env).absolute()
     )
+    default_xdg_state = default_xdg_state_file(eff_env).absolute()
+    is_non_default_state = not _same_path(eff_state_file, default_xdg_state)
+    propagated_state_file: Optional[Path] = eff_state_file if is_non_default_state else None
+    ptr_file = default_pointer_file(eff_env).absolute()
+
     eff_profile: Optional[Path] = None
     if not no_profile:
         eff_profile = (
@@ -558,13 +671,18 @@ def activate(
         resolved_policy = str(Path(val_res["path"]).resolve())
         policy_sha256 = str(val_res["sha256"])
 
-    env_export = render_env_export(eff_bin_dir, policy_path=resolved_policy)
+    env_export = render_env_export(
+        eff_bin_dir,
+        policy_path=resolved_policy,
+        state_file=propagated_state_file,
+    )
     persist_hint_obj = (
         render_persist_hint(
             bin_dir=eff_bin_dir,
             commands=validated_cmds,
             mode=mode,
             policy_path=resolved_policy,
+            state_file=propagated_state_file,
         )
         if persist_hint
         else None
@@ -589,6 +707,7 @@ def activate(
             "version": VESPER_VERSION,
             "bin_dir": str(eff_bin_dir),
             "state_file": str(eff_state_file),
+            "pointer_file": str(ptr_file) if is_non_default_state else None,
             "mode": mode,
             "policy_path": resolved_policy,
             "policy_sha256": policy_sha256,
@@ -608,14 +727,21 @@ def activate(
             "boundary_note": BOUNDARY_NOTE,
         }
 
-    # Refuse symlink targets for profile & state file before writing anything.
+    # Refuse symlink targets for profile, state file, & pointer file before writing anything.
     if eff_profile is not None and eff_profile.is_symlink():
         raise ValueError(f"Refusing to modify symlink shell profile: {eff_profile}")
     if eff_state_file.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink state file: {eff_state_file}")
+    if ptr_file.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink pointer file: {ptr_file}")
 
     created_dirs: List[Path] = []
-    for target in (eff_bin_dir, eff_profile.parent if eff_profile else None, eff_state_file.parent):
+    for target in (
+        eff_bin_dir,
+        eff_profile.parent if eff_profile else None,
+        eff_state_file.parent,
+        ptr_file.parent if is_non_default_state else None,
+    ):
         if target is None:
             continue
         missing = []
@@ -715,7 +841,11 @@ def activate(
                 except (OSError, json.JSONDecodeError):
                     prior_meta = None
 
-            block_text = render_profile_block(eff_bin_dir, policy_path=resolved_policy)
+            block_text = render_profile_block(
+                eff_bin_dir,
+                policy_path=resolved_policy,
+                state_file=propagated_state_file,
+            )
             new_prof_bytes, prof_meta = _apply_profile_block(prof_orig_bytes, block_text)
             if prior_meta is not None and prof_orig_bytes is not None:
                 if PROFILE_MARKER_START in prof_orig_bytes.decode("utf-8"):
@@ -787,6 +917,36 @@ def activate(
             (json.dumps(state_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
             mode=0o600,
         )
+
+        # Step 5b: Atomically write 0600 activation.pointer.json when using non-default state_file
+        # (or remove stale pointer when re-activating to the default state_file).
+        ptr_existed = ptr_file.exists()
+        ptr_orig_bytes = ptr_file.read_bytes() if ptr_existed else None
+        ptr_orig_mode = stat.S_IMODE(os.lstat(ptr_file).st_mode) if ptr_existed else 0o600
+
+        def _rollback_pointer() -> None:
+            if not ptr_existed or ptr_orig_bytes is None:
+                try:
+                    ptr_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            else:
+                _atomic_write_bytes(ptr_file, ptr_orig_bytes, mode=ptr_orig_mode)
+
+        if is_non_default_state:
+            rollback_stack.append(_rollback_pointer)
+            ptr_doc = {
+                "schema_version": POINTER_SCHEMA_VERSION,
+                "redirect": str(eff_state_file),
+            }
+            _atomic_write_bytes(
+                ptr_file,
+                (json.dumps(ptr_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                mode=0o600,
+            )
+        elif ptr_existed:
+            rollback_stack.append(_rollback_pointer)
+            ptr_file.unlink(missing_ok=True)
     except Exception:
         _run_rollback()
         raise
@@ -795,6 +955,7 @@ def activate(
         "ok": True,
         "dry_run": False,
         "state_file": str(eff_state_file),
+        "pointer_file": str(ptr_file) if is_non_default_state else None,
         **state_doc,
         "live_probe": probe_res,
         "env_export": env_export,
@@ -821,25 +982,32 @@ def deactivate(
     dry_run: bool = False,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Idempotently remove VesperOS-managed shims, verified profile sentinel blocks, and state file."""
+    """Idempotently remove VesperOS-managed shims, verified profile sentinel blocks, pointer, and state file."""
     eff_env = os.environ if env is None else env
     sg_mod = _load_sibling("vesper_shim_generator", "shim_generator.py")
-    eff_state_file = (
-        Path(state_file).expanduser().absolute()
-        if state_file is not None
-        else default_state_file(eff_env).absolute()
-    )
+    eff_state_file, state_source, _ = resolve_state_file(state_file=state_file, env=eff_env)
+    ptr_file = default_pointer_file(eff_env).absolute()
+
+    should_remove_pointer = False
+    if ptr_file.exists() and not ptr_file.is_symlink():
+        ptr_target, _ptr_err = _read_pointer_file(ptr_file)
+        if state_source == "pointer" or (ptr_target is not None and _same_path(ptr_target, eff_state_file)):
+            should_remove_pointer = True
 
     if not eff_state_file.exists() and not eff_state_file.is_symlink():
+        if should_remove_pointer and not dry_run:
+            ptr_file.unlink(missing_ok=True)
         return {
             "ok": True,
             "dry_run": dry_run,
             "already_inactive": True,
             "state_file": str(eff_state_file),
+            "state_source": state_source,
             "removed_shims": [],
             "skipped_shims": [],
             "updated_profiles": [],
             "state_removed": False,
+            "pointer_removed": should_remove_pointer,
         }
 
     if eff_state_file.is_symlink() or not eff_state_file.is_file():
@@ -894,10 +1062,12 @@ def deactivate(
             "dry_run": True,
             "already_inactive": False,
             "state_file": str(eff_state_file),
+            "state_source": state_source,
             "removed_shims": [str(p) for p in shims_to_remove],
             "skipped_shims": skipped_shims,
             "updated_profiles": [str(p) for p, _, _ in profile_updates],
             "state_removed": True,
+            "pointer_removed": should_remove_pointer,
         }
 
     for p_path, new_bytes, cur_mode in profile_updates:
@@ -907,16 +1077,20 @@ def deactivate(
         sp.unlink(missing_ok=True)
 
     eff_state_file.unlink(missing_ok=True)
+    if should_remove_pointer:
+        ptr_file.unlink(missing_ok=True)
 
     return {
         "ok": True,
         "dry_run": False,
         "already_inactive": False,
         "state_file": str(eff_state_file),
+        "state_source": state_source,
         "removed_shims": [str(p) for p in shims_to_remove],
         "skipped_shims": skipped_shims,
         "updated_profiles": [str(p) for p, _, _ in profile_updates],
         "state_removed": True,
+        "pointer_removed": should_remove_pointer,
     }
 
 
@@ -931,18 +1105,41 @@ def inspect_activation_status(
     sg_mod = _load_sibling("vesper_shim_generator", "shim_generator.py")
     pol_mod = _load_sibling("vesper_redline_policy", "_redline_policy.py")
 
-    eff_state_file = (
-        Path(state_file).expanduser().absolute()
-        if state_file is not None
-        else default_state_file(eff_env).absolute()
+    eff_state_file, state_source, pointer_conflict = resolve_state_file(
+        state_file=state_file,
+        env=eff_env,
     )
     hooks_detected = detect_native_hooks(env=eff_env, cwd=cwd)
     has_hooks = len(hooks_detected) > 0
+    pointer_drift = pointer_conflict is not None
 
     if not eff_state_file.exists() and not eff_state_file.is_symlink():
         protection_level = "L2_HOOKS" if has_hooks else "L0_INACTIVE"
+        if pointer_drift:
+            return {
+                "state_file": str(eff_state_file),
+                "state_source": state_source,
+                "activation_status": "DRIFT",
+                "protection_level": protection_level,
+                "coverage": {
+                    "shims_configured": 0,
+                    "shims_active_in_path": 0,
+                    "path_shadowed_commands": [],
+                    "coverage_ratio": 0.0,
+                    "hooks_detected": hooks_detected,
+                    "policy_valid": None,
+                    "policy_drift": False,
+                    "shim_drift": False,
+                    "pointer_drift": True,
+                    "boundary_note": BOUNDARY_NOTE,
+                },
+                "warnings": [
+                    f"WARN: activation state drift ({pointer_conflict}) \u2014 run 'vesper activate' to re-sync"
+                ],
+            }
         return {
             "state_file": str(eff_state_file),
+            "state_source": state_source,
             "activation_status": "INACTIVE",
             "protection_level": protection_level,
             "coverage": {
@@ -954,9 +1151,34 @@ def inspect_activation_status(
                 "policy_valid": None,
                 "policy_drift": False,
                 "shim_drift": False,
+                "pointer_drift": False,
                 "boundary_note": BOUNDARY_NOTE,
             },
             "warnings": [INACTIVE_WARNING],
+        }
+
+    # Pointer itself failed validation -> report DRIFT immediately
+    if state_source == "pointer" and pointer_conflict is not None:
+        return {
+            "state_file": str(eff_state_file),
+            "state_source": state_source,
+            "activation_status": "DRIFT",
+            "protection_level": "L2_HOOKS" if has_hooks else "L0_INACTIVE",
+            "coverage": {
+                "shims_configured": 0,
+                "shims_active_in_path": 0,
+                "path_shadowed_commands": [],
+                "coverage_ratio": 0.0,
+                "hooks_detected": hooks_detected,
+                "policy_valid": False,
+                "policy_drift": False,
+                "shim_drift": False,
+                "pointer_drift": True,
+                "boundary_note": BOUNDARY_NOTE,
+            },
+            "warnings": [
+                f"WARN: activation pointer file is invalid ({pointer_conflict}) \u2014 run 'vesper activate'"
+            ],
         }
 
     # State file exists: parse and verify integrity.
@@ -967,8 +1189,14 @@ def inspect_activation_status(
         if not isinstance(state_doc, dict):
             raise ValueError("State file root must be a JSON object")
     except Exception as exc:
+        err_warnings = [f"WARN: activation state file is invalid or unreadable ({exc}) \u2014 run 'vesper activate'"]
+        if pointer_conflict:
+            err_warnings.append(
+                f"WARN: activation state drift ({pointer_conflict}) \u2014 run 'vesper activate' to re-sync"
+            )
         return {
             "state_file": str(eff_state_file),
+            "state_source": state_source,
             "activation_status": "DRIFT",
             "protection_level": "L2_HOOKS" if has_hooks else "L0_INACTIVE",
             "coverage": {
@@ -980,9 +1208,10 @@ def inspect_activation_status(
                 "policy_valid": False,
                 "policy_drift": True,
                 "shim_drift": True,
+                "pointer_drift": pointer_drift,
                 "boundary_note": BOUNDARY_NOTE,
             },
-            "warnings": [f"WARN: activation state file is invalid or unreadable ({exc}) \u2014 run 'vesper activate'"],
+            "warnings": err_warnings,
         }
 
     policy_path = state_doc.get("policy_path")
@@ -1040,7 +1269,7 @@ def inspect_activation_status(
     probe_ok = bool(state_doc.get("probe_ok", False))
 
     warnings: List[str] = []
-    if policy_drift or shim_drift or policy_valid is False or not probe_ok:
+    if policy_drift or shim_drift or pointer_drift or policy_valid is False or not probe_ok:
         activation_status = "DRIFT"
         drift_parts = []
         if policy_valid is False:
@@ -1049,6 +1278,8 @@ def inspect_activation_status(
             drift_parts.append("policy modified on disk")
         if shim_drift:
             drift_parts.append("managed shim missing or modified on disk")
+        if pointer_drift and pointer_conflict:
+            drift_parts.append(pointer_conflict)
         if not probe_ok:
             drift_parts.append("live probe flag is false")
         warnings.append(
@@ -1067,7 +1298,7 @@ def inspect_activation_status(
         activation_status = "INACTIVE"
         warnings.append(INACTIVE_WARNING)
 
-    has_active_shims = shims_active_in_path > 0 and not shim_drift and not policy_drift and policy_valid is not False
+    has_active_shims = shims_active_in_path > 0 and not shim_drift and not policy_drift and not pointer_drift and policy_valid is not False
     if has_hooks and has_active_shims:
         protection_level = "L2_HOOKS_AND_SHIMS"
     elif has_hooks:
@@ -1079,6 +1310,7 @@ def inspect_activation_status(
 
     return {
         "state_file": str(eff_state_file),
+        "state_source": state_source,
         "activation_status": activation_status,
         "protection_level": protection_level,
         "coverage": {
@@ -1090,6 +1322,7 @@ def inspect_activation_status(
             "policy_valid": policy_valid,
             "policy_drift": policy_drift,
             "shim_drift": shim_drift,
+            "pointer_drift": pointer_drift,
             "boundary_note": BOUNDARY_NOTE,
         },
         "warnings": warnings,

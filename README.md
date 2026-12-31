@@ -2,12 +2,12 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v1.8.0` · `100% Python Stdlib` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
+`v1.9.0` · `100% Python Stdlib` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
 
 > Add zero-dependency deterministic guardrails **and a Token-Saving Prompt-to-Code Ratchet** to Claude Code, Antigravity, or any agent client (`--protocol generic` + `vesper activate` / `vesper install-shims`) in 10 seconds—validate policies upfront (`vesper policy validate`), transactionally activate PATH shims with live probes and truthful `vesper doctor --require-active` coverage, enforce tiered G3 recursive-delete escape prevention, deterministically `scan (EN/ZH) -> init-spec -> apply (compile + AST mutate >= 80% + register + verify + gate)` bloated prompts into 0-token Python stdlib validators, block `python -c`/heredoc reading `.env`, lock protected paths and scripts with offline `ssh-ed25519` keys, and catch lazy "please run this manually" hand-offs.
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.8.0
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.9.0
 vesper install-hooks --client claude-code --dry-run
 # Validate policy and activate advisory L1 PATH shims with live probe verification:
 vesper policy validate .vesper/protected_paths.json --json
@@ -35,7 +35,7 @@ vesper rules apply --spec specs/no_env.json --repo . --ledger .vesper/rule_ledge
 
 Every byte you keep inside `AGENTS.md`, `CLAUDE.md`, `SOUL.md`, `MEMORY.md`, or `SKILL.md` is re-paid in prompt tokens on every single turn—and splitting 1 bloated file into 10 linked Markdown files still inflates the loaded prompt closure. VesperOS `v1.7.0` ships a 100% zero-LLM, pure-stdlib ratchet that shrinks prompts permanently without ever losing a rule:
 
-1. **Ratchet Blocks Growth (`[G5:PROMPT_BUDGET_EXCEEDED]`)**: Set `prompt_budgets` and `prompt_closure_budget` in `.vesper/protected_paths.json`. Growing a budgeted file—or spilling bloat across linked `[sub](./sub.md)`, `@./sub.md`, or `include: sub.md` files—is denied with a machine-readable JSON compile contract, while reads and strictly shrinking edits on legacy bloated files are always allowed (zero deadlock) and a 2-bounce circuit breaker (`COOLDOWN_DEFER`) stops retry loops.
+1. **Ratchet Blocks Growth (`[G5:PROMPT_BUDGET_EXCEEDED]`)**: Set `prompt_budgets` (workspace-relative or global absolute/`~/` keys) and `prompt_closure_budget` in `.vesper/protected_paths.json` (plus optional `allow_flat_rewrite` for `O == B` and `closure_scan_roots` for bounded `**` globs). Evaluated under an exact 3x4 truth table (`ALLOW_NOOP`, `ALLOW_UNDER_BUDGET`, `ALLOW_SHRINK`, `ALLOW_FLAT_OPT_IN`, `DENY_BUDGET_EXCEEDED`, `DENY_RATCHET_GROWTH`, `DENY_RATCHET_FLAT_AT_BUDGET`, `DENY_RATCHET_FLAT_OVER_BUDGET`): true no-ops and strict shrinks are always allowed (zero deadlock), growth or over-budget flat edits—or spilling bloat across linked `[sub](./sub.md)`, `@./sub.md`, or `include: sub.md` files—are denied with a machine-readable JSON compile contract, and an XDG-isolated G6-protected 2-bounce circuit breaker (`COOLDOWN_DEFER`) stops retry loops.
 2. **Rule Conservation Lock (`[G5:RULE_EVAPORATION_BLOCKED]`)**: Tracked mechanical rules cannot be deleted from prose until their compiled validator is `status: "verified"` on disk (exact SHA-256 + existing tests) or unlocked with a signed `retire_prompt_rule` G6 envelope; subjective prose marked `protected_judgment: true` is conserved the same way.
 3. **`scan -> compile -> mutate -> verify -> gate -> shrink -> report`**:
 
@@ -139,7 +139,7 @@ Both build (`requires = []`) and runtime (`dependencies = []`) are 100% stdlib-o
 
 ```sh
 # Option A: Install pinned release directly from GitHub with uv (zero third-party deps)
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.8.0
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.9.0
 
 # Option B: Clone locally and install offline with uv or pipx
 git clone https://github.com/vanceship/vesper-os.git

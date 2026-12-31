@@ -184,6 +184,12 @@ _DEEP_SHELL_BINS: frozenset[str] = frozenset(
         "busybox", "xargs",
     }
 )
+_READONLY_SHELL_BINS: frozenset[str] = frozenset(
+    {"ls", "cat", "head", "tail", "wc", "pwd", "stat", "file", "which", "uname", "date", "whoami", "id", "true", "false"}
+)
+_READONLY_GIT_SUBCMDS: frozenset[str] = frozenset(
+    {"status", "diff", "log", "show", "rev-parse", "ls-files", "describe", "blame", "shortlog"}
+)
 _G1_SECRET_PATH_HINTS = (
     ".ssh", ".gnupg", ".aws", ".kube", ".netrc", ".npmrc", ".pypirc",
     "id_", ".pem", ".p12", ".pfx", ".key", "credentials.json", "secret", "/proc/",
@@ -674,6 +680,30 @@ def _g7_constitution_needs_full_eval() -> bool:
     return tuple(p.replace('\\"', '"') for p in pats) != _G7_DEFAULT_TRIGGER_PATTERNS
 
 
+def _is_pure_readonly_shell_fast(cmd_text: str) -> bool:
+    """True iff cmd_text is a pure ASCII read-only command with zero metachars/redirections/mutations."""
+    if (
+        not cmd_text
+        or not cmd_text.isascii()
+        or "$" in cmd_text
+        or "`" in cmd_text
+        or any(ch in _SHELL_META_CHARS for ch in cmd_text)
+    ):
+        return False
+    toks = cmd_text.split()
+    if not toks or "=" in toks[0]:
+        return False
+    exe = _basename_lower(toks[0])
+    if exe == "git":
+        if len(toks) < 2 or toks[1] not in _READONLY_GIT_SUBCMDS:
+            return False
+        for tok in toks[2:]:
+            if tok == "-o" or tok.startswith("--output") or tok.startswith("--ext-diff"):
+                return False
+        return True
+    return exe in _READONLY_SHELL_BINS
+
+
 def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None, *, g3_mode: str | None = None) -> dict:
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
@@ -704,7 +734,22 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None, *, g3_mo
     path_values = [args[pk] for pk in ("Path", "TargetFile", "AbsolutePath", "SearchPath", "SearchDirectory", "path") if isinstance(args.get(pk), str)]
     content_text = next((args[ck] for ck in ("Content", "Replacement", "content") if isinstance(args.get(ck), str)), None)
 
-    is_protected_fn, is_guarded_script_fn, custom_policy, custom_policy_err = _resolve_protected_path_policy(payload, cwd)
+    # Hot-path preservation: pure read-only tools skip policy resolution (zero _redline_policy / _redline_prompt_budget import)
+    if tool_lower in READ_TOOL_NAMES and not is_shell:
+        for pval in path_values:
+            if _is_secret_path(pval):
+                return {"decision": "deny", "reason": "[G1:SECRET_ACCESS_BLOCKED] Direct access to sensitive credential or secret file is forbidden."}
+        return {"decision": "allow"}
+
+    # Pure ASCII read-only shell fast path skips policy & prompt-budget loading even when VESPER_PROTECTED_PATHS_FILE is set
+    is_readonly_shell_fast = is_shell and _is_pure_readonly_shell_fast(cmd_text)
+    if is_readonly_shell_fast:
+        is_protected_fn = _is_protected_constitution_path
+        is_guarded_script_fn = None
+        custom_policy = None
+        custom_policy_err = None
+    else:
+        is_protected_fn, is_guarded_script_fn, custom_policy, custom_policy_err = _resolve_protected_path_policy(payload, cwd)
 
     sem_g1: str | None = None
     sem_g3: str | None = None

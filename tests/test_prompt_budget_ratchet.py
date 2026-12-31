@@ -161,10 +161,20 @@ class TestPromptBudgetRatchet(unittest.TestCase):
         self.assertEqual(contract["closure_budget"], 4096)
         self.assertTrue(any("vesper rules scan" in step for step in contract["remediation"]))
 
-        # 3. Flat (equal-byte) write on over-budget file is DENIED
-        r_flat = _eval_tool(
+        # 3. True no-op (identical content) is ALLOWED without bouncing;
+        #    content-changing flat (equal-byte) write on over-budget file is DENIED
+        r_noop = _eval_tool(
             "write_file",
             {"Path": "MEMORY.md", "Content": legacy_20kb},
+            cwd=str(self.ws),
+        )
+        self.assertEqual(r_noop["decision"], "allow", msg=r_noop)
+
+        flat_changed = legacy_20kb.replace("# Memory", "# MEMORY", 1)
+        self.assertEqual(len(flat_changed.encode("utf-8")), old_size)
+        r_flat = _eval_tool(
+            "write_file",
+            {"Path": "MEMORY.md", "Content": flat_changed},
             cwd=str(self.ws),
         )
         self.assertEqual(r_flat["decision"], "deny", msg=r_flat)

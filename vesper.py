@@ -52,7 +52,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 CORE_6_TABLES: Tuple[str, ...] = (
     "events",
@@ -2185,6 +2185,8 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         "elapsed_ms": elapsed_ms,
         "activation_status": activation_status,
         "protection_level": protection_level,
+        "state_file": act_report["state_file"],
+        "state_source": act_report["state_source"],
         "coverage": coverage,
         "warnings": warnings,
         "checks": {
@@ -2227,7 +2229,7 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             f"{name}={'yes' if info['available'] else 'no(optional)' if not info['required'] else 'MISSING'}"
             for name, info in adapters_report.items()
         ),
-        f"  [13] activation           : {activation_status} (level={protection_level}, shims={coverage['shims_active_in_path']}/{coverage['shims_configured']})",
+        f"  [13] activation           : {activation_status} (level={protection_level}, source={act_report['state_source']}, shims={coverage['shims_active_in_path']}/{coverage['shims_configured']})",
     ]
     for w in warnings:
         plain_lines.append(f"  {w}")

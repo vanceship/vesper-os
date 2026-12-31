@@ -167,7 +167,7 @@ class TestV18ActivationAndPolicy(unittest.TestCase):
         self.assertTrue(res1["ok"])
         self.assertTrue(res1["probe_ok"])
         self.assertTrue(res1["live_probe"]["ok"])
-        self.assertEqual(res1["version"], "1.8.0")
+        self.assertEqual(res1["version"], "1.9.0")
         self.assertEqual(stat.S_IMODE(os.lstat(self.state_file).st_mode), 0o600)
         self.assertIn("export PATH=", res1["env_export"])
         self.assertIn("VESPER_PROTECTED_PATHS_FILE", res1["env_export"])
@@ -381,6 +381,7 @@ class TestV18ActivationAndPolicy(unittest.TestCase):
             [
                 f"PATH={tricky_bin}:$PATH",
                 f"VESPER_PROTECTED_PATHS_FILE={tricky_pol}",
+                f"VESPER_ACTIVATION_STATE_FILE={self.state_file}",
             ],
         )
 

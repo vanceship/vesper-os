@@ -2,6 +2,31 @@
 
 All notable changes to **VesperOS** are documented in this file.
 
+## [1.9.0] - 2026-12-30
+
+### Added & Fixed
+- **3x4 Prompt-Budget Ratchet Truth Table & `allow_flat_rewrite`**:
+  - Extended `01_contracts/protected_paths.schema.json` and `03_guards/_redline_policy.py` with strict optional boolean `allow_flat_rewrite` (default `false`) and string-array `closure_scan_roots`.
+  - Upgraded `03_guards/_redline_prompt_budget.py` with an explicit `RatchetVerdict` enum (`ALLOW_NOOP`, `ALLOW_UNDER_BUDGET`, `ALLOW_SHRINK`, `ALLOW_FLAT_OPT_IN`, `DENY_BUDGET_EXCEEDED`, `DENY_RATCHET_GROWTH`, `DENY_RATCHET_FLAT_AT_BUDGET`, `DENY_RATCHET_FLAT_OVER_BUDGET`) evaluating per-file and closure budgets independently under the exact 3x4 truth table (true no-op always allowed without incrementing bounces; strict shrink always allowed; content-changing flat edits allowed at `O == B` only when `allow_flat_rewrite: true` and always denied at `O > B`).
+- **Workspace-Isolated XDG Bounce State & Automatic G6 Self-Protection**:
+  - Moved default `prompt_bounce_state_path` out of `<cwd>/.vesper/prompt_bounce_state.json` to `${XDG_STATE_HOME:-~/.local/state}/vesper/bounce/<scope_policy_sha256[:16]>.json` (`0700` dir, atomic `0600` file, `O_NOFOLLOW` + regular-file + UID verification, fail-closed `COOLDOWN_DEFER` on symlink/corrupt/ownership mismatch, and legacy `max(old, new)` count migration).
+  - Automatically injected both the effective bounce state path (default XDG or explicit config, plus `.lock`) and legacy `<cwd>/.vesper/prompt_bounce_state.json` into the G6 protected path matcher whenever a prompt-budget policy is active.
+- **1000x Closure Performance Fix, Forward-Reference Index & `DEFAULT_CLOSURE_BASENAMES` Fix**:
+  - Implemented target-first short-circuiting in both shell and structured-write prompt-budget branches (zero `os.walk`, zero closure byte summation for unrelated targets) and single-pass before/after closure computation with per-call disk caching.
+  - Replaced full-tree `os.walk(cwd_real)` with longest-literal-prefix `os.scandir` pruning and bounded `**` scanning (`<= 5,000` entries, optional `closure_scan_roots`).
+  - Added a lightweight cached XDG forward-reference index (`0700`/`0600`, validated by per-root/node `(mtime_ns, size)`, depth `<= 3`, cycle-safe, `../` & `#anchor` normalized, recording referenced-but-missing targets) for `O(1)` membership checks.
+  - Restricted `DEFAULT_CLOSURE_BASENAMES` fallback strictly to policies where `prompt_closure_files` was omitted (distinguishing absent key from explicit `[]`) and the policy is not purely global absolute keys.
+- **Hot-Path Cold-Start Preservation Under Global `VESPER_PROTECTED_PATHS_FILE`**:
+  - Skipped `_resolve_protected_path_policy` for pure read-only tools (`READ_TOOL_NAMES`) and skipped policy/prompt-budget loading on the pure ASCII read-only shell fast path (`git status`, `git diff`, `git log`, `ls`, plain `cat`, etc.), keeping Python 3.12 `-B -S` cold-start medians `<= 19.0 ms` even with global prompt-budget policies active.
+- **Dual-Domain Path Contract & Controlled 1-Hop Symlink Support**:
+  - Split prompt budget and closure keys into global absolute/home (`/` or `~/`, expanded without folding to workspace-relative across any `cwd`) vs workspace-relative (`cwd`-confined).
+  - Added controlled 1-hop symlink resolution strictly for explicitly declared global absolute keys resolving in 1 hop to a same-UID regular non-secret, non-system file while keeping workspace files, globs, and descendants strictly zero-tolerance for symlinks.
+- **`activate --state-file` End-to-End State Chain & `activation.pointer.json`**:
+  - Propagated non-default `state_file` across `render_env_export`, `render_profile_block`, and `render_persist_hint` (`--state-file` + `export VESPER_ACTIVATION_STATE_FILE=...` + Dockerfile `ENV VESPER_ACTIVATION_STATE_FILE="..."`).
+  - Atomically wrote `0600` `activation.pointer.json` in the default XDG state directory on non-default `activate` (rolled back on failure, removed on `deactivate`), and upgraded `resolve_state_file` (`cli > env > pointer > default`) with `state_source` reporting and env/pointer `DRIFT` detection in `vesper doctor --json`.
+- **Tests & Docs**:
+  - Added comprehensive permanent regression suite `tests/test_v19_prompt_budget_and_state.py` and updated `docs/HOOK_PROTOCOL.md`, `README.md`, `README.zh-CN.md`, `pyproject.toml`, and `_vesper_build.py` for `v1.9.0`.
+
 ## [1.8.0] - 2026-12-30
 
 ### Added

@@ -64,7 +64,7 @@
         "minimum": 64,
         "maximum": 1048576
       },
-      "description": "Map of basename or repo-relative POSIX prompt path to maximum UTF-8 byte ceiling (64..1048576)."
+      "description": "Map of basename, repo-relative POSIX prompt path, or global absolute/home (~/) prompt path to maximum UTF-8 byte ceiling (64..1048576)."
     },
     "prompt_closure_budget": {
       "type": "integer",
@@ -78,7 +78,20 @@
         "type": "string",
         "minLength": 1
       },
-      "description": "Optional array of repo-relative POSIX paths or globs specifying the custom prompt closure root set."
+      "description": "Optional array of repo-relative or global absolute/home POSIX paths or globs specifying the custom prompt closure root set. When present (including []), disables DEFAULT_CLOSURE_BASENAMES fallback."
+    },
+    "closure_scan_roots": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional array of directory roots bounding recursive ** glob scans inside prompt_closure_files."
+    },
+    "allow_flat_rewrite": {
+      "type": "boolean",
+      "default": false,
+      "description": "Optional strict boolean allowing content-changing equal-byte edits only when old_bytes == budget (O == B). Never allows flat edits when old_bytes > budget (O > B)."
     },
     "rule_ledger_path": {
       "type": "string",
@@ -94,7 +107,7 @@
     "prompt_bounce_state_path": {
       "type": "string",
       "minLength": 1,
-      "description": "Optional path to persistent JSON bounce-counter state file (defaults to <cwd>/.vesper/prompt_bounce_state.json)."
+      "description": "Optional path to persistent JSON bounce-counter state file (defaults to ${XDG_STATE_HOME:-~/.local/state}/vesper/bounce/<scope_policy_sha256[:16]>.json)."
     },
     "scratch_roots": {
       "type": "array",
