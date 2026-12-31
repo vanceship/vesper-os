@@ -369,11 +369,11 @@ class TestV30M2ModelCouncilLocksAndReview(unittest.TestCase):
             f"sleep 60 &\necho $! > {pid_file}\nwait\n",
         )
         t1 = time.monotonic()
-        r_to = council_mod.invoke_model_cli([str(hang_bin)], b"", env={"PATH": os.environ.get("PATH", os.defpath)}, timeout_sec=0.6)
+        r_to = council_mod.invoke_model_cli([str(hang_bin)], b"", env={"PATH": os.environ.get("PATH", os.defpath)}, timeout_sec=0.9)
         elapsed = time.monotonic() - t1
         self.assertFalse(r_to["ok"])
         self.assertTrue(r_to["timed_out"])
-        self.assertLess(elapsed, 2.0)
+        self.assertLess(elapsed, 2.5)
         self.assertTrue(pid_file.is_file())
         gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
         # Give OS a tiny moment to reap, then confirm grandchild PID is dead

@@ -2,12 +2,12 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v3.0.0` · `100% Python Stdlib` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
+`v0.0.10` · `100% Python Stdlib + Zero-Network Rust Workspace` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
 
-> VesperOS v3.0.0 is a local-first, zero-dependency control plane for autonomous coding agents (Claude Code, Codex, Cursor, Antigravity, or any generic client). It combines deterministic `<= 19.0 ms` safety guardrails, lossless context slimming, process-boundary output paging, a Poteto self-evolution loop, an anti-recursion multi-model CLI council, and a `127.0.0.1` 5-lock read-only cockpit in pure Python 3.9+ stdlib.
+> VesperOS v0.0.10 is a local-first, zero-dependency control plane for autonomous coding agents (Claude Code, Codex, Cursor, Antigravity, or any generic client). It combines deterministic `<= 19.0 ms` Python safety guardrails (plus a `<= 2.5 ms` zero-network Rust `0.0.10` single-binary workspace), lossless context slimming, process-boundary output paging, a Poteto self-evolution loop, an anti-recursion multi-model CLI council, and a `127.0.0.1` 5-lock read-only cockpit.
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v3.0.0
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.10
 # 1. Inspect startup context tax and verify live safety + log-folding drills (zero workspace writes):
 vesper up
 # 2. Open the 127.0.0.1 5-lock read-only cockpit (or export an offline 0600 HTML snapshot):
@@ -38,7 +38,7 @@ vesper council review --diff patch.diff --author-vendor anthropic --require-hete
 
 ---
 
-## 7 Core Porcelain Workflows (`v3.0.0`)
+## 7 Core Porcelain Workflows (`v0.0.10`)
 
 Running bare `vesper` prints a 12-line zero-write status card showing detected local CLIs, static startup rule bytes, and guardrail activation state. `vesper --help` organizes the CLI into 7 workflows (`vesper --help-all` prints all 70+ plumbing commands):
 
@@ -56,7 +56,7 @@ Running bare `vesper` prints a 12-line zero-write status card showing detected l
 
 ## 5-Step Poteto Self-Evolution Loop
 
-Instead of accumulating unverified prompt rules across months of sessions, VesperOS v3.0.0 runs an auditable 5-step engineering loop:
+Instead of accumulating unverified prompt rules across months of sessions, VesperOS v0.0.10 runs an auditable 5-step engineering loop:
 
 1. **Ruminate (`vesper evolve ruminate`)**: Scans local session JSONL transcripts read-only, pairs assistant outputs with user corrections, redacts secrets and `/Users/<name>` paths, and promotes only friction signatures seen across `>= 2` distinct sessions. Never modifies user rule files.
 2. **Principles & Goals Gate (`vesper evolve init` / `vesper evolve principles`)**: Enforces binary trade-off phrasing (`A over B`) in `PRINCIPLES.md`, 4-element anti-gaming fields (`Baseline`, `Target`, `Metric`, `Guardrail`, rejecting `TBD`/`TODO`/`N/A`) in `GOALS.md`, and hard `<= 100` line / `<= 6000 B` caps on both files.
@@ -119,21 +119,22 @@ Strictly built on **macOS / Linux + Git + Python 3.9+ stdlib** (`requires = []`,
 | Layer | Directory | Contents |
 | :--- | :--- | :--- |
 | **Guardrails & Arbitration** | `03_guards/` | `redline_guard` (`_redline_ast`, `_redline_crypto`, `_redline_g3`, `_redline_g8`, `_redline_policy`, `_redline_prompt_budget`, `_redline_write_targets`), `activation_manager`, `hardening_manager`, `shim_generator`, `heal_arbiter`, `undo_journal` (10-min snapshots + 30-day same-volume tombstones), `escalation_triage`, `evolution_guard`, `privacy_lint` |
-| **Kernel & Contracts** | `01_contracts/`, `02_kernel/` | 10 JSON Schemas, `_cli_handlers`, `ledger_spine` (`up`/`down` + `ledger.jsonl`), `output_pager` (`exec`/`page`/retry breaker/skill & rule slimmers), `adapters`, `brain_db`, `compiler_6op`, `constitution_compiler`, `fast_scan_cache`, `event_kernel` |
+| **Kernel & Contracts** | `01_contracts/`, `02_kernel/` | 10 JSON Schemas, `_cli_handlers`, `ledger_spine` (`up`/`down` + `ledger.jsonl`), `output_pager` (`exec`/`page`/retry breaker/skill & rule slimmers), `adapters`, `constitution_compiler`, `fast_scan_cache` |
 | **Context X-Ray & Slimmer** | `07_context/` | Zero-write 3-ledger `context_xray` (disk static, optional session telemetry, recoverable preview + SVG card) and SHA-256 conserved `memory_slimmer` |
 | **Self-Evolution & Council** | `08_evolve/` | `poteto_loop` (`ruminate`, `ablate`, `principles`, `init`) and zero-key anti-recursion `model_council` (`models`, `ask`, `review`) |
-| **Cockpit** | `04_cockpit/` | `cockpit_server` (127.0.0.1 5-lock read-only UI & `--export-html`), plus legacy prototypes (`intent_compiler`, `decision_card`, `cockpit_ui`) |
-| **Rule Source & Engines** | `00_constitution/`, `05_engines/`, `06_playbooks/` | `redlines.json`; prompt-to-code `rule_crystallizer`, `_rule_lexicon`, `mutation_tester`, `jit_crystallizer`, `tournament_arena`, `knowledge_graph`, `nightwatch_racer`; `prompt_to_code_extraction.md` |
+| **Cockpit** | `04_cockpit/` | `cockpit_server` (127.0.0.1 5-lock read-only UI & `--export-html`) |
+| **Rule Source & Engines** | `00_constitution/`, `05_engines/`, `06_playbooks/` | `redlines.json`; prompt-to-code `rule_crystallizer`, `_rule_lexicon`, `mutation_tester`; `prompt_to_code_extraction.md` |
+| **Rust Workspace & Conformance** | `crates/`, `conformance/`, `contrib/labs/` | Zero-network Rust `0.0.10` Cargo workspace (`vesper-core`, `vesper-guard`, `vesper-ctx`, `vesper-hud`, `vesper` + `deny.toml`); 5 cross-language black-box JSON suites (`153` vectors + `run_oracle.py`); archived early prototypes (`contrib/labs/`) |
 
 ---
 
 ## Zero-Dependency Install (uv / pipx / Source)
 
-Both build (`requires = []`) and runtime (`dependencies = []`) use only Python stdlib. The wheel installs into an isolated `vesper_os/` namespace so `vesper doctor` scans only packaged files (`69` files).
+Both build (`requires = []`) and runtime (`dependencies = []`) use only Python stdlib. The wheel installs into an isolated `vesper_os/` namespace so `vesper doctor` scans only packaged core files (`59` files, excluding `contrib/`, `crates/`, and `conformance/`).
 
 ```sh
-# Option A: Install pinned v3.0.0 release from GitHub with uv
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v3.0.0
+# Option A: Install pinned v0.0.10 release from GitHub with uv
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.10
 
 # Option B: Clone locally and install offline
 git clone https://github.com/vanceship/vesper-os.git

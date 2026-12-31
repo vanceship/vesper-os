@@ -86,7 +86,7 @@ class TestV30M1StaticAndRouter(unittest.TestCase):
 
     def test_pep562_lazy_getattr_welcome_card_and_help_modes(self) -> None:
         vesper_mod = load_vesper_module("vesper_m1_lazy_router_probe", "vesper.py")
-        self.assertEqual(vesper_mod.__version__, "3.0.0")
+        self.assertEqual(vesper_mod.__version__, "0.0.10")
         parser = vesper_mod.build_parser()
         self.assertIsNotNone(parser)
         self.assertTrue(callable(vesper_mod.cmd_status))
@@ -109,7 +109,7 @@ class TestV30M1StaticAndRouter(unittest.TestCase):
             self.assertEqual(before, _tree_snapshot(ws))
             lines = w_proc.stdout.strip().splitlines()
             self.assertEqual(len(lines), 12, msg=w_proc.stdout)
-            self.assertIn("VesperOS v3.0.0", w_proc.stdout)
+            self.assertIn("VesperOS v0.0.10", w_proc.stdout)
             self.assertIn("1. vesper up", w_proc.stdout)
             self.assertIn("2. vesper exec -- <cmd>", w_proc.stdout)
             self.assertIn("3. vesper xray --share", w_proc.stdout)

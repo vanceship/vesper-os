@@ -175,6 +175,28 @@ class TestV40M0ConformanceAndRustWorkspace(unittest.TestCase):
             finally:
                 shutil.rmtree(tmp_target, ignore_errors=True)
 
+    def test_04_full_repo_0_0_10_version_parity(self) -> None:
+        vesper_mod = load_vesper_module("vesper_v40_root", "vesper.py")
+        handlers_mod = load_vesper_module("vesper_v40_handlers", "02_kernel/_cli_handlers.py")
+        build_mod = load_vesper_module("vesper_v40_build", "_vesper_build.py")
+        act_mod = load_vesper_module("vesper_v40_act", "03_guards/activation_manager.py")
+        cockpit_mod = load_vesper_module("vesper_v40_cockpit", "04_cockpit/cockpit_server.py")
+
+        for mod_name, actual in (
+            ("vesper.py", vesper_mod.__version__),
+            ("02_kernel/_cli_handlers.py", handlers_mod.__version__),
+            ("_vesper_build.py", build_mod.VERSION),
+            ("03_guards/activation_manager.py", act_mod.VESPER_VERSION),
+            ("04_cockpit/cockpit_server.py", cockpit_mod.VESPER_VERSION),
+        ):
+            self.assertEqual(actual, "0.0.10", msg=f"{mod_name} version {actual!r} != '0.0.10'")
+
+        self.assertIn('version = "0.0.10"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.0.10"', (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertIn("v0.0.10", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("v0.0.10", (REPO_ROOT / "README.zh-CN.md").read_text(encoding="utf-8"))
+        self.assertIn("## [0.0.10]", (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

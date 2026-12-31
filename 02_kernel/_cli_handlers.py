@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-__version__ = "3.0.0"
+__version__ = "0.0.10"
 
 CORE_6_TABLES: Tuple[str, ...] = ("events", "contracts", "facts", "atoms", "races", "attention_ledger")
 _LEGACY_EVOLVE_JSON_ACTIONS = frozenset({"verify-receipt", "check-diff", "breaker-status", "breaker-record"})
@@ -960,7 +960,7 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     req_fail = bool(req_act and act_rep["activation_status"] != "ACTIVE")
     overall_ok, elapsed_ms = bool(core_ok and not req_fail), round((time.perf_counter() - t0) * 1000.0, 3)
     res: Dict[str, Any] = {
-        "ok": overall_ok, "elapsed_ms": elapsed_ms, "activation_status": act_rep["activation_status"],
+        "ok": overall_ok, "version": __version__, "elapsed_ms": elapsed_ms, "activation_status": act_rep["activation_status"],
         "protection_level": act_rep["protection_level"], "state_file": act_rep["state_file"],
         "state_source": act_rep["state_source"], "boundary_note": act_rep["boundary_note"],
         "pending_unenforced_rules": pending_un, "coverage": act_rep["coverage"], "warnings": warnings,
