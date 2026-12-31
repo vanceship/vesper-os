@@ -484,19 +484,19 @@ def undo_memory_slim(
         data = Path(record["backup_path"]).read_bytes() if before is not None else None
         if data is not None and _sha256_bytes(data) != before:
             raise RuntimeError(f"Undo backup SHA-256 mismatch: {path}")
-        recovery.append((path, current != before, data, before))
+        recovery.append((path, current != before, data, before, record.get("pre_mode")))
 
     manifest["status"] = "undoing"
     _write_manifest(manifest_path, manifest)
     restored, unlinked = [], []
-    for path, changed, data, before in reversed(recovery):
+    for path, changed, data, before, mode in reversed(recovery):
         if not changed:
             continue
         if data is None:
             path.unlink(missing_ok=True)
             unlinked.append(str(path))
         else:
-            _atomic_write_bytes(path, data)
+            _atomic_write_bytes(path, data, mode=mode)
             if _sha256_file(path) != before:
                 raise RuntimeError(f"Restored SHA-256 verification failed: {path}")
             restored.append(str(path))

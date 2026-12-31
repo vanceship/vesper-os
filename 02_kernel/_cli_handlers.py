@@ -3504,11 +3504,11 @@ def _resolve_m1_state_dir(args: argparse.Namespace) -> Path:
         or getattr(args, "root_state_dir", None)
     )
     if explicit is not None:
-        return Path(explicit).expanduser().resolve()
+        return Path(explicit).expanduser()
     env_dir = os.environ.get("VESPER_STATE_DIR", "").strip()
     if env_dir:
-        return Path(env_dir).expanduser().resolve()
-    return (Path.cwd() / ".vesper").resolve()
+        return Path(env_dir).expanduser()
+    return Path.cwd() / ".vesper"
 
 
 def cmd_up(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
@@ -3594,8 +3594,17 @@ def cmd_page(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         max_bytes=args.max_bytes,
         state_dir=m1_state_dir,
     )
+    raw_bytes = res.pop("content_bytes", None)
+    raw_truncated = res.pop("raw_bytes_truncated", False)
     if as_json:
         _emit_output(res, as_json=True)
+    elif raw_bytes is not None:
+        sys.stdout.buffer.write(raw_bytes)
+        if raw_truncated:
+            sys.stdout.buffer.write(
+                f"\n[VESPER PAGE TRUNCATED] Showing first {len(raw_bytes)} of {res['raw_bytes']} bytes.\n".encode("ascii")
+            )
+        sys.stdout.buffer.flush()
     else:
         sys.stdout.write(str(res.get("content") or ""))
         sys.stdout.flush()
@@ -4542,7 +4551,7 @@ def format_help_all() -> str:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
-    if "--help-all" in raw_args:
+    if "--help-all" in raw_args[:raw_args.index("--") if "--" in raw_args else None]:
         print(format_help_all())
         return 0
     parser = build_parser()

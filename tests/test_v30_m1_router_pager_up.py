@@ -342,7 +342,7 @@ class TestV30M1OutputPagerAndRetryBreaker(unittest.TestCase):
         summary = spine_mod.summarize_ledger(self.state)
         self.assertEqual(summary["fold_count"], 1)
         self.assertEqual(summary["page_readback_count"], 3)
-        self.assertEqual(summary["page_readback_ratio"], 3.0)
+        self.assertEqual(summary["page_readback_ratio"], 1.0)
 
         # Path traversal refusal
         with self.assertRaises(ValueError):

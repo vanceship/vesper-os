@@ -155,17 +155,18 @@ def summarize_ledger(state_dir: Union[str, Path]) -> Dict[str, Any]:
     real_events = drill_events = malformed = fold_count = 0
     total_raw = total_ret = readbacks = guard_blocks = retry_trips = 0
     unique_pages: Set[str] = set()
+    folded_pages: Set[str] = set()
     by_real: Dict[str, int] = {}
     by_drill: Dict[str, int] = {}
 
     if ledger_path.is_file():
-        with ledger_path.open("r", encoding="utf-8") as fh:
+        with ledger_path.open("rb") as fh:
             for raw_line in fh:
                 text = raw_line.strip()
                 if not text:
                     continue
                 try:
-                    rec = json.loads(text)
+                    rec = json.loads(text.decode("utf-8"))
                 except ValueError:
                     malformed += 1
                     continue
@@ -182,6 +183,9 @@ def summarize_ledger(state_dir: Union[str, Path]) -> Dict[str, Any]:
                 pl = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
                 if kind == "output_fold":
                     fold_count += 1
+                    pid = pl.get("page_id")
+                    if isinstance(pid, str) and pid:
+                        folded_pages.add(pid)
                     rb, rt = pl.get("raw_bytes", 0), pl.get("returned_bytes", 0)
                     if isinstance(rb, int) and not isinstance(rb, bool) and rb > 0:
                         total_raw += rb
@@ -210,7 +214,7 @@ def summarize_ledger(state_dir: Union[str, Path]) -> Dict[str, Any]:
         "net_bytes_saved": max(0, total_raw - total_ret),
         "page_readback_count": readbacks,
         "unique_pages_read": len(unique_pages),
-        "page_readback_ratio": round(readbacks / fold_count, 4) if fold_count > 0 else 0.0,
+        "page_readback_ratio": round(len(unique_pages & folded_pages) / fold_count, 4) if fold_count else 0.0,
         "guard_block_count": guard_blocks,
         "retry_trip_count": retry_trips,
         "by_kind_real": by_real,
@@ -378,20 +382,33 @@ def run_vesper_up(
             "next_step": "Run 'vesper up --activate --preset recommended' to arm hooks/shims, and 'vesper down' to cleanly uninstall.",
         }
 
-    act_res = am_mod.activate(dry_run=False, **act_kwargs)
     sdir = ensure_secure_dir(resolve_state_dir(state_dir, cwd=ws), mode=0o700)
-    receipt = {
-        "schema_version": SCHEMA_VERSION, "activated_at": _utc_now_iso(), "workspace": str(ws),
-        "preset": eff_preset, "mode": act_res.get("mode"), "bin_dir": act_res.get("bin_dir"),
-        "state_file": act_res.get("state_file"), "shims": sorted(act_res.get("shims", {}).keys()),
-    }
     receipt_path = sdir / DEFAULT_UP_RECEIPT_FILENAME
-    atomic_write_bytes(receipt_path, (json.dumps(receipt, ensure_ascii=True, indent=2) + "\n").encode("utf-8"), mode=0o600)
-    append_ledger_event(
-        sdir, "up_activate",
-        {"preset": eff_preset, "mode": act_res.get("mode"), "shim_count": len(receipt["shims"])},
-        is_drill=False,
-    )
+    if receipt_path.is_symlink() or (receipt_path.exists() and not receipt_path.is_file()):
+        raise ValueError(f"Invalid activation receipt target: {receipt_path}")
+    previous_receipt = receipt_path.read_bytes() if receipt_path.is_file() else None
+
+    def commit_receipt(activation: Mapping[str, Any]) -> None:
+        receipt = {
+            "schema_version": SCHEMA_VERSION, "activated_at": _utc_now_iso(), "workspace": str(ws),
+            "preset": eff_preset, "mode": activation.get("mode"), "bin_dir": activation.get("bin_dir"),
+            "state_file": activation["state_file"], "shims": sorted(activation.get("shims", {})),
+        }
+        data = (json.dumps(receipt, ensure_ascii=True, indent=2) + "\n").encode("utf-8")
+        atomic_write_bytes(receipt_path, data)
+        try:
+            append_ledger_event(
+                sdir, "up_activate",
+                {"preset": eff_preset, "mode": activation.get("mode"), "shim_count": len(receipt["shims"])},
+            )
+        except (OSError, ValueError):
+            if previous_receipt is None:
+                receipt_path.unlink(missing_ok=True)
+            else:
+                atomic_write_bytes(receipt_path, previous_receipt)
+            raise
+
+    act_res = am_mod.activate(dry_run=False, commit_callback=commit_receipt, **act_kwargs)
     return {
         "ok": True, "schema_version": SCHEMA_VERSION, "activated": True, "workspace_modified": False,
         "workspace": str(ws), "state_dir": str(sdir), "receipt_path": str(receipt_path),

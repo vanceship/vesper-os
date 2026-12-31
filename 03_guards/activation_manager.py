@@ -739,6 +739,7 @@ def activate(
     python_bin: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
     cwd: Optional[Union[str, Path]] = None,
+    commit_callback: Optional[Callable[[Mapping[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """Transactionally activate VesperOS shims, shell profile block, defense manifest, live probe, and 0600 state file."""
     eff_env = os.environ if env is None else env
@@ -1007,6 +1008,10 @@ def activate(
                     prof_meta["leading_newline_added"] = bool(prior_meta.get("leading_newline_added", False))
                     prof_meta["trailing_newline_added"] = bool(prior_meta.get("trailing_newline_added", True))
 
+            prof_meta["created_profile"] = not prof_existed or bool(
+                prior_meta and prior_meta.get("created_profile")
+            )
+
             def _rollback_profile(
                 p_target: Path = eff_profile,
                 existed: bool = prof_existed,
@@ -1136,6 +1141,8 @@ def activate(
         )
         if not probe_res["ok"]:
             raise RuntimeError(f"Activation live probe failed: {probe_res['detail']}")
+        if commit_callback is not None:
+            commit_callback({**state_doc, "state_file": str(eff_state_file)})
     except Exception:
         _run_rollback()
         raise
@@ -1207,7 +1214,7 @@ def deactivate(
         raise ValueError(f"Activation state file root must be a JSON object: {eff_state_file}")
 
     # Pre-flight profile block verification before mutating anything on disk.
-    profile_updates: List[Tuple[Path, bytes, int]] = []
+    profile_updates: List[Tuple[Path, Optional[bytes], int]] = []
     profile_files = state_doc.get("profile_files") or {}
     if isinstance(profile_files, dict):
         for raw_prof, meta in profile_files.items():
@@ -1227,7 +1234,8 @@ def deactivate(
                 profile_path=p_path,
             )
             if changed:
-                profile_updates.append((p_path, new_bytes, cur_mode))
+                remove = not new_bytes and isinstance(meta, Mapping) and meta.get("created_profile")
+                profile_updates.append((p_path, None if remove else new_bytes, cur_mode))
 
     # Identify VesperOS-managed shims to remove (never delete unmanaged binaries).
     shims_to_remove: List[Path] = []
@@ -1260,7 +1268,10 @@ def deactivate(
         }
 
     for p_path, new_bytes, cur_mode in profile_updates:
-        _atomic_write_bytes(p_path, new_bytes, mode=cur_mode)
+        if new_bytes is None:
+            p_path.unlink()
+        else:
+            _atomic_write_bytes(p_path, new_bytes, mode=cur_mode)
 
     for sp in shims_to_remove:
         sp.unlink(missing_ok=True)

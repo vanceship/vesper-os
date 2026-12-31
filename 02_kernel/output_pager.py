@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import difflib
+import errno
 import hashlib
 import importlib.util
 import json
@@ -112,7 +113,7 @@ def _first_git_subcommand(args: Sequence[str]) -> Optional[str]:
 
 def _has_machine_output_flag(args: Sequence[str]) -> bool:
     for idx, tok in enumerate(args):
-        if tok in MACHINE_OUTPUT_FLAGS or tok.startswith("--format=json") or (tok == "--format" and idx + 1 < len(args) and args[idx + 1].lower() == "json"):
+        if tok in MACHINE_OUTPUT_FLAGS or tok.startswith(("--format=json", "--porcelain=")) or (tok == "--format" and idx + 1 < len(args) and args[idx + 1].lower() == "json"):
             return True
     return False
 
@@ -133,8 +134,10 @@ def _shim_wrap_passthrough_reason(cmd: Sequence[str], *, env: Mapping[str, str],
     return f"shim_command_not_allowlisted:{exe}"
 
 
-def compute_workspace_state_digest(cwd: Union[str, Path]) -> str:
-    """Fast (< 15 ms) workspace state digest capturing edits and git HEAD/index."""
+def compute_workspace_state_digest(
+    cwd: Union[str, Path], *, state_dir: Optional[Path] = None,
+) -> str:
+    """Digest workspace edits and git metadata, excluding pager state."""
     root = Path(cwd).expanduser().resolve()
     h = hashlib.sha256()
     git_dir = root / ".git"
@@ -157,18 +160,21 @@ def compute_workspace_state_digest(cwd: Union[str, Path]) -> str:
 
     entries: List[Tuple[str, Path, os.stat_result]] = []
     for dp, dns, fns in os.walk(root):
-        dns[:] = sorted(d for d in dns if d not in _WS_SKIP_DIRS and not os.path.islink(os.path.join(dp, d)))
+        dns[:] = sorted(
+            name for name in dns
+            if name not in _WS_SKIP_DIRS
+            and Path(dp, name) != state_dir
+            and not os.path.islink(os.path.join(dp, name))
+        )
         for fn in sorted(fns):
             p = Path(dp) / fn
+            if fn in _WS_SKIP_DIRS or p == state_dir:
+                continue
             try:
                 st = os.lstat(p)
             except OSError:
                 continue
             entries.append((p.relative_to(root).as_posix(), p, st))
-            if len(entries) >= 2000:
-                break
-        if len(entries) >= 2000:
-            break
 
     hash_contents = len(entries) <= 100
     for rel, p, st in entries:
@@ -270,6 +276,20 @@ def _write_stdio_bytes(stdout_bytes: bytes, stderr_bytes: bytes) -> None:
             buf.flush()
 
 
+def _exec_start_error(exc: OSError, command: str, emit_to_stdio: bool) -> Dict[str, Any]:
+    if isinstance(exc, FileNotFoundError):
+        code, reason, detail = 127, "command_not_found", "command not found"
+    elif isinstance(exc, PermissionError) or exc.errno in (errno.ENOEXEC, errno.EISDIR, errno.ENOTDIR):
+        code, reason, detail = 126, "command_not_executable", "cannot execute command"
+    else:
+        raise exc
+    message = f"vesper exec: {detail}: {command}"
+    if emit_to_stdio:
+        print(message, file=sys.stderr)
+    return {"ok": False, "exit_code": code, "folded": False, "retry_blocked": False,
+            "passthrough_reason": reason, "page_id": None, "error": message}
+
+
 def _run_direct_passthrough(cmd: Sequence[str], *, cwd: Path, env: Mapping[str, str], reason: str, emit_to_stdio: bool) -> Dict[str, Any]:
     try:
         if emit_to_stdio:
@@ -278,12 +298,8 @@ def _run_direct_passthrough(cmd: Sequence[str], *, cwd: Path, env: Mapping[str, 
         proc = subprocess.run(cmd, cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         rc, out_b, err_b = _normalize_returncode(proc.returncode), proc.stdout or b"", proc.stderr or b""
         return {"ok": rc == 0, "exit_code": rc, "folded": False, "retry_blocked": False, "passthrough_reason": reason, "page_id": None, "raw_bytes": len(out_b) + len(err_b), "stdout_bytes": out_b, "stderr_bytes": err_b}
-    except FileNotFoundError:
-        err_msg = f"vesper exec: command not found: {cmd[0]}\n"
-        if emit_to_stdio:
-            sys.stderr.write(err_msg)
-            sys.stderr.flush()
-        return {"ok": False, "exit_code": 127, "folded": False, "retry_blocked": False, "passthrough_reason": "command_not_found", "page_id": None, "error": err_msg.strip()}
+    except OSError as exc:
+        return _exec_start_error(exc, cmd[0], emit_to_stdio)
 
 
 def exec_with_paging(
@@ -305,7 +321,7 @@ def exec_with_paging(
 
     if eff_env.get("VESPER_PASSTHROUGH") == "1":
         return _run_direct_passthrough(cmd, cwd=eff_cwd, env=eff_env, reason="env_passthrough", emit_to_stdio=emit_to_stdio)
-    if eff_env.get("VESPER_SHIM_WRAP") == "1" and not force_fold:
+    if eff_env.get("VESPER_SHIM_WRAP") == "1":
         pt_reason = _shim_wrap_passthrough_reason(cmd, env=eff_env, stdout_isatty=eff_isatty)
         if pt_reason is not None:
             return _run_direct_passthrough(cmd, cwd=eff_cwd, env=eff_env, reason=pt_reason, emit_to_stdio=emit_to_stdio)
@@ -318,7 +334,7 @@ def exec_with_paging(
 
     retry_path = (eff_state_dir / "retry_breaker.json") if eff_state_dir is not None else None
     cmd_key = _sha256_bytes(json.dumps(cmd, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
-    ws_digest = "" if is_drill else compute_workspace_state_digest(eff_cwd)
+    ws_digest = "" if is_drill else compute_workspace_state_digest(eff_cwd, state_dir=eff_state_dir)
 
     if not is_drill and retry_path is not None and eff_state_dir is not None:
         entry = _load_retry_state(retry_path)["entries"].get(cmd_key)
@@ -336,12 +352,8 @@ def exec_with_paging(
 
     try:
         proc = subprocess.run(cmd, cwd=str(eff_cwd), env=eff_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-    except FileNotFoundError:
-        err_msg = f"vesper exec: command not found: {cmd[0]}\n"
-        if emit_to_stdio:
-            sys.stderr.write(err_msg)
-            sys.stderr.flush()
-        return {"ok": False, "exit_code": 127, "folded": False, "retry_blocked": False, "passthrough_reason": "command_not_found", "error": err_msg.strip()}
+    except OSError as exc:
+        return _exec_start_error(exc, cmd[0], emit_to_stdio)
 
     rc = _normalize_returncode(proc.returncode)
     out_bytes, err_bytes = proc.stdout or b"", proc.stderr or b""
@@ -436,9 +448,8 @@ def read_page(
     is_drill: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Read back a SHA-256 verified folded page and log page_read to ledger.jsonl."""
-    if not isinstance(page_id, str) or not PAGE_ID_RE.match(page_id):
+    if not isinstance(page_id, str) or not PAGE_ID_RE.fullmatch(page_id):
         raise ValueError(f"Invalid page_id {page_id!r}: must match {PAGE_ID_RE.pattern}")
-    _ = raw
     ledger_mod = _load_ledger_spine()
     sdir = ledger_mod.resolve_state_dir(state_dir)
     pages_dir = sdir / "pages"
@@ -496,20 +507,31 @@ def read_page(
                 f"use --lines START:END, --grep PATTERN, or --max-bytes 0.\n"
             )
 
-    meta["readback_count"] = int(meta.get("readback_count", 0)) + 1
-    ledger_mod.atomic_write_bytes(meta_path, (json.dumps(meta, ensure_ascii=True, indent=2, sort_keys=True) + "\n").encode("utf-8"), mode=0o600)
-    eff_drill = bool(meta.get("is_drill", False)) if is_drill is None else bool(is_drill)
-    ledger_mod.append_ledger_event(
-        sdir, "page_read",
-        {"page_id": page_id, "mode": mode, "readback_count": meta["readback_count"], "truncated": truncated},
-        is_drill=eff_drill,
-    )
-    return {
+    import fcntl
+    fd = os.open(log_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["readback_count"] = int(meta.get("readback_count", 0)) + 1
+        _write_json_atomic(ledger_mod, meta_path, meta)
+        eff_drill = bool(meta.get("is_drill", False)) if is_drill is None else bool(is_drill)
+        ledger_mod.append_ledger_event(
+            sdir, "page_read",
+            {"page_id": page_id, "mode": mode, "readback_count": meta["readback_count"], "truncated": truncated},
+            is_drill=eff_drill,
+        )
+    finally:
+        os.close(fd)
+    result = {
         "ok": True, "schema_version": SCHEMA_VERSION, "page_id": page_id, "mode": mode,
         "sha256": actual_sha, "sha256_verified": True, "raw_bytes": len(raw_data),
         "raw_lines": len(all_lines), "readback_count": meta["readback_count"],
         "truncated": truncated, "content": content,
     }
+    if raw and mode == "raw":
+        result["content_bytes"] = raw_data if eff_max <= 0 else raw_data[:eff_max]
+        result["raw_bytes_truncated"] = 0 < eff_max < len(raw_data)
+    return result
 
 
 def _apply_slim_journal_tx(
@@ -536,13 +558,15 @@ def _apply_slim_journal_tx(
             bak_path = backup_dir / f"file_{idx}.bak"
             ledger_mod.atomic_write_bytes(bak_path, target.read_bytes(), mode=0o600)
             bak_str: Optional[str] = str(bak_path)
+            mode = stat.S_IMODE(target.stat().st_mode)
         else:
             if target.exists():
                 raise RuntimeError(f"Target file appeared before apply: {target}")
             bak_str = None
+            mode = 0o644
         new_bytes: bytes = item["new_bytes"]
         payloads[str(target)] = new_bytes
-        records.append({"path": str(target), "existed": existed, "pre_sha256": expected_pre, "post_sha256": _sha256_bytes(new_bytes), "backup_path": bak_str})
+        records.append({"path": str(target), "existed": existed, "pre_sha256": expected_pre, "post_sha256": _sha256_bytes(new_bytes), "backup_path": bak_str, "pre_mode": mode})
 
     manifest_path = journal_dir / f"{tx_id}.json"
     manifest: Dict[str, Any] = {
@@ -556,7 +580,7 @@ def _apply_slim_journal_tx(
     try:
         for rec in records:
             dest = Path(rec["path"])
-            ledger_mod.atomic_write_bytes(dest, payloads[rec["path"]], mode=0o644)
+            ledger_mod.atomic_write_bytes(dest, payloads[rec["path"]], mode=rec["pre_mode"])
             written.append(rec)
             if _sha256_file(dest) != rec["post_sha256"]:
                 raise RuntimeError(f"Post-write SHA-256 verification failed for {dest}")
@@ -564,7 +588,7 @@ def _apply_slim_journal_tx(
         for rec in reversed(written):
             dp = Path(rec["path"])
             if rec["existed"] and rec["backup_path"]:
-                ledger_mod.atomic_write_bytes(dp, Path(rec["backup_path"]).read_bytes(), mode=0o644)
+                ledger_mod.atomic_write_bytes(dp, Path(rec["backup_path"]).read_bytes(), mode=rec["pre_mode"])
             elif not rec["existed"] and dp.exists() and not os.path.islink(dp):
                 try:
                     dp.unlink()
@@ -589,14 +613,14 @@ def _split_frontmatter(text: str) -> Tuple[Optional[List[str]], str, str]:
     if not lines or lines[0].strip() != "---":
         return None, ("\r\n" if "\r\n" in text else "\n"), text
     nl = "\r\n" if lines[0].endswith("\r\n") else "\n"
-    end_idx = next((i for i in range(1, min(len(lines), 160)) if lines[i].strip() in ("---", "...")), -1)
+    end_idx = next((i for i in range(1, min(len(lines), 160)) if lines[i].rstrip("\r\n") in ("---", "...")), -1)
     return (None, nl, text) if end_idx < 0 else (lines[1:end_idx], nl, "".join(lines[end_idx + 1 :]))
 
 
 def _parse_skill_meta(fm_lines: Optional[Sequence[str]], fallback_name: str) -> Tuple[str, bool, int]:
     name, dmi, desc_bytes = fallback_name, False, 0
     for raw in fm_lines or ():
-        if ":" not in raw:
+        if raw[0].isspace() or ":" not in raw:
             continue
         k, v = raw.split(":", 1)
         kl, val = k.strip().lower(), v.strip().strip("'\"")
@@ -618,7 +642,7 @@ def _insert_dmi_into_skill(text: str, fallback_name: str) -> Tuple[str, bool]:
     out_fm: List[str] = []
     replaced = already_true = False
     for line in fm_lines:
-        if ":" in line and line.split(":", 1)[0].strip().lower() == "disable-model-invocation":
+        if not line[0].isspace() and line.split(":", 1)[0].strip().lower() == "disable-model-invocation":
             if line.split(":", 1)[1].strip().strip("'\"").lower() in ("true", "yes", "1"):
                 already_true = True
                 out_fm.append(line)
@@ -633,7 +657,8 @@ def _insert_dmi_into_skill(text: str, fallback_name: str) -> Tuple[str, bool]:
         if out_fm and not out_fm[-1].endswith(("\n", "\r\n")):
             out_fm[-1] += nl
         out_fm.append(f"disable-model-invocation: true{nl}")
-    return f"---{nl}" + "".join(out_fm) + f"---{nl}" + body, True
+    lines = text.splitlines(keepends=True)
+    return lines[0] + "".join(out_fm) + lines[len(fm_lines) + 1] + body, True
 
 
 def _discover_skills(skills_dir: Path) -> Tuple[List[Dict[str, Any]], int]:
@@ -648,8 +673,9 @@ def _discover_skills(skills_dir: Path) -> Tuple[List[Dict[str, Any]], int]:
         dns[:] = sorted(d for d in dns if not d.startswith(".") and d != "__pycache__")
         if "SKILL.md" in fns:
             cands.append(Path(dp) / "SKILL.md")
-        if depth >= 3:
-            dns[:] = []
+        dns[:] = [] if depth >= 3 else [
+            name for name in dns if (Path(dp) / name).resolve().is_relative_to(root)
+        ]
     cands.sort(key=lambda p: (1 if (p.is_symlink() or p.parent.is_symlink()) else 0, str(p)))
 
     discovered: List[Dict[str, Any]] = []
@@ -659,7 +685,7 @@ def _discover_skills(skills_dir: Path) -> Tuple[List[Dict[str, Any]], int]:
             st = real_p.stat()
         except OSError:
             continue
-        if not stat.S_ISREG(st.st_mode):
+        if not real_p.is_relative_to(root) or not stat.S_ISREG(st.st_mode):
             continue
         key = (st.st_dev, st.st_ino)
         if key in seen:
@@ -804,7 +830,8 @@ def _splice_managed_block(existing: Optional[str], block: str) -> str:
     if existing is None or not existing:
         return block + "\n"
     b_idx, e_idx = existing.find(MANAGED_BEGIN), existing.find(MANAGED_END)
-    if (b_idx >= 0) != (e_idx >= 0) or (b_idx >= 0 and e_idx < b_idx):
+    if (existing.count(MANAGED_BEGIN) != existing.count(MANAGED_END)
+            or existing.count(MANAGED_BEGIN) > 1 or (b_idx >= 0 and e_idx < b_idx)):
         raise ValueError("Malformed managed block markers (vesper:begin / vesper:end)")
     if b_idx >= 0:
         return existing[:b_idx] + block + existing[e_idx + len(MANAGED_END) :]
@@ -840,7 +867,10 @@ def _build_rules_plan(spec_path: Union[str, Path], *, targets: Union[str, Sequen
         existed = dest.is_file()
         old_b = dest.read_bytes() if existed else b""
         old_txt: Optional[str] = old_b.decode("utf-8") if existed else None
-        new_txt = _splice_managed_block(old_txt, _render_managed_block(project, rules, client))
+        block = _render_managed_block(project, rules, client)
+        if block.count(MANAGED_BEGIN) != 1 or block.count(MANAGED_END) != 1:
+            raise ValueError("Rules spec contains reserved managed block markers")
+        new_txt = _splice_managed_block(old_txt, block)
         new_b = new_txt.encode("utf-8")
         before_tot += len(old_b)
         after_tot += len(new_b)

@@ -787,23 +787,25 @@ def _quote_posix_simple(s: str) -> str:
     return s
 
 
-def _rewrite_heavy_command_to_vesper_exec(cmd_text: str) -> str | None:
+def _rewrite_heavy_command_to_vesper_exec(cmd_text: str, is_protected_fn) -> str | None:
     """Rewrite a simple single heavy test command to `<python> -B <vesper.py> exec -- <cmd>`."""
     stripped = cmd_text.strip()
-    if not stripped or "$(" in stripped or any(ch in "|><;`&\n\r" for ch in stripped):
+    if not stripped or any(ch in "|><;`&()$*?[]{}!~\n\r" for ch in stripped):
         return None
-    toks = stripped.split()
-    if not toks:
+    exe = _basename_lower(stripped.split(maxsplit=1)[0])
+    if exe not in ("pytest", "cargo", "npm", "go"):
         return None
-    if "vesper" in toks[0].lower() or (len(toks) >= 2 and "vesper" in toks[1].lower()):
+    import shlex
+    try:
+        toks = shlex.split(stripped)
+    except ValueError:
         return None
-    exe = _basename_lower(toks[0])
-    is_heavy = (
-        exe == "pytest"
-        or (exe in ("cargo", "npm", "go") and len(toks) >= 2 and toks[1] == "test")
-    )
-    if not is_heavy:
+    if exe != "pytest" and (len(toks) < 2 or toks[1] != "test"):
         return None
+    for token in toks[1:]:
+        value = token.split("=", 1)[-1].split("::", 1)[0]
+        if value and is_protected_fn(value):
+            return None
     vesper_py = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "vesper.py"))
     return f"{_quote_posix_simple(sys.executable)} -B {_quote_posix_simple(vesper_py)} exec -- {stripped}"
 
@@ -1145,8 +1147,9 @@ def _evaluate_pre_tool_use(
             and custom_policy.get("fold_heavy_commands") is True
             and protocol == "claude-code"
             and tool_lower == "run_command"
+            and not protected_hits
         ):
-            folded_cmd = _rewrite_heavy_command_to_vesper_exec(eff_cmd)
+            folded_cmd = _rewrite_heavy_command_to_vesper_exec(eff_cmd, is_protected_fn)
             if folded_cmd is not None:
                 eff_cmd = folded_cmd
                 folded_heavy = True
