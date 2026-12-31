@@ -52,7 +52,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent
-__version__ = "1.9.0"
+__version__ = "2.0.0"
 
 CORE_6_TABLES: Tuple[str, ...] = (
     "events",
@@ -101,9 +101,12 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "03_guards/_redline_ast.py",
             "03_guards/_redline_crypto.py",
             "03_guards/_redline_g3.py",
+            "03_guards/_redline_g8.py",
             "03_guards/_redline_policy.py",
             "03_guards/_redline_prompt_budget.py",
+            "03_guards/_redline_write_targets.py",
             "03_guards/activation_manager.py",
+            "03_guards/hardening_manager.py",
             "03_guards/shim_generator.py",
             "03_guards/redline_guard_hooks.json",
         ),
@@ -2146,10 +2149,24 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     }
 
     am_mod = load_vesper_module("vesper_activation_manager", "03_guards/activation_manager.py")
+    pol_mod = load_vesper_module("vesper_redline_policy", "03_guards/_redline_policy.py")
+    g8_mod = load_vesper_module("vesper_redline_g8", "03_guards/_redline_g8.py")
+    cwd_now = os.getcwd()
     act_report = am_mod.inspect_activation_status(
         state_file=getattr(args, "state_file", None),
-        cwd=os.getcwd(),
+        cwd=cwd_now,
     )
+    redlines_check = pol_mod.inspect_redlines_config(cwd=cwd_now)
+    custom_pol_doc, _ = pol_mod.load_custom_protected_policy({}, cwd_now)
+    g8_ledger_path, g8_explicit = g8_mod.resolve_rule_ledger_path(custom_pol_doc, cwd_now)
+    g8_health = g8_mod.inspect_ledger_g8_health(g8_ledger_path, explicit=g8_explicit)
+    pending_unenforced = {
+        "count": g8_health["pending_count"],
+        "rules": g8_health["pending_unenforced_rules"],
+        "ledger_path": g8_health["ledger_path"],
+        "warning": g8_health["warning"] if g8_health["pending_count"] > 0 else None,
+    }
+
     require_active = bool(
         getattr(args, "require_active", False)
         or os.environ.get("VESPER_REQUIRE_ACTIVE", "").strip() == "1"
@@ -2157,7 +2174,12 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     activation_status = act_report["activation_status"]
     protection_level = act_report["protection_level"]
     coverage = act_report["coverage"]
+    boundary_note = act_report["boundary_note"]
     warnings = list(act_report["warnings"])
+    if not redlines_check["ok"]:
+        warnings.append(f"WARN: redlines.json issue ({redlines_check['status']}): {redlines_check['detail']}")
+    if g8_health.get("warning"):
+        warnings.append(g8_health["warning"])
 
     required_adapters_ok = all(
         info["available"] for info in adapters_report.values() if info.get("required")
@@ -2174,6 +2196,7 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         and arena_report["ok"]
         and evolution_report["ok"]
         and tombstone_report["ok"]
+        and redlines_check["ok"]
         and required_adapters_ok
     )
     require_active_failed = bool(require_active and activation_status != "ACTIVE")
@@ -2187,6 +2210,8 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         "protection_level": protection_level,
         "state_file": act_report["state_file"],
         "state_source": act_report["state_source"],
+        "boundary_note": boundary_note,
+        "pending_unenforced_rules": pending_unenforced,
         "coverage": coverage,
         "warnings": warnings,
         "checks": {
@@ -2201,6 +2226,8 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             "tournament_arena": arena_report,
             "evolution_guard": evolution_report,
             "undo_tombstone": tombstone_report,
+            "redlines_config": redlines_check,
+            "g8_ledger": g8_health,
             "adapters": adapters_report,
             "runtime_environment": runtime_env_report,
         },
@@ -3049,6 +3076,7 @@ def cmd_install_shims(args: argparse.Namespace, state_dir: Path, as_json: bool) 
     guard_path = (REPO_ROOT / "03_guards" / "redline_guard.py").resolve()
     res = sg_mod.generate_shims(
         args.commands,
+        preset=args.preset,
         guard_path=guard_path,
         python_bin=sys.executable,
         mode=args.mode,
@@ -3167,6 +3195,9 @@ def cmd_rules(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             out_dir=args.out_dir,
             dry_run=args.dry_run,
             min_mutation_score=args.min_mutation_score,
+            source_file=args.source_file,
+            no_source=args.no_source,
+            receipt_out=args.receipt_out,
         )
         if res["ok"]:
             plain = (
@@ -3180,6 +3211,49 @@ def cmd_rules(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             )
         _emit_output(res, as_json=as_json, plain_text=plain)
         return 0 if res["ok"] else 1
+
+    if act == "promote":
+        res = rc_mod.promote_rule(
+            args.ledger,
+            args.rule_id,
+            gate_receipt_path=args.gate_receipt,
+            repo_dir=args.repo,
+            unlock_envelope_path=args.unlock_envelope,
+            approval_token_file=args.approval_token_file,
+        )
+        plain = (
+            f"Promoted {res['rule_id']} -> verified (by={res['promoted_by']}, ir={res['ir_sha256'][:12]})"
+            if res.get("ok")
+            else f"error: {res.get('error')}"
+        )
+        _emit_output(res, as_json=as_json, plain_text=plain)
+        return 0 if res.get("ok") else 1
+
+    if act == "demote":
+        res = rc_mod.demote_rule(
+            args.ledger,
+            args.rule_id,
+            unlock_envelope_path=args.unlock_envelope,
+            approval_token_file=args.approval_token_file,
+        )
+        plain = (
+            f"Demoted {res['rule_id']} -> pending (by={res['demoted_by']})"
+            if res.get("ok")
+            else f"error: {res.get('error')}"
+        )
+        _emit_output(res, as_json=as_json, plain_text=plain)
+        return 0 if res.get("ok") else 1
+
+    if act == "show":
+        res = rc_mod.show_rule(args.ledger, args.rule_id)
+        plain = (
+            f"{res['rule_id']} [{res['status']}] kind={res['kind']} origin={res['origin']} "
+            f"scope={res['enforcement_scope']} ir={str(res.get('ir_sha256') or '')[:12]}"
+            if res.get("ok")
+            else f"error: {res.get('error')}"
+        )
+        _emit_output(res, as_json=as_json, plain_text=plain)
+        return 0 if res.get("ok") else 1
 
     if act == "report":
         res = rc_mod.report_ledger_savings(args.ledger, args.repo, baseline_bytes=args.baseline_bytes)
@@ -3222,6 +3296,7 @@ def cmd_rules(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         runner_adapter=runner,
         run_mutation=not args.skip_mutation,
         min_mutation_score=args.min_mutation_score,
+        receipt_out=args.receipt_out,
     )
     _emit_output(res, as_json=as_json, plain_text=res["digest"]["markdown"])
     return 0 if res["ok"] else 1
@@ -3257,6 +3332,8 @@ def cmd_activate(args: argparse.Namespace, state_dir: Path, as_json: bool) -> in
         res = am_mod.activate(
             policy_path=args.policy,
             commands=args.commands,
+            preset=args.preset,
+            rule_ledger_path=args.rule_ledger,
             mode=args.mode,
             bin_dir=args.bin_dir,
             state_file=args.state_file,
@@ -3326,6 +3403,70 @@ def cmd_deactivate(args: argparse.Namespace, state_dir: Path, as_json: bool) -> 
         )
     _emit_output(res, as_json=as_json, plain_text=plain)
     return 0
+
+
+# =============================================================================
+# 25. `harden`, 26. `unharden`, 27. `audit`
+# =============================================================================
+
+
+def cmd_harden(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    hm_mod = load_vesper_module("vesper_hardening_manager", "03_guards/hardening_manager.py")
+    res = hm_mod.harden(
+        level=args.level,
+        protected_files=args.protected,
+        state_file=args.state_file,
+        harden_state_file=args.harden_state,
+        dry_run=args.dry_run,
+        cwd=os.getcwd(),
+    )
+    plain_lines = [
+        f"VesperOS Harden ({'DRY-RUN' if res['dry_run'] else res['effective_level']}): "
+        f"{res['hardened_count']} file(s) tracked in {res['wal_path']}"
+    ]
+    if res.get("degraded") and res.get("manual_hint"):
+        plain_lines.append(f"  Degraded to L1_CHMOD_ONLY; optional elevated command: {res['manual_hint']}")
+    _emit_output(res, as_json=as_json, plain_text="\n".join(plain_lines))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_unharden(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    hm_mod = load_vesper_module("vesper_hardening_manager", "03_guards/hardening_manager.py")
+    res = hm_mod.unharden(
+        recover=args.recover,
+        for_envelope=args.for_envelope,
+        harden_state_file=args.harden_state,
+        dry_run=args.dry_run,
+        cwd=os.getcwd(),
+    )
+    if res.get("already_unhardened"):
+        plain = f"VesperOS already unhardened (wal={res['wal_path']})."
+    else:
+        plain = (
+            f"VesperOS Unharden ({'DRY-RUN' if res.get('dry_run') else 'DONE'}): "
+            f"restored={len(res['restored'])}, conflicts={len(res['conflicts'])}, skipped={len(res['skipped'])}"
+        )
+    _emit_output(res, as_json=as_json, plain_text=plain)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_audit(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    hm_mod = load_vesper_module("vesper_hardening_manager", "03_guards/hardening_manager.py")
+    res = hm_mod.run_audit(
+        state_file=args.state_file,
+        harden_state_file=args.harden_state,
+        ledger_path=args.ledger,
+        redlines_path=args.redlines,
+        unlock_envelope=args.unlock_envelope,
+        cwd=os.getcwd(),
+    )
+    plain_lines = [
+        f"VesperOS Audit: {res['status']} (exit={res['exit_code']}, activation={res['activation_status']})"
+    ]
+    for f in res["findings"]:
+        plain_lines.append(f"  - {f}")
+    _emit_output(res, as_json=as_json, plain_text="\n".join(plain_lines))
+    return int(res["exit_code"])
 
 
 # =============================================================================
@@ -3686,7 +3827,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Generate fail-closed POSIX command shims routing PATH-resolved commands through redline_guard.py.",
     )
     _attach_global_flags(p_shims, prefix="sub_")
-    p_shims.add_argument("commands", nargs="+", help="Command name(s) to wrap (e.g. rm git curl).")
+    p_shims.add_argument("commands", nargs="*", help="Command name(s) to wrap (e.g. rm git curl).")
+    p_shims.add_argument(
+        "--preset",
+        choices=("recommended", "writes"),
+        default=None,
+        help="Wrap the recommended 13-command write preset (rm mv cp dd truncate sed tee ln install rsync patch tar unzip).",
+    )
     p_shims.add_argument("--policy", type=Path, default=None, help="Optional protected_paths.json policy file.")
     p_shims.add_argument(
         "--mode",
@@ -3714,7 +3861,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 21. rules
     p_rules = sub.add_parser(
         "rules",
-        help="Zero-LLM prompt-to-code rule scanner, compiler, AST mutation gate, transactional apply, verifier, and savings reporter (scan | compile | mutate | verify | gate | report | hash-slice | init-spec | apply).",
+        help="Zero-LLM prompt-to-code rule scanner, compiler, AST mutation gate, transactional apply, promote/demote/show, verifier, and savings reporter.",
     )
     _attach_global_flags(p_rules, prefix="sub_")
     rules_sub = p_rules.add_subparsers(dest="rules_action", required=True)
@@ -3794,6 +3941,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.80,
         help="Minimum AST mutation kill score in (0, 1.0] (default: 0.80).",
     )
+    p_rg.add_argument(
+        "--receipt-out",
+        type=Path,
+        default=None,
+        help="Optional output path to write bound gate_receipt JSON for explicit promotion.",
+    )
 
     p_rh = rules_sub.add_parser("hash-slice", help="Compute deterministic UTF-8 LF-normalized SHA-256 of a 1-based inclusive line range.")
     _attach_global_flags(p_rh, prefix="leaf_")
@@ -3827,6 +3980,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_rapply.add_argument("--repo", type=Path, required=True, help="Target repository directory.")
     p_rapply.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
     p_rapply.add_argument("--out-dir", type=Path, default=None, help="Optional repo-relative output directory for generated files.")
+    p_rapply.add_argument("--source-file", type=str, default=None, help="Explicit repo-relative source prompt file path.")
+    p_rapply.add_argument(
+        "--no-source",
+        "--pure-spec",
+        action="store_true",
+        default=False,
+        dest="no_source",
+        help="Register rule in sourceless pure-spec mode (skips clause-evaporation check).",
+    )
+    p_rapply.add_argument("--receipt-out", type=Path, default=None, help="Optional output path to write bound gate_receipt JSON.")
     p_rapply.add_argument("--dry-run", action="store_true", default=False, help="Preview planned output paths without writing files.")
     p_rapply.add_argument(
         "--min-mutation-score",
@@ -3834,6 +3997,36 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.80,
         help="Minimum AST mutation kill score in (0, 1.0] (default: 0.80).",
     )
+
+    p_rprom = rules_sub.add_parser(
+        "promote",
+        help="Explicitly promote a gated rule from pending to verified with operator authorization.",
+    )
+    _attach_global_flags(p_rprom, prefix="leaf_")
+    p_rprom.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
+    p_rprom.add_argument("--rule-id", type=str, required=True, help="Rule identifier to promote.")
+    p_rprom.add_argument("--gate-receipt", type=Path, required=True, help="Path to bound gate_receipt JSON file.")
+    p_rprom.add_argument("--repo", type=Path, default=None, help="Optional repository directory for live validator verification.")
+    p_rprom.add_argument("--unlock-envelope", type=Path, default=None, help="Optional signed G6 unlock envelope path.")
+    p_rprom.add_argument("--approval-token-file", type=Path, default=None, help="Optional read-only CI approval token file bound to ir_sha256.")
+
+    p_rdem = rules_sub.add_parser(
+        "demote",
+        help="Explicitly demote a verified rule back to pending with operator authorization.",
+    )
+    _attach_global_flags(p_rdem, prefix="leaf_")
+    p_rdem.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
+    p_rdem.add_argument("--rule-id", type=str, required=True, help="Rule identifier to demote.")
+    p_rdem.add_argument("--unlock-envelope", type=Path, default=None, help="Optional signed G6 unlock envelope path.")
+    p_rdem.add_argument("--approval-token-file", type=Path, default=None, help="Optional read-only CI approval token file bound to ir_sha256.")
+
+    p_rshow = rules_sub.add_parser(
+        "show",
+        help="Inspect one rule's origin, status, canonical IR, hashes, and enforcement scope.",
+    )
+    _attach_global_flags(p_rshow, prefix="leaf_")
+    p_rshow.add_argument("rule_id", type=str, help="Rule identifier to inspect.")
+    p_rshow.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
 
     # 22. policy
     p_pol = sub.add_parser("policy", help="Validate VesperOS protected_paths.json policy files (validate).")
@@ -3851,6 +4044,13 @@ def build_parser() -> argparse.ArgumentParser:
     _attach_global_flags(p_act, prefix="sub_")
     p_act.add_argument("--policy", type=Path, default=None, help="Optional protected_paths.json policy file (validated before any write).")
     p_act.add_argument("--commands", nargs="+", default=None, help="Command name(s) to wrap (default: rm mv cp dd).")
+    p_act.add_argument(
+        "--preset",
+        choices=("recommended", "writes"),
+        default=None,
+        help="Wrap the recommended 13-command write preset (rm mv cp dd truncate sed tee ln install rsync patch tar unzip).",
+    )
+    p_act.add_argument("--rule-ledger", type=Path, default=None, help="Optional rule_ledger.json path pinned for G8 runtime enforcement.")
     p_act.add_argument(
         "--mode",
         choices=("auto", "interactive", "unattended"),
@@ -3875,6 +4075,52 @@ def build_parser() -> argparse.ArgumentParser:
     p_deact.add_argument("--state-file", type=Path, default=None, help="Activation state file path (default: $XDG_STATE_HOME/vesper/activation.json).")
     p_deact.add_argument("--force", action="store_true", default=False, help="Remove modified profile blocks and recorded shims that retain the managed marker.")
     p_deact.add_argument("--dry-run", action="store_true", default=False, help="Preview deactivation actions without modifying disk.")
+
+    # 25. harden
+    p_hard = sub.add_parser(
+        "harden",
+        help="Reversibly harden static defense files with a WAL journal (chmod a-w or user-reversible immutable flags; never schg).",
+    )
+    _attach_global_flags(p_hard, prefix="sub_")
+    p_hard.add_argument(
+        "--level",
+        choices=("standard", "immutable"),
+        default="immutable",
+        help="Hardening level: standard (chmod a-w) or immutable (auto-probe uchg/chattr +i with honest degradation).",
+    )
+    p_hard.add_argument(
+        "--protected",
+        type=Path,
+        action="append",
+        default=[],
+        help="Explicit regular file path to harden in addition to static defense files (repeatable).",
+    )
+    p_hard.add_argument("--state-file", type=Path, default=None, help="Optional custom activation.json state file path.")
+    p_hard.add_argument("--harden-state", type=Path, default=None, help="Optional custom harden_state.json WAL path.")
+    p_hard.add_argument("--dry-run", action="store_true", default=False, help="Preview files to harden without modifying disk.")
+
+    # 26. unharden
+    p_unhard = sub.add_parser(
+        "unharden",
+        help="Reversibly restore hardened flags and modes in reverse order verifying file identity (works even when policy.json is corrupt).",
+    )
+    _attach_global_flags(p_unhard, prefix="sub_")
+    p_unhard.add_argument("--recover", action="store_true", default=False, help="Recover incomplete planned/applying WAL entries after interruption.")
+    p_unhard.add_argument("--for-envelope", type=Path, default=None, help="Restrict unharden strictly to targets granted by a signed G6 unlock envelope.")
+    p_unhard.add_argument("--harden-state", type=Path, default=None, help="Optional custom harden_state.json WAL path.")
+    p_unhard.add_argument("--dry-run", action="store_true", default=False, help="Preview unharden restoration without modifying disk.")
+
+    # 27. audit
+    p_aud = sub.add_parser(
+        "audit",
+        help="Run a one-shot zero-daemon security audit (defense manifest SHA, shims, PATH shadow, G8 integrity, harden flags, unlock envelopes, redlines.json).",
+    )
+    _attach_global_flags(p_aud, prefix="sub_")
+    p_aud.add_argument("--state-file", type=Path, default=None, help="Optional custom activation.json state file path.")
+    p_aud.add_argument("--harden-state", type=Path, default=None, help="Optional custom harden_state.json WAL path.")
+    p_aud.add_argument("--ledger", type=Path, default=None, help="Optional rule_ledger.json path to audit.")
+    p_aud.add_argument("--redlines", type=Path, default=None, help="Optional redlines.json path to audit.")
+    p_aud.add_argument("--unlock-envelope", type=Path, default=None, help="Optional unlock envelope path to inspect for expiration.")
 
     return parser
 
@@ -3928,6 +4174,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "policy": cmd_policy,
         "activate": cmd_activate,
         "deactivate": cmd_deactivate,
+        "harden": cmd_harden,
+        "unharden": cmd_unharden,
+        "audit": cmd_audit,
     }
     handler = dispatch[args.subcmd]
     try:

@@ -2,6 +2,27 @@
 
 All notable changes to **VesperOS** are documented in this file.
 
+## [2.0.0] - 2026-12-30
+
+### Added & Fixed
+- **G8 Zero-ACE Declarative IR Runtime, Explicit Promotion & Sourceless Apply**:
+  - Extended `01_contracts/rule_ledger.schema.json`, `01_contracts/envelope.schema.json`, `03_guards/_redline_crypto.py`, and `05_engines/rule_crystallizer.py` so `compile` and `apply` emit canonical pure-data JSON IR (`{"schema_version": "1.0", "kind": ..., "params": ...}`) and deterministic `ir_sha256` alongside offline `validators/*.py`.
+  - Added lazy-loaded `03_guards/_redline_g8.py` evaluating ONLY `status == "verified"` declarative IR directly without ever importing, `exec`-ing, `eval`-ing, or subprocess-running `validators/*.py` (Zero-ACE); fails closed on mutating operations with `[G8:INTEGRITY_DRIFT]` on unknown `kind`, missing/corrupt ledger or IR, or `ir_sha256` mismatch while keeping pure read-only operations unbricked, and emits `[G8:CRYSTALLIZED_RULE_VIOLATION]` on rule hits even when `protected_paths` is empty.
+  - Made `vesper rules gate` strictly read-only emitting bound `gate_receipt` JSON + `next_step`, and added explicit `vesper rules promote` / `demote` / `show` enforcing operator authorization (`tty` confirmation, signed `promote_rule`/`demote_rule` G6 unlock envelope, or read-only CI approval token bound to `ir_sha256`; unauthenticated non-TTY calls fail closed).
+  - Added `--source-file <path>` and sourceless `--no-source` / `--pure-spec` mode to `vesper rules apply` (`origin: "pure_spec"`, `source_file: null`, `evaporation_check: "skipped"`, never granting prompt-budget ratchet clause-evaporation exemptions).
+- **13-Command Write Shim Preset, Exact Target Extractor & Inline Per-Invocation SHA Drift Gate**:
+  - Added `--preset recommended` (alias `--preset writes`) wrapping 13 write utilities (`rm`, `mv`, `cp`, `dd`, `truncate`, `sed`, `tee`, `ln`, `install`, `rsync`, `patch`, `tar`, `unzip`) in `vesper install-shims` and `vesper activate`.
+  - Added lazy-loaded `03_guards/_redline_write_targets.py` handling `--`, `-t DIR`, exact read-only passthroughs (`cp` source, `truncate -r`, `dd` without `of=`, `tee` stdout, plain `sed`, `rsync -n`, `patch --dry-run`, `tar -t`/`-O`, `unzip -l`/`-t`), pure-string directory-prefix intersection (`os.walk == 0`), lazy `tarfile`/`zipfile` Zip-Slip & member checks, and `chmod +w`.
+  - Added XDG `0600` `defense_manifest.json` written by `vesper activate` and pinned `VESPER_POLICY_SHA256` / `VESPER_DEFENSE_MANIFEST` into shims and `activation.json`, enforcing zero-TOCTOU single-`O_NOFOLLOW`-fd policy hashing and `lstat` fast-path + fallback SHA checks (`[G6:DEFENSE_DRIFT]`, exit `126`) while keeping benign `read_file` and ASCII `git status` `-B -S` cold starts `<= 19.0 ms`.
+- **Auto-G6 Defense Set, Reversible `vesper harden`/`unharden`, One-Shot `vesper audit` & Itemized `doctor.boundary_note`**:
+  - Automatically registered defense files (policy JSON, optional `redlines.json`, shims dir & scripts, `defense_manifest.json`, `activation.json`, `activation.pointer.json`, XDG `bounce/` dir, `rule_ledger.json`, `validators/`, `gate_receipts/`, `harden_state.json`, and discovered host hook configs) into G6 `self_paths`.
+  - Added `03_guards/hardening_manager.py` implementing WAL-journaled reversible `vesper harden` (`--level standard|immutable`, auto-probing macOS `chflags uchg` / Linux `chattr +i` with honest `L1_CHMOD_ONLY` degradation, never `schg`, strict hard refusals) and `vesper unharden [--recover] [--for-envelope <path>]` (restoring flags then modes in reverse order verifying `(st_dev, st_ino)` even when `policy.json` is corrupt/missing).
+  - Added one-shot zero-daemon `vesper audit [--json]` with deterministic exit codes (`0` healthy, `10` defense drift, `11` harden lapsed, `12` G8 integrity / PATH shadow, `13` expired unlock envelope, `2` usage / corrupt config).
+  - Upgraded `vesper doctor --json` with itemized 8-channel `boundary_note` (`{channel, covered, risk, honest_limit, fix_cmd}`), `pending_unenforced_rules`, and `redlines_config` (`S-R2-3`).
+- **Pure-ASCII Formatting-Free Chinese Clause Recognition & v1.9 R2 Polish (`S-R2-1`–`S-R2-4`)**:
+  - Upgraded `05_engines/_rule_lexicon.py` (100% pure ASCII, 0 non-ASCII bytes) with script-boundary path token extraction, closed Chinese filesystem verb lexicon (excluding bare single-char write), and subjective style qualifier rejection so backticked, spaced, and unspaced Chinese filesystem prohibitions classify identically as `mechanical` -> `forbid_path` while subjective clauses stay `judgment`.
+  - Fixed independent 256-entry caps per domain (`S-R2-1`), single-declared 1-hop global symlink root normalization (`S-R2-2`), absent vs dangling-symlink `redlines.json` distinction (`S-R2-3`), and consistent `_MAX_FORWARD_INDEX_DEPTH` enforcement across both forward index and closure BFS (`S-R2-4`).
+
 ## [1.9.0] - 2026-12-30
 
 ### Added & Fixed

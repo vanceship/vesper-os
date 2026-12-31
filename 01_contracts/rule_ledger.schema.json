@@ -29,10 +29,6 @@
         "required": [
           "rule_id",
           "title",
-          "source_file",
-          "line_start",
-          "line_end",
-          "source_sha256",
           "codifiable"
         ],
         "properties": {
@@ -47,24 +43,178 @@
             "minLength": 1,
             "description": "Concise human-readable rule title."
           },
+          "origin": {
+            "type": "string",
+            "enum": [
+              "clause",
+              "pure_spec"
+            ],
+            "description": "Origin of the rule: 'clause' (extracted from a prompt document) or 'pure_spec' (sourceless declarative spec)."
+          },
+          "source_mode": {
+            "type": "string",
+            "enum": [
+              "clause",
+              "pure_spec"
+            ],
+            "description": "Source binding mode: 'clause' (bound to source_file line slice) or 'pure_spec' (sourceless)."
+          },
           "source_file": {
-            "$ref": "#/$defs/repoPath",
-            "description": "Repository-relative POSIX path to the source prose/rule document."
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "pattern": "^[^\\x00]*[^\\x00\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000][^\\x00]*$",
+            "description": "Repository-relative POSIX path to the source prose/rule document, or null in pure_spec mode."
           },
           "line_start": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 1,
-            "description": "1-based inclusive starting line number in source_file."
+            "description": "1-based inclusive starting line number in source_file, or null in pure_spec mode."
           },
           "line_end": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 1,
-            "description": "1-based inclusive ending line number in source_file (must be >= line_start)."
+            "description": "1-based inclusive ending line number in source_file (must be >= line_start), or null in pure_spec mode."
           },
           "source_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+            "description": "Lowercase 64-hex SHA-256 of the UTF-8 LF-normalized inclusive line slice, or null in pure_spec mode."
+          },
+          "clause_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+            "description": "Lowercase 64-hex SHA-256 of the source clause slice, or null in pure_spec mode."
+          },
+          "evaporation_check": {
+            "type": "string",
+            "enum": [
+              "enabled",
+              "skipped"
+            ],
+            "description": "Whether clause-evaporation checking applies ('skipped' in pure_spec mode; never grants ratchet exemption)."
+          },
+          "spec_sha256": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
-            "description": "Lowercase 64-hex SHA-256 of the UTF-8 LF-normalized inclusive line slice."
+            "description": "Lowercase 64-hex SHA-256 of canonical sorted-key rule_spec JSON."
+          },
+          "ir": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "schema_version",
+              "kind",
+              "params"
+            ],
+            "properties": {
+              "schema_version": {
+                "type": "string",
+                "const": "1.0"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "forbid_path",
+                  "forbid_command_pattern",
+                  "require_file_exists",
+                  "max_file_bytes",
+                  "forbid_regex_in_files",
+                  "require_json_keys"
+                ]
+              },
+              "params": {
+                "type": "object"
+              }
+            },
+            "description": "Canonical pure-data declarative IR evaluated directly by G8 runtime without executing validator code."
+          },
+          "ir_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+            "description": "Deterministic SHA-256 of canonical sorted-key UTF-8 JSON bytes of 'ir'."
+          },
+          "promoted_by": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "tty",
+                  "envelope",
+                  "ci_token"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Operator authorization channel used for explicit pending -> verified promotion."
+          },
+          "promoted_at": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "UTC ISO-8601 timestamp when the rule was explicitly promoted to verified."
+          },
+          "evidence_sha256": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "SHA-256 of the verified gate_receipt JSON bound during promotion."
+          },
+          "demoted_by": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "tty",
+                  "envelope",
+                  "ci_token"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Operator authorization channel used when demoting verified -> pending."
+          },
+          "demoted_at": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "UTC ISO-8601 timestamp when the rule was demoted to pending."
           },
           "codifiable": {
             "type": "boolean",

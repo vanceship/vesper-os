@@ -27,12 +27,31 @@ from typing import Any, Dict, List, Optional, Sequence, Union
 
 SHIM_MARKER_PREFIX = "# VesperOS-Managed-Shim:"
 SHIM_FILE_MODE = 0o755
-SHIM_MARKER = "# VesperOS-Managed-Shim: v1"
+SHIM_MARKER = "# VesperOS-Managed-Shim: v2"
 BOUNDARY_NOTE = (
     "Shims intercept PATH-resolved command invocations only "
     "(not absolute paths like /bin/rm or in-process calls like os.remove())."
 )
 VALID_MODES: frozenset[str] = frozenset({"auto", "interactive", "unattended"})
+RECOMMENDED_WRITE_COMMANDS: tuple[str, ...] = (
+    "rm",
+    "mv",
+    "cp",
+    "dd",
+    "truncate",
+    "sed",
+    "tee",
+    "ln",
+    "install",
+    "rsync",
+    "patch",
+    "tar",
+    "unzip",
+)
+SHIM_PRESETS: Dict[str, tuple[str, ...]] = {
+    "recommended": RECOMMENDED_WRITE_COMMANDS,
+    "writes": RECOMMENDED_WRITE_COMMANDS,
+}
 _SAFE_CMD_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 # Embedded Python helper executed inside the POSIX shim under `python3 -B -S`.
@@ -45,6 +64,9 @@ _SHIM_PY_CHECK = (
     "    guard = os.environ['VESPER_SHIM_GUARD']\n"
     "    mode = os.environ['VESPER_SHIM_MODE']\n"
     "    policy = os.environ.get('VESPER_SHIM_POLICY', '')\n"
+    "    policy_sha = os.environ.get('VESPER_SHIM_POLICY_SHA256', '')\n"
+    "    manifest = os.environ.get('VESPER_SHIM_DEFENSE_MANIFEST', '')\n"
+    "    ledger = os.environ.get('VESPER_SHIM_RULE_LEDGER', '')\n"
     "    meta = \" \\t\\n\\r'\\\"\\\\|&;<>()$`*?[]#~=%!{}\"\n"
     "    def _q(s):\n"
     "        if s == '' or any(c in meta for c in s):\n"
@@ -63,6 +85,12 @@ _SHIM_PY_CHECK = (
     "    env['PYTHONDONTWRITEBYTECODE'] = '1'\n"
     "    if policy:\n"
     "        env['VESPER_PROTECTED_PATHS_FILE'] = policy\n"
+    "    if policy_sha:\n"
+    "        env['VESPER_POLICY_SHA256'] = policy_sha\n"
+    "    if manifest:\n"
+    "        env['VESPER_DEFENSE_MANIFEST'] = manifest\n"
+    "    if ledger and not env.get('VESPER_RULE_LEDGER_PATH'):\n"
+    "        env['VESPER_RULE_LEDGER_PATH'] = ledger\n"
     "    proc = subprocess.run(\n"
     "        [sys.executable, '-B', '-S', guard, '--protocol', 'generic', '--mode', mode],\n"
     "        input=json.dumps(payload, ensure_ascii=False),\n"
@@ -84,6 +112,34 @@ _SHIM_PY_CHECK = (
     "    sys.stderr.write(f'vesper-shim: guard evaluation error ({type(exc).__name__}) (fail-closed)\\n')\n"
     "    sys.exit(126)\n"
 )
+
+
+def resolve_shim_commands(
+    commands: Optional[Sequence[str]] = None,
+    *,
+    preset: Optional[str] = None,
+) -> List[str]:
+    """Expand optional shim preset (`recommended` / `writes`) and merge explicit commands."""
+    raw: List[str] = []
+    if preset is not None:
+        key = str(preset).strip().lower()
+        if key not in SHIM_PRESETS:
+            raise ValueError(f"Unknown shim preset {preset!r}; expected one of {sorted(SHIM_PRESETS)}")
+        raw.extend(SHIM_PRESETS[key])
+    if commands is not None:
+        if isinstance(commands, (str, bytes)):
+            raise ValueError("commands must be a sequence of command names")
+        raw.extend(commands)
+    if not raw:
+        raise ValueError("At least one command name or --preset recommended|writes is required")
+    validated: List[str] = []
+    seen: set[str] = set()
+    for c in raw:
+        clean = validate_command_name(c)
+        if clean not in seen:
+            seen.add(clean)
+            validated.append(clean)
+    return validated
 
 
 def _load_policy_module() -> ModuleType:
@@ -121,8 +177,11 @@ def render_shim_script(
     python_bin: Optional[str] = None,
     mode: str = "auto",
     policy_path: Optional[Union[str, Path]] = None,
+    policy_sha256: Optional[str] = None,
+    defense_manifest_path: Optional[Union[str, Path]] = None,
+    rule_ledger_path: Optional[Union[str, Path]] = None,
 ) -> str:
-    """Render a self-contained POSIX `/bin/sh` fail-closed command shim."""
+    """Render a self-contained POSIX `/bin/sh` fail-closed command shim with pinned SHA drift gate."""
     cmd = validate_command_name(command)
     if mode not in VALID_MODES:
         raise ValueError(f"Invalid mode {mode!r}; expected one of {sorted(VALID_MODES)}")
@@ -141,6 +200,24 @@ def render_shim_script(
             raise ValueError("policy_path must not contain null bytes")
         policy_resolved = str(Path(raw_pol).expanduser().resolve())
 
+    policy_sha_clean = (policy_sha256 or "").strip().lower()
+    if "\x00" in policy_sha_clean:
+        raise ValueError("policy_sha256 must not contain null bytes")
+
+    manifest_resolved = ""
+    if defense_manifest_path is not None and str(defense_manifest_path).strip():
+        raw_man = str(defense_manifest_path).strip()
+        if "\x00" in raw_man:
+            raise ValueError("defense_manifest_path must not contain null bytes")
+        manifest_resolved = str(Path(raw_man).expanduser().absolute())
+
+    ledger_resolved = ""
+    if rule_ledger_path is not None and str(rule_ledger_path).strip():
+        raw_led = str(rule_ledger_path).strip()
+        if "\x00" in raw_led:
+            raise ValueError("rule_ledger_path must not contain null bytes")
+        ledger_resolved = str(Path(raw_led).expanduser().absolute())
+
     lines = [
         "#!/bin/sh",
         f"{SHIM_MARKER} (command={cmd})",
@@ -152,6 +229,9 @@ def render_shim_script(
         f"VESPER_GUARD={shlex.quote(guard_resolved)}",
         f"VESPER_MODE={shlex.quote(mode)}",
         f"VESPER_POLICY={shlex.quote(policy_resolved)}",
+        f"VESPER_POLICY_SHA256={shlex.quote(policy_sha_clean)}",
+        f"VESPER_DEFENSE_MANIFEST={shlex.quote(manifest_resolved)}",
+        f"VESPER_RULE_LEDGER={shlex.quote(ledger_resolved)}",
         "",
         "# Resolve shim directory (literal and canonical physical path) using POSIX builtins only to prevent recursion.",
         'case "$0" in',
@@ -202,6 +282,9 @@ def render_shim_script(
         'VESPER_SHIM_GUARD="$VESPER_GUARD" \\',
         'VESPER_SHIM_MODE="$VESPER_MODE" \\',
         'VESPER_SHIM_POLICY="$VESPER_POLICY" \\',
+        'VESPER_SHIM_POLICY_SHA256="$VESPER_POLICY_SHA256" \\',
+        'VESPER_SHIM_DEFENSE_MANIFEST="$VESPER_DEFENSE_MANIFEST" \\',
+        'VESPER_SHIM_RULE_LEDGER="$VESPER_RULE_LEDGER" \\',
         f'"$VESPER_PYTHON" -B -S -c {shlex.quote(_SHIM_PY_CHECK)} ${{1+"$@"}} </dev/null >/dev/null',
         "GUARD_RC=$?",
         "set -e",
@@ -249,27 +332,21 @@ def _atomic_write_executable(dest_path: Path, content: str) -> None:
 
 
 def generate_shims(
-    commands: Sequence[str],
+    commands: Optional[Sequence[str]] = None,
     *,
+    preset: Optional[str] = None,
     guard_path: Union[str, Path],
     python_bin: Optional[str] = None,
     mode: str = "auto",
     policy_path: Optional[Union[str, Path]] = None,
+    defense_manifest_path: Optional[Union[str, Path]] = None,
+    rule_ledger_path: Optional[Union[str, Path]] = None,
     output_dir: Optional[Union[str, Path]] = None,
     dry_run: bool = False,
     force: bool = False,
 ) -> Dict[str, Any]:
     """Validate command names, render shims, and optionally install them atomically with 0755 mode."""
-    if isinstance(commands, (str, bytes)) or not commands:
-        raise ValueError("At least one command name is required")
-
-    validated_cmds: List[str] = []
-    seen: set[str] = set()
-    for raw_cmd in commands:
-        clean = validate_command_name(raw_cmd)
-        if clean not in seen:
-            seen.add(clean)
-            validated_cmds.append(clean)
+    validated_cmds = resolve_shim_commands(commands, preset=preset)
 
     if mode not in VALID_MODES:
         raise ValueError(f"Invalid mode {mode!r}; expected one of {sorted(VALID_MODES)}")
@@ -308,6 +385,9 @@ def generate_shims(
             python_bin=python_bin,
             mode=mode,
             policy_path=policy_resolved,
+            policy_sha256=policy_sha256,
+            defense_manifest_path=defense_manifest_path,
+            rule_ledger_path=rule_ledger_path,
         )
         for cmd in validated_cmds
     }
@@ -368,7 +448,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="VesperOS Official Command Shim Generator (routes PATH-resolved commands through redline_guard.py)."
     )
-    parser.add_argument("commands", nargs="+", help="Command name(s) to wrap (e.g. rm git curl).")
+    parser.add_argument("commands", nargs="*", help="Command name(s) to wrap (e.g. rm git curl).")
+    parser.add_argument(
+        "--preset",
+        choices=("recommended", "writes"),
+        default=None,
+        help="Install the recommended 13-command write shim preset (rm mv cp dd truncate sed tee ln install rsync patch tar unzip).",
+    )
     parser.add_argument("--policy", type=Path, default=None, help="Optional protected_paths.json policy file.")
     parser.add_argument(
         "--mode",
@@ -402,6 +488,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         res = generate_shims(
             args.commands,
+            preset=args.preset,
             guard_path=guard_path,
             mode=args.mode,
             policy_path=args.policy,

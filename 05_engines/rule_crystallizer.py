@@ -13,8 +13,10 @@ strictly defaulting to `HOLD / NO-AUTO-MERGE`.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import fnmatch
 import hashlib
+import hmac
 import importlib.util
 import json
 import os
@@ -36,10 +38,17 @@ _RULE_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "rule_id",
         "title",
+        "origin",
+        "source_mode",
         "source_file",
         "line_start",
         "line_end",
         "source_sha256",
+        "clause_sha256",
+        "evaporation_check",
+        "spec_sha256",
+        "ir",
+        "ir_sha256",
         "codifiable",
         "non_codifiable_reason",
         "validator_path",
@@ -51,10 +60,17 @@ _RULE_ALLOWED_KEYS: frozenset[str] = frozenset(
         "rule_spec",
         "min_mutation_score",
         "protected_judgment",
+        "promoted_by",
+        "promoted_at",
+        "evidence_sha256",
+        "demoted_by",
+        "demoted_at",
     }
 )
 _VALID_STATUSES: frozenset[str] = frozenset({"pending", "verified", "drifted", "rejected"})
 _VALID_RULE_KINDS: frozenset[str] = frozenset({"mechanical", "judgment"})
+_VALID_SOURCE_MODES: frozenset[str] = frozenset({"clause", "pure_spec"})
+_VALID_PROMOTED_BY: frozenset[str] = frozenset({"tty", "envelope", "ci_token"})
 DECLARATIVE_RULE_KINDS: frozenset[str] = frozenset(
     {
         "forbid_path",
@@ -65,10 +81,130 @@ DECLARATIVE_RULE_KINDS: frozenset[str] = frozenset(
         "require_json_keys",
     }
 )
+RUNTIME_ENFORCEABLE_KINDS: frozenset[str] = frozenset(
+    {
+        "forbid_path",
+        "forbid_command_pattern",
+        "max_file_bytes",
+        "forbid_regex_in_files",
+        "require_json_keys",
+    }
+)
+OFFLINE_ONLY_KINDS: frozenset[str] = frozenset({"require_file_exists"})
 _ALL_SPEC_KINDS: frozenset[str] = DECLARATIVE_RULE_KINDS | frozenset({"custom_python"})
 _SPEC_ALLOWED_KEYS: frozenset[str] = frozenset({"kind", "params", "examples"})
 _EXAMPLES_ALLOWED_KEYS: frozenset[str] = frozenset({"valid", "invalid"})
 _LINE_SEP_RE = re.compile(r"[\r\n\t]+")
+
+
+def _utc_now_iso(ts: Optional[float] = None) -> str:
+    ref = time.time() if ts is None else ts
+    return datetime.fromtimestamp(ref, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _canonical_json_bytes(obj: Mapping[str, Any]) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def compute_ir_sha256(ir_obj: Mapping[str, Any]) -> str:
+    """Compute deterministic lowercase 64-hex SHA-256 of canonical sorted-key UTF-8 IR JSON."""
+    return hashlib.sha256(_canonical_json_bytes(ir_obj)).hexdigest()
+
+
+def compute_spec_sha256(spec_obj: Mapping[str, Any]) -> str:
+    """Compute deterministic lowercase 64-hex SHA-256 of canonical sorted-key UTF-8 spec JSON."""
+    return hashlib.sha256(_canonical_json_bytes(spec_obj)).hexdigest()
+
+
+def build_canonical_ir(kind: str, params: Mapping[str, Any]) -> Dict[str, Any]:
+    """Construct canonical pure-data declarative IR object validated for `kind`."""
+    if not isinstance(kind, str) or kind not in DECLARATIVE_RULE_KINDS:
+        raise ValueError(
+            f"Unsupported declarative IR kind {kind!r}; expected one of {sorted(DECLARATIVE_RULE_KINDS)}"
+        )
+    if not isinstance(params, Mapping):
+        raise ValueError("rule_spec.params must be a JSON object")
+
+    norm_params: Dict[str, Any]
+    if kind == "forbid_path":
+        raw_paths = params.get("paths")
+        if not isinstance(raw_paths, list) or not raw_paths or not all(isinstance(x, str) and x.strip() for x in raw_paths):
+            raise ValueError("forbid_path requires non-empty string array params.paths")
+        norm_params = {"paths": [_strip_dot_slash_prefix(p) for p in raw_paths]}
+        if "operations" in params and params["operations"] is not None:
+            ops = params["operations"]
+            if not isinstance(ops, list) or not ops or not all(x in ("write", "delete") for x in ops):
+                raise ValueError("forbid_path params.operations must be a non-empty subset of ['write', 'delete']")
+            norm_params["operations"] = sorted(set(ops))
+    elif kind == "forbid_command_pattern":
+        raw_pats = params.get("patterns")
+        if not isinstance(raw_pats, list) or not raw_pats or not all(isinstance(x, str) and x.strip() for x in raw_pats):
+            raise ValueError("forbid_command_pattern requires non-empty string array params.patterns")
+        for p in raw_pats:
+            re.compile(p)
+        norm_params = {"patterns": [str(p) for p in raw_pats]}
+    elif kind == "require_file_exists":
+        raw_paths = params.get("paths")
+        if not isinstance(raw_paths, list) or not raw_paths or not all(isinstance(x, str) and x.strip() for x in raw_paths):
+            raise ValueError("require_file_exists requires non-empty string array params.paths")
+        norm_params = {"paths": [_strip_dot_slash_prefix(p) for p in raw_paths]}
+    elif kind == "max_file_bytes":
+        max_b = params.get("max_bytes")
+        if isinstance(max_b, bool) or not isinstance(max_b, int) or max_b < 1:
+            raise ValueError("max_file_bytes requires integer params.max_bytes >= 1")
+        raw_paths = params.get("paths", ["AGENTS.md"])
+        if not isinstance(raw_paths, list) or not all(isinstance(x, str) and x.strip() for x in raw_paths):
+            raise ValueError("max_file_bytes params.paths must be a list of non-empty strings")
+        norm_params = {
+            "max_bytes": int(max_b),
+            "paths": [_strip_dot_slash_prefix(p) for p in raw_paths] or ["AGENTS.md"],
+        }
+    elif kind == "forbid_regex_in_files":
+        raw_pats = params.get("patterns")
+        if not isinstance(raw_pats, list) or not raw_pats or not all(isinstance(x, str) and x.strip() for x in raw_pats):
+            raise ValueError("forbid_regex_in_files requires non-empty string array params.patterns")
+        for p in raw_pats:
+            re.compile(p)
+        include_globs = params.get("include_globs", ["**/*"])
+        if not isinstance(include_globs, list) or not include_globs or not all(isinstance(x, str) and x.strip() for x in include_globs):
+            raise ValueError("forbid_regex_in_files params.include_globs must be a non-empty string array")
+        norm_params = {
+            "patterns": [str(p) for p in raw_pats],
+            "include_globs": [str(g).strip() for g in include_globs],
+        }
+    elif kind == "require_json_keys":
+        req_keys = params.get("required_keys")
+        if not isinstance(req_keys, list) or not req_keys or not all(isinstance(x, str) and x.strip() for x in req_keys):
+            raise ValueError("require_json_keys requires non-empty string array params.required_keys")
+        raw_file = params.get("file", "config.json")
+        if not isinstance(raw_file, str) or not raw_file.strip():
+            raise ValueError("require_json_keys params.file must be a non-empty string")
+        norm_params = {
+            "file": _strip_dot_slash_prefix(raw_file),
+            "required_keys": [k.strip() for k in req_keys],
+        }
+    else:
+        raise ValueError(f"Unsupported declarative IR kind {kind!r}")
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "kind": kind,
+        "params": norm_params,
+    }
+
+
+def _load_redline_crypto() -> ModuleType:
+    alias = "vesper_redline_crypto"
+    if alias in sys.modules:
+        return sys.modules[alias]
+    cp_path = Path(__file__).resolve().parents[1] / "03_guards" / "_redline_crypto.py"
+    spec = importlib.util.spec_from_file_location(alias, str(cp_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load _redline_crypto from {cp_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[alias] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _load_heal_arbiter() -> ModuleType:
@@ -483,37 +619,78 @@ def _read_verified_ledger(
                 }
             )
 
+        origin_val = rule.get("origin")
+        source_mode_val = rule.get("source_mode")
+        if origin_val is not None and origin_val not in _VALID_SOURCE_MODES:
+            rule_findings.append(
+                {
+                    "rule_id": rule_id_label,
+                    "code": "SCHEMA_VALIDATION_ERROR",
+                    "detail": f"Field 'origin' must be one of {sorted(_VALID_SOURCE_MODES)}, got {origin_val!r}",
+                    "path": str(lp),
+                }
+            )
+        if source_mode_val is not None and source_mode_val not in _VALID_SOURCE_MODES:
+            rule_findings.append(
+                {
+                    "rule_id": rule_id_label,
+                    "code": "SCHEMA_VALIDATION_ERROR",
+                    "detail": f"Field 'source_mode' must be one of {sorted(_VALID_SOURCE_MODES)}, got {source_mode_val!r}",
+                    "path": str(lp),
+                }
+            )
+        is_pure_spec = (
+            origin_val == "pure_spec"
+            or source_mode_val == "pure_spec"
+            or ("source_file" in rule and rule["source_file"] is None)
+        )
+
         line_start = rule.get("line_start")
         line_end = rule.get("line_end")
-        valid_lines = (
-            not isinstance(line_start, bool)
-            and isinstance(line_start, int)
-            and line_start >= 1
-            and not isinstance(line_end, bool)
-            and isinstance(line_end, int)
-            and line_end >= line_start
-        )
-        if not valid_lines:
-            rule_findings.append(
-                {
-                    "rule_id": rule_id_label,
-                    "code": "SCHEMA_VALIDATION_ERROR",
-                    "detail": f"Invalid line range line_start={line_start!r}, line_end={line_end!r}",
-                    "path": str(rule.get("source_file", "")),
-                }
-            )
-
         src_sha = rule.get("source_sha256")
-        valid_src_sha = isinstance(src_sha, str) and bool(_HEX64_RE.fullmatch(src_sha))
-        if not valid_src_sha:
-            rule_findings.append(
-                {
-                    "rule_id": rule_id_label,
-                    "code": "SCHEMA_VALIDATION_ERROR",
-                    "detail": "Field 'source_sha256' must be 64 lowercase hex characters",
-                    "path": str(rule.get("source_file", "")),
-                }
+        source_file_raw = rule.get("source_file")
+
+        if is_pure_spec:
+            valid_lines = True
+            valid_src_sha = True
+            if source_file_raw is not None:
+                rule_findings.append(
+                    {
+                        "rule_id": rule_id_label,
+                        "code": "SCHEMA_VALIDATION_ERROR",
+                        "detail": "Field 'source_file' must be null in pure_spec mode",
+                        "path": str(lp),
+                    }
+                )
+        else:
+            valid_lines = (
+                not isinstance(line_start, bool)
+                and isinstance(line_start, int)
+                and line_start >= 1
+                and not isinstance(line_end, bool)
+                and isinstance(line_end, int)
+                and line_end >= line_start
             )
+            if not valid_lines:
+                rule_findings.append(
+                    {
+                        "rule_id": rule_id_label,
+                        "code": "SCHEMA_VALIDATION_ERROR",
+                        "detail": f"Invalid line range line_start={line_start!r}, line_end={line_end!r}",
+                        "path": str(source_file_raw or ""),
+                    }
+                )
+
+            valid_src_sha = isinstance(src_sha, str) and bool(_HEX64_RE.fullmatch(src_sha))
+            if not valid_src_sha:
+                rule_findings.append(
+                    {
+                        "rule_id": rule_id_label,
+                        "code": "SCHEMA_VALIDATION_ERROR",
+                        "detail": "Field 'source_sha256' must be 64 lowercase hex characters",
+                        "path": str(source_file_raw or ""),
+                    }
+                )
 
         codifiable = rule.get("codifiable")
         if not isinstance(codifiable, bool):
@@ -526,44 +703,93 @@ def _read_verified_ledger(
                 }
             )
 
-        # Resolve and verify source_file + source_sha256
-        source_file_raw = rule.get("source_file")
-        src_resolved, src_err_code, src_err_detail = _resolve_repo_file(repo_root, source_file_raw)
-        if src_err_code is not None or src_resolved is None:
-            mapped_code = "MISSING_SOURCE_FILE" if src_err_code == "MISSING_FILE" else (src_err_code or "MISSING_SOURCE_FILE")
-            rule_findings.append(
-                {
-                    "rule_id": rule_id_label,
-                    "code": mapped_code,
-                    "detail": src_err_detail or "Source file invalid or missing",
-                    "path": str(source_file_raw),
-                }
-            )
-        elif valid_lines and valid_src_sha:
-            try:
-                actual_slice_sha = compute_line_slice_sha256(src_resolved, line_start, line_end)
-            except (OSError, UnicodeDecodeError, ValueError) as exc:
+        # Resolve and verify source_file + source_sha256 (skipped in sourceless pure_spec mode)
+        if not is_pure_spec:
+            src_resolved, src_err_code, src_err_detail = _resolve_repo_file(repo_root, source_file_raw)
+            if src_err_code is not None or src_resolved is None:
+                mapped_code = "MISSING_SOURCE_FILE" if src_err_code == "MISSING_FILE" else (src_err_code or "MISSING_SOURCE_FILE")
+                detail_msg = src_err_detail or "Source file invalid or missing"
+                if mapped_code == "MISSING_SOURCE_FILE":
+                    detail_msg = f"{detail_msg}. Pass --source-file <path> or --no-source (pure-spec mode)."
                 rule_findings.append(
                     {
                         "rule_id": rule_id_label,
-                        "code": "SOURCE_LINE_DRIFT",
-                        "detail": f"Unable to hash source slice [{line_start}..{line_end}]: {exc}",
+                        "code": mapped_code,
+                        "detail": detail_msg,
                         "path": str(source_file_raw),
                     }
                 )
-            else:
-                if actual_slice_sha != src_sha:
+            elif valid_lines and valid_src_sha:
+                try:
+                    actual_slice_sha = compute_line_slice_sha256(src_resolved, line_start, line_end)
+                except (OSError, UnicodeDecodeError, ValueError) as exc:
                     rule_findings.append(
                         {
                             "rule_id": rule_id_label,
                             "code": "SOURCE_LINE_DRIFT",
-                            "detail": (
-                                f"Source slice {source_file_raw}:{line_start}-{line_end} drifted "
-                                f"(expected={src_sha}, actual={actual_slice_sha})"
-                            ),
+                            "detail": f"Unable to hash source slice [{line_start}..{line_end}]: {exc}",
                             "path": str(source_file_raw),
                         }
                     )
+                else:
+                    if actual_slice_sha != src_sha:
+                        rule_findings.append(
+                            {
+                                "rule_id": rule_id_label,
+                                "code": "SOURCE_LINE_DRIFT",
+                                "detail": (
+                                    f"Source slice {source_file_raw}:{line_start}-{line_end} drifted "
+                                    f"(expected={src_sha}, actual={actual_slice_sha})"
+                                ),
+                                "path": str(source_file_raw),
+                            }
+                        )
+
+        # Verify canonical pure-data IR & ir_sha256 whenever present
+        if "ir" in rule or "ir_sha256" in rule:
+            ir_obj = rule.get("ir")
+            ir_sha_rec = rule.get("ir_sha256")
+            if not isinstance(ir_obj, dict) or ir_obj.get("schema_version") != SCHEMA_VERSION:
+                rule_findings.append(
+                    {
+                        "rule_id": rule_id_label,
+                        "code": "IR_INTEGRITY_DRIFT",
+                        "detail": "Field 'ir' must be a valid canonical IR object with schema_version '1.0'",
+                        "path": str(lp),
+                    }
+                )
+            elif not isinstance(ir_sha_rec, str) or not _HEX64_RE.fullmatch(ir_sha_rec):
+                rule_findings.append(
+                    {
+                        "rule_id": rule_id_label,
+                        "code": "IR_INTEGRITY_DRIFT",
+                        "detail": "Field 'ir_sha256' must be 64 lowercase hex characters when IR is present",
+                        "path": str(lp),
+                    }
+                )
+            else:
+                try:
+                    build_canonical_ir(ir_obj.get("kind"), ir_obj.get("params"))
+                except ValueError as exc:
+                    rule_findings.append(
+                        {
+                            "rule_id": rule_id_label,
+                            "code": "IR_INTEGRITY_DRIFT",
+                            "detail": f"Invalid canonical IR: {exc}",
+                            "path": str(lp),
+                        }
+                    )
+                else:
+                    actual_ir_sha = compute_ir_sha256(ir_obj)
+                    if actual_ir_sha != ir_sha_rec:
+                        rule_findings.append(
+                            {
+                                "rule_id": rule_id_label,
+                                "code": "IR_INTEGRITY_DRIFT",
+                                "detail": f"IR SHA-256 mismatch (expected={ir_sha_rec}, actual={actual_ir_sha})",
+                                "path": str(lp),
+                            }
+                        )
 
         # Validate optional fields strictly whenever present, regardless of `codifiable`.
         if "non_codifiable_reason" in rule:
@@ -878,8 +1104,13 @@ def gate_ledger(
     run_mutation: bool = True,
     min_mutation_score: float = 0.80,
     mutation_timeout_sec: float = 15.0,
+    receipt_out: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """Verify the rule ledger fail-closed, run AST mutation gating, arbitrate findings with immutable test_paths, and emit a HOLD morning digest."""
+    """Read-only ledger verification + AST mutation + arbitration gate emitting bound `gate_receipt`s.
+
+    NEVER mutates rule `status` (`pending -> verified`); explicit operator approval via
+    `vesper rules promote` is required to activate runtime G8 enforcement.
+    """
     verification, data, repo_root = _read_verified_ledger(ledger_path, repo_dir)
     if not verification["ok"] or data is None:
         digest = _build_morning_digest(verification=verification, arbitration_results=[], mutation_results=[])
@@ -891,6 +1122,9 @@ def gate_ledger(
             "verification": verification,
             "arbitration_results": [],
             "mutation_results": [],
+            "gate_receipt": None,
+            "gate_receipts": {},
+            "next_step": None,
             "digest": digest,
         }
 
@@ -1022,6 +1256,82 @@ def gate_ledger(
     else:
         gate_reason = "ARBITRATION_REJECTED_OR_DROPPED"
 
+    # Build bound read-only gate_receipt(s) (gate NEVER mutates pending -> verified)
+    lp_abs = _lexical_abs_path(ledger_path)
+    ledger_sha = compute_file_sha256(lp_abs)
+    ts_iso = _utc_now_iso()
+    mut_by_id = {str(m["rule_id"]): bool(m.get("ok")) for m in mutation_results}
+    arb_by_id = {str(a["rule_id"]): (a.get("verdict") == "ADOPTED") for a in arbitration_results}
+
+    gate_receipts: Dict[str, Dict[str, Any]] = {}
+    for rule in data.get("rules", []):
+        if not isinstance(rule, dict) or not rule.get("codifiable"):
+            continue
+        rid = str(rule["rule_id"])
+        rule_mut_ok = mut_by_id.get(rid, True)
+        rule_arb_ok = arb_by_id.get(rid, True)
+        rule_verdict = "PASS" if (verification["ok"] and rule_mut_ok and rule_arb_ok) else "FAIL"
+        spec_sha = rule.get("spec_sha256")
+        if not isinstance(spec_sha, str) and isinstance(rule.get("rule_spec"), dict):
+            spec_sha = compute_spec_sha256(rule["rule_spec"])
+        ir_sha = rule.get("ir_sha256")
+        if not isinstance(ir_sha, str) and isinstance(rule.get("ir"), dict):
+            ir_sha = compute_ir_sha256(rule["ir"])
+        rec_out_hint = str(receipt_out) if receipt_out is not None else f"<gate_receipt_{rid}.json>"
+        receipt_body: Dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "ledger_path": str(lp_abs),
+            "ledger_sha256": ledger_sha,
+            "rule_id": rid,
+            "spec_sha256": spec_sha,
+            "ir_sha256": ir_sha,
+            "validator_sha256": rule.get("validator_sha256"),
+            "verdict": rule_verdict,
+            "timestamp": ts_iso,
+            "next_step": (
+                f"vesper rules promote --ledger {lp_abs} --rule-id {rid} "
+                f"--gate-receipt {rec_out_hint}"
+            ),
+        }
+        gate_receipts[rid] = receipt_body
+
+    primary_receipt: Optional[Dict[str, Any]] = None
+    if len(gate_receipts) == 1:
+        primary_receipt = next(iter(gate_receipts.values()))
+    elif gate_receipts:
+        # Expose first pending (or first) codifiable rule receipt as primary shortcut
+        first_pending = next(
+            (
+                gate_receipts[str(r["rule_id"])]
+                for r in data.get("rules", [])
+                if isinstance(r, dict) and r.get("codifiable") and r.get("status") == "pending" and str(r["rule_id"]) in gate_receipts
+            ),
+            None,
+        )
+        primary_receipt = first_pending or next(iter(gate_receipts.values()))
+
+    written_receipt_path: Optional[str] = None
+    if receipt_out is not None and primary_receipt is not None:
+        r_out = _lexical_abs_path(receipt_out)
+        if r_out.is_symlink():
+            raise ValueError(f"Refusing to write gate receipt to symlink: {r_out}")
+        payload_to_write = primary_receipt if len(gate_receipts) == 1 else {
+            "schema_version": SCHEMA_VERSION,
+            "ledger_path": str(lp_abs),
+            "ledger_sha256": ledger_sha,
+            "verdict": "PASS" if overall_ok else "FAIL",
+            "timestamp": ts_iso,
+            "receipts": gate_receipts,
+        }
+        _atomic_write_json_file(r_out, payload_to_write)
+        written_receipt_path = str(r_out)
+
+    next_step_hint = (
+        primary_receipt["next_step"]
+        if primary_receipt is not None
+        else f"vesper rules promote --ledger {lp_abs} --rule-id <rule_id> --gate-receipt <receipt.json>"
+    )
+
     return {
         "schema_version": SCHEMA_VERSION,
         "ok": overall_ok,
@@ -1030,6 +1340,10 @@ def gate_ledger(
         "verification": verification,
         "arbitration_results": arbitration_results,
         "mutation_results": mutation_results,
+        "gate_receipt": primary_receipt,
+        "gate_receipts": gate_receipts,
+        "receipt_path": written_receipt_path,
+        "next_step": next_step_hint,
         "digest": digest,
     }
 
@@ -1186,7 +1500,18 @@ def _classify_prompt_clause(text: str) -> Tuple[str, bool, Optional[Dict[str, An
             return "mechanical", True, spec, None, False
 
         # 6. Forbidden paths / locked files -> forbid_path
-        if has_prohibition and (not has_subjective) and (
+        # For Chinese prose, enforce the strict formatting-free sub-clause triple gate:
+        # (prohibition word) + (closed filesystem verb) + (valid path token) without style qualifiers.
+        if lex.has_cjk(prose):
+            zh_triple = lex.classify_zh_fs_prohibition(text)
+            if zh_triple is not None:
+                zh_paths, zh_ops = zh_triple
+                spec = {
+                    "kind": "forbid_path",
+                    "params": {"paths": zh_paths, "operations": zh_ops},
+                }
+                return "mechanical", True, spec, None, False
+        elif has_prohibition and (not has_subjective) and (
             _PATH_SIGNAL_RE.search(text)
             or any(("/" in bt or "." in bt or "*" in bt) and " " not in bt for bt in backticks)
             or bool(anchors["paths"])
@@ -2015,8 +2340,9 @@ def compile_rule_spec(
     line_end: int = 1,
     title: Optional[str] = None,
     min_mutation_score: float = 0.80,
+    pure_spec: bool = False,
 ) -> Dict[str, Any]:
-    """Deterministically compile a declarative mechanical `rule_spec` into a stdlib validator, unittest suite, optional finding, and ledger entry."""
+    """Deterministically compile a declarative mechanical `rule_spec` into canonical pure-data IR, stdlib validator, unittest suite, optional finding, and ledger entry."""
     if not isinstance(rule_spec, Mapping):
         raise ValueError("rule_spec must be a JSON object")
     if rule_spec.get("rule_kind") == "judgment" or rule_spec.get("codifiable") is False:
@@ -2025,10 +2351,11 @@ def compile_rule_spec(
         raise ValueError(f"Invalid rule_id {rule_id!r}; must match ^[A-Za-z0-9._-]+$")
     if isinstance(min_mutation_score, bool) or not isinstance(min_mutation_score, (int, float)) or not (0.0 < float(min_mutation_score) <= 1.0):
         raise ValueError(f"min_mutation_score must be in (0, 1.0], got {min_mutation_score!r}")
-    if isinstance(line_start, bool) or not isinstance(line_start, int) or line_start < 1:
-        raise ValueError(f"line_start must be an integer >= 1, got {line_start!r}")
-    if isinstance(line_end, bool) or not isinstance(line_end, int) or line_end < line_start:
-        raise ValueError(f"line_end must be an integer >= line_start ({line_start}), got {line_end!r}")
+    if not pure_spec:
+        if isinstance(line_start, bool) or not isinstance(line_start, int) or line_start < 1:
+            raise ValueError(f"line_start must be an integer >= 1, got {line_start!r}")
+        if isinstance(line_end, bool) or not isinstance(line_end, int) or line_end < line_start:
+            raise ValueError(f"line_end must be an integer >= line_start ({line_start}), got {line_end!r}")
 
     kind = rule_spec.get("kind")
     if not isinstance(kind, str) or kind not in DECLARATIVE_RULE_KINDS:
@@ -2041,6 +2368,9 @@ def compile_rule_spec(
     examples = rule_spec.get("examples") or {}
     if not isinstance(examples, Mapping):
         raise ValueError("rule_spec.examples must be a JSON object")
+
+    canonical_ir = build_canonical_ir(kind, params)
+    ir_sha256 = compute_ir_sha256(canonical_ir)
 
     repo_root = Path(repo_dir).expanduser().resolve()
     if not repo_root.is_dir():
@@ -2091,16 +2421,6 @@ def compile_rule_spec(
     val_sha = compute_file_sha256(val_abs)
     eff_title = (title or "").strip() or f"Compiled {kind} rule ({rule_id})"
 
-    eff_source_file = (source_file or "").strip() or "AGENTS.md"
-    if source_file:
-        src_res, src_err_code, _ = _resolve_repo_file(repo_root, source_file)
-        if src_err_code is None and src_res is not None:
-            src_sha = compute_line_slice_sha256(src_res, line_start, line_end)
-        else:
-            src_sha = hashlib.sha256(eff_title.encode("utf-8")).hexdigest()
-    else:
-        src_sha = hashlib.sha256(eff_title.encode("utf-8")).hexdigest()
-
     if finding_abs is not None and finding_rel is not None:
         finding_abs.parent.mkdir(parents=True, exist_ok=True)
         test_cmd = f"python3 -B -m unittest {test_rel}"
@@ -2116,7 +2436,7 @@ def compile_rule_spec(
         }
         finding_abs.write_text(json.dumps(finding_doc, indent=2) + "\n", encoding="utf-8")
 
-    clean_spec: Dict[str, Any] = {"kind": kind, "params": dict(params)}
+    clean_spec: Dict[str, Any] = {"kind": kind, "params": dict(canonical_ir["params"])}
     if examples:
         clean_examples: Dict[str, Any] = {}
         if "valid" in examples:
@@ -2125,23 +2445,65 @@ def compile_rule_spec(
             clean_examples["invalid"] = list(examples["invalid"])
         if clean_examples:
             clean_spec["examples"] = clean_examples
+    spec_sha256 = compute_spec_sha256(clean_spec)
 
-    ledger_entry: Dict[str, Any] = {
-        "rule_id": rule_id,
-        "title": eff_title,
-        "source_file": eff_source_file,
-        "line_start": int(line_start),
-        "line_end": int(line_end),
-        "source_sha256": src_sha,
-        "codifiable": True,
-        "rule_kind": "mechanical",
-        "rule_spec": clean_spec,
-        "validator_path": val_rel,
-        "validator_sha256": val_sha,
-        "test_paths": [test_rel],
-        "min_mutation_score": float(min_mutation_score),
-        "status": "pending",
-    }
+    if pure_spec:
+        ledger_entry: Dict[str, Any] = {
+            "rule_id": rule_id,
+            "title": eff_title,
+            "origin": "pure_spec",
+            "source_mode": "pure_spec",
+            "source_file": None,
+            "line_start": None,
+            "line_end": None,
+            "source_sha256": None,
+            "clause_sha256": None,
+            "evaporation_check": "skipped",
+            "codifiable": True,
+            "rule_kind": "mechanical",
+            "rule_spec": clean_spec,
+            "spec_sha256": spec_sha256,
+            "ir": canonical_ir,
+            "ir_sha256": ir_sha256,
+            "validator_path": val_rel,
+            "validator_sha256": val_sha,
+            "test_paths": [test_rel],
+            "min_mutation_score": float(min_mutation_score),
+            "status": "pending",
+        }
+    else:
+        eff_source_file = (source_file or "").strip() or "AGENTS.md"
+        if source_file:
+            src_res, src_err_code, _ = _resolve_repo_file(repo_root, source_file)
+            if src_err_code is None and src_res is not None:
+                src_sha = compute_line_slice_sha256(src_res, line_start, line_end)
+            else:
+                src_sha = hashlib.sha256(eff_title.encode("utf-8")).hexdigest()
+        else:
+            src_sha = hashlib.sha256(eff_title.encode("utf-8")).hexdigest()
+        ledger_entry = {
+            "rule_id": rule_id,
+            "title": eff_title,
+            "origin": "clause",
+            "source_mode": "clause",
+            "source_file": eff_source_file,
+            "line_start": int(line_start),
+            "line_end": int(line_end),
+            "source_sha256": src_sha,
+            "clause_sha256": src_sha,
+            "evaporation_check": "enabled",
+            "codifiable": True,
+            "rule_kind": "mechanical",
+            "rule_spec": clean_spec,
+            "spec_sha256": spec_sha256,
+            "ir": canonical_ir,
+            "ir_sha256": ir_sha256,
+            "validator_path": val_rel,
+            "validator_sha256": val_sha,
+            "test_paths": [test_rel],
+            "min_mutation_score": float(min_mutation_score),
+            "status": "pending",
+        }
     if finding_rel is not None:
         ledger_entry["finding_path"] = finding_rel
 
@@ -2150,10 +2512,15 @@ def compile_rule_spec(
         "ok": True,
         "rule_id": rule_id,
         "kind": kind,
+        "origin": ledger_entry["origin"],
+        "source_mode": ledger_entry["source_mode"],
         "validator_path": val_rel,
         "test_path": test_rel,
         "finding_path": finding_rel,
         "validator_sha256": val_sha,
+        "spec_sha256": spec_sha256,
+        "ir": canonical_ir,
+        "ir_sha256": ir_sha256,
         "ledger_entry": ledger_entry,
     }
 
@@ -2428,11 +2795,14 @@ def apply_rule_spec(
     sandbox_fallback_policy: str = "auto",
     unattended: Optional[bool] = None,
     runner_adapter: Optional[Any] = None,
+    source_file: Optional[str] = None,
+    no_source: bool = False,
+    receipt_out: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Transactionally compile, mutation-test, register ledger, verify, and gate a declarative rule spec.
 
     Rolls back all written validator, test, finding, and ledger files atomically on ANY failure,
-    leaving zero dirty state behind, and strictly preserves `HOLD / NO-AUTO-MERGE`.
+    leaving zero dirty state behind, and strictly preserves `HOLD / NO-AUTO-MERGE` (`status: "pending"`).
     """
     sp = _lexical_abs_path(spec_path)
     if sp.is_symlink() or not sp.is_file():
@@ -2468,9 +2838,59 @@ def apply_rule_spec(
     validator_out = str(spec_doc.get("validator_out") or default_val_rel).strip()
     test_out = str(spec_doc.get("test_out") or default_test_rel).strip()
     finding_out = str(spec_doc["finding_out"]).strip() if spec_doc.get("finding_out") else None
-    source_file = str(spec_doc.get("source_file") or "AGENTS.md").strip()
-    line_start = int(spec_doc.get("line_start", 1))
-    line_end = int(spec_doc.get("line_end", line_start))
+
+    # Source-mode resolution order:
+    # 1. Explicit --no-source/--pure-spec or spec source_mode=='pure_spec' or spec source_file is None
+    # 2. Explicit --source-file <path>
+    # 3. Spec source_file string (if explicitly provided in spec)
+    # 4. Fallback to AGENTS.md if it exists in repo_root; otherwise fail cleanly mentioning --source-file and --no-source
+    spec_has_sf_key = "source_file" in spec_doc
+    spec_sf_val = spec_doc.get("source_file")
+    is_pure_spec = bool(
+        no_source
+        or spec_doc.get("source_mode") == "pure_spec"
+        or (spec_has_sf_key and spec_sf_val is None and not source_file)
+    )
+    eff_source_file: Optional[str] = None
+    if is_pure_spec:
+        eff_source_file = None
+    elif source_file is not None and str(source_file).strip():
+        eff_source_file = str(source_file).strip()
+    elif isinstance(spec_sf_val, str) and spec_sf_val.strip():
+        cand_sf = spec_sf_val.strip()
+        if cand_sf == "AGENTS.md" and not (repo_root / "AGENTS.md").is_file():
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "ok": False,
+                "stage": "apply",
+                "rolled_back": False,
+                "default_action": DEFAULT_DIGEST_ACTION,
+                "rule_id": rule_id,
+                "error": (
+                    f"Default source file 'AGENTS.md' not found in {repo_root}. "
+                    "Pass --source-file <path> to bind a prompt document or --no-source (--pure-spec) for sourceless mode."
+                ),
+            }
+        eff_source_file = cand_sf
+    else:
+        if (repo_root / "AGENTS.md").is_file():
+            eff_source_file = "AGENTS.md"
+        else:
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "ok": False,
+                "stage": "apply",
+                "rolled_back": False,
+                "default_action": DEFAULT_DIGEST_ACTION,
+                "rule_id": rule_id,
+                "error": (
+                    f"No source file specified and 'AGENTS.md' does not exist in {repo_root}. "
+                    "Pass --source-file <path> to bind a prompt document or --no-source (--pure-spec) for sourceless mode."
+                ),
+            }
+
+    line_start = int(spec_doc.get("line_start", 1)) if spec_doc.get("line_start") is not None else 1
+    line_end = int(spec_doc.get("line_end", line_start)) if spec_doc.get("line_end") is not None else line_start
     title = str(spec_doc.get("title") or "").strip() or None
     eff_min_score = float(spec_doc.get("min_mutation_score", min_mutation_score))
 
@@ -2493,7 +2913,9 @@ def apply_rule_spec(
     examples = spec_doc.get("examples") or {}
     if not isinstance(examples, Mapping):
         raise ValueError("rule_spec.examples must be a JSON object")
-    # Dry-render to validate params early
+    # Dry-render and validate canonical IR early
+    canonical_ir = build_canonical_ir(kind, params)
+    ir_sha256 = compute_ir_sha256(canonical_ir)
     _render_compiled_artifacts(kind, params, examples, rule_id=rule_id, validator_rel=val_rel)
 
     if dry_run:
@@ -2504,6 +2926,10 @@ def apply_rule_spec(
             "default_action": DEFAULT_DIGEST_ACTION,
             "rule_id": rule_id,
             "kind": kind,
+            "origin": "pure_spec" if is_pure_spec else "clause",
+            "source_mode": "pure_spec" if is_pure_spec else "clause",
+            "source_file": eff_source_file,
+            "ir_sha256": ir_sha256,
             "validator_path": val_rel,
             "test_path": test_rel,
             "finding_path": finding_rel,
@@ -2561,11 +2987,12 @@ def apply_rule_spec(
             test_out=test_rel,
             finding_out=finding_rel,
             repo_dir=repo_root,
-            source_file=source_file,
+            source_file=eff_source_file,
             line_start=line_start,
             line_end=line_end,
             title=title,
             min_mutation_score=eff_min_score,
+            pure_spec=is_pure_spec,
         )
 
         # 2. Run AST mutation test (>= eff_min_score)
@@ -2592,7 +3019,7 @@ def apply_rule_spec(
                 "mutation": mut_res,
             }
 
-        # 3. Register/update rule ledger entry
+        # 3. Register/update rule ledger entry (always status='pending'; promotion is explicit)
         if lp.is_file():
             ledger_doc, load_err = _load_ledger_json(lp)
             if load_err is not None or ledger_doc is None:
@@ -2631,7 +3058,7 @@ def apply_rule_spec(
                 "verification": ver_res,
             }
 
-        # 5. Gate ledger (preserving HOLD / NO-AUTO-MERGE)
+        # 5. Gate ledger (read-only; preserves HOLD / NO-AUTO-MERGE and status='pending')
         gate_res = gate_ledger(
             lp,
             repo_root,
@@ -2642,6 +3069,7 @@ def apply_rule_spec(
             runner_adapter=runner_adapter,
             run_mutation=True,
             min_mutation_score=eff_min_score,
+            receipt_out=receipt_out,
         )
         if not gate_res.get("ok"):
             _rollback()
@@ -2675,6 +3103,10 @@ def apply_rule_spec(
         "default_action": DEFAULT_DIGEST_ACTION,
         "rule_id": rule_id,
         "kind": kind,
+        "origin": "pure_spec" if is_pure_spec else "clause",
+        "source_mode": "pure_spec" if is_pure_spec else "clause",
+        "source_file": eff_source_file,
+        "ir_sha256": compile_res["ir_sha256"],
         "validator_path": val_rel,
         "test_path": test_rel,
         "finding_path": finding_rel,
@@ -2683,7 +3115,402 @@ def apply_rule_spec(
         "mutation": mut_res,
         "verification": ver_res,
         "gate": gate_res,
+        "gate_receipt": gate_res.get("gate_receipt"),
+        "next_step": gate_res.get("next_step"),
     }
+
+
+def _verify_operator_authorization(
+    *,
+    action: str,
+    rule_id: str,
+    ir_sha256: str,
+    unlock_envelope_path: Optional[Union[str, Path]] = None,
+    approval_token_file: Optional[Union[str, Path]] = None,
+    now_ts: Optional[float] = None,
+    stdin_stream: Optional[Any] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Enforce operator authorization for `promote` / `demote`.
+
+    Valid channels:
+      1. Active signed G6 unlock envelope (`--unlock-envelope` or `VESPER_UNLOCK_ENVELOPE`)
+      2. Read-only CI approval token file (`--approval-token-file`) bound to `rule_id` + `ir_sha256`
+      3. Interactive TTY confirmation requiring exact typed `<rule_id>`
+
+    Unauthenticated non-TTY calls fail closed.
+    Returns `(channel_or_none, error_or_none)`.
+    """
+    eff_now = float(time.time() if now_ts is None else now_ts)
+    env_path_raw = (
+        str(unlock_envelope_path).strip()
+        if unlock_envelope_path is not None and str(unlock_envelope_path).strip()
+        else os.environ.get("VESPER_UNLOCK_ENVELOPE", "").strip()
+    )
+
+    # 1. Signed G6 unlock envelope
+    if env_path_raw:
+        ep = _lexical_abs_path(env_path_raw)
+        if ep.is_symlink() or not ep.is_file():
+            return None, f"Unlock envelope must be an existing regular non-symlink file: {ep}"
+        try:
+            env_obj = json.loads(ep.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return None, f"Invalid unlock envelope JSON: {exc}"
+        crypto = _load_redline_crypto()
+        req_act = crypto.PROMOTE_RULE_ACTION if action == "promote" else crypto.DEMOTE_RULE_ACTION
+        ok, msg = crypto.verify_unlock_envelope(
+            env_obj,
+            rule_id,
+            ir_sha256,
+            None,
+            eff_now,
+            allow_delete_grant=False,
+            required_action=req_act,
+        )
+        if not ok:
+            return None, f"Unlock envelope verification failed: {msg}"
+        return "envelope", None
+
+    # 2. Read-only CI approval token file bound to same rule_id + ir_sha256
+    if approval_token_file is not None and str(approval_token_file).strip():
+        tp = _lexical_abs_path(approval_token_file)
+        try:
+            lst = os.lstat(tp)
+        except OSError:
+            return None, f"Approval token file missing or unreadable: {tp}"
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            return None, f"Approval token file must be a regular non-symlink file: {tp}"
+        if lst.st_uid != os.getuid():
+            return None, f"Approval token file ownership mismatch: {tp}"
+        if (lst.st_mode & 0o222) != 0:
+            return None, (
+                f"Approval token file must be read-only (mode 0400/0444, no write bits): {tp}"
+            )
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(tp), open_flags)
+            try:
+                raw_tok = os.read(fd, 65536)
+            finally:
+                os.close(fd)
+            tok_doc = json.loads(raw_tok.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return None, f"Invalid approval token JSON: {exc}"
+        if not isinstance(tok_doc, dict):
+            return None, "Approval token root must be a JSON object"
+        tok_rid = tok_doc.get("rule_id")
+        tok_sha = tok_doc.get("ir_sha256")
+        tok_act = tok_doc.get("action", action)
+        if tok_rid != rule_id:
+            return None, f"Approval token rule_id mismatch (expected={rule_id!r}, got={tok_rid!r})"
+        if tok_act != action:
+            return None, f"Approval token action mismatch (expected={action!r}, got={tok_act!r})"
+        if not isinstance(tok_sha, str) or not _HEX64_RE.fullmatch(tok_sha.lower()):
+            return None, "Approval token missing valid 64-hex ir_sha256"
+        if not hmac.compare_digest(tok_sha.lower(), ir_sha256.lower()):
+            return None, "Approval token ir_sha256 does not match current rule IR"
+        exp = tok_doc.get("expires_at")
+        if exp is not None:
+            if isinstance(exp, bool) or not isinstance(exp, (int, float)) or eff_now >= float(exp):
+                return None, "Approval token has expired"
+        return "ci_token", None
+
+    # 3. Interactive TTY confirmation
+    stream = sys.stdin if stdin_stream is None else stdin_stream
+    is_tty = bool(hasattr(stream, "isatty") and stream.isatty())
+    if not is_tty:
+        return None, (
+            f"Refusing unauthenticated non-TTY {action} for rule {rule_id!r} (fail-closed). "
+            "Run interactively in a TTY, supply a signed --unlock-envelope (or VESPER_UNLOCK_ENVELOPE), "
+            "or provide a read-only --approval-token-file bound to ir_sha256."
+        )
+    sys.stderr.write(
+        f"Confirm {action} of rule {rule_id!r} (ir={ir_sha256[:12]}) by typing exact rule_id: "
+    )
+    sys.stderr.flush()
+    typed = stream.readline()
+    if not isinstance(typed, str) or typed.strip() != rule_id:
+        return None, f"Interactive TTY confirmation did not match rule_id {rule_id!r}"
+    return "tty", None
+
+
+def promote_rule(
+    ledger_path: Union[str, Path],
+    rule_id: str,
+    *,
+    gate_receipt_path: Union[str, Path],
+    repo_dir: Optional[Union[str, Path]] = None,
+    unlock_envelope_path: Optional[Union[str, Path]] = None,
+    approval_token_file: Optional[Union[str, Path]] = None,
+    now_ts: Optional[float] = None,
+    stdin_stream: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Explicitly promote a verified-gate rule from `pending` -> `verified` with operator auth."""
+    lp = _lexical_abs_path(ledger_path)
+    ledger_doc, load_err = _load_ledger_json(lp)
+    if load_err is not None or ledger_doc is None:
+        return {"ok": False, "rule_id": rule_id, "error": load_err or "Unable to load ledger"}
+    rules = ledger_doc.get("rules")
+    if ledger_doc.get("schema_version") != SCHEMA_VERSION or not isinstance(rules, list):
+        return {"ok": False, "rule_id": rule_id, "error": "Invalid rule ledger schema"}
+
+    target_idx: Optional[int] = None
+    target_rule: Optional[Dict[str, Any]] = None
+    for idx, entry in enumerate(rules):
+        if isinstance(entry, dict) and entry.get("rule_id") == rule_id:
+            target_idx = idx
+            target_rule = entry
+            break
+    if target_idx is None or target_rule is None:
+        return {"ok": False, "rule_id": rule_id, "error": f"Rule {rule_id!r} not found in ledger"}
+    if target_rule.get("codifiable") is not True:
+        return {"ok": False, "rule_id": rule_id, "error": f"Rule {rule_id!r} is non-codifiable and cannot be promoted"}
+
+    # Verify canonical IR and ir_sha256
+    ir_obj = target_rule.get("ir")
+    ir_sha = target_rule.get("ir_sha256")
+    if not isinstance(ir_obj, dict) or not isinstance(ir_sha, str) or not _HEX64_RE.fullmatch(ir_sha):
+        return {"ok": False, "rule_id": rule_id, "error": "Rule is missing canonical IR or valid ir_sha256"}
+    try:
+        canonical_ir = build_canonical_ir(ir_obj.get("kind"), ir_obj.get("params"))
+    except ValueError as exc:
+        return {"ok": False, "rule_id": rule_id, "error": f"Invalid rule IR: {exc}"}
+    expected_ir_sha = compute_ir_sha256(canonical_ir)
+    if ir_obj != canonical_ir or not hmac.compare_digest(ir_sha, expected_ir_sha):
+        return {
+            "ok": False,
+            "rule_id": rule_id,
+            "error": f"IR SHA-256 mismatch (recorded={ir_sha}, actual={expected_ir_sha})",
+        }
+
+    # Load and strictly verify bound gate_receipt
+    rp = _lexical_abs_path(gate_receipt_path)
+    try:
+        rlst = os.lstat(rp)
+    except OSError:
+        return {"ok": False, "rule_id": rule_id, "error": f"Gate receipt missing or unreadable: {rp}"}
+    if stat.S_ISLNK(rlst.st_mode) or not stat.S_ISREG(rlst.st_mode):
+        return {"ok": False, "rule_id": rule_id, "error": f"Gate receipt must be a regular non-symlink file: {rp}"}
+    try:
+        receipt_bytes = rp.read_bytes()
+        receipt_raw = json.loads(receipt_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {"ok": False, "rule_id": rule_id, "error": f"Invalid gate receipt JSON: {exc}"}
+    if not isinstance(receipt_raw, dict):
+        return {"ok": False, "rule_id": rule_id, "error": "Gate receipt root must be a JSON object"}
+
+    if "receipts" in receipt_raw and isinstance(receipt_raw["receipts"], dict):
+        receipt_doc = receipt_raw["receipts"].get(rule_id)
+        if not isinstance(receipt_doc, dict):
+            return {"ok": False, "rule_id": rule_id, "error": f"Gate receipt bundle missing entry for {rule_id!r}"}
+    else:
+        receipt_doc = receipt_raw
+
+    if receipt_doc.get("verdict") != "PASS":
+        return {"ok": False, "rule_id": rule_id, "error": f"Gate receipt verdict is not PASS ({receipt_doc.get('verdict')!r})"}
+    if receipt_doc.get("rule_id") != rule_id:
+        return {
+            "ok": False,
+            "rule_id": rule_id,
+            "error": f"Gate receipt rule_id mismatch (expected={rule_id!r}, got={receipt_doc.get('rule_id')!r})",
+        }
+
+    # Verify exact current spec_sha256, ir_sha256, and validator_sha256 (reject stale/replayed/mismatched receipts)
+    rule_spec_sha = target_rule.get("spec_sha256")
+    if not isinstance(rule_spec_sha, str) and isinstance(target_rule.get("rule_spec"), dict):
+        rule_spec_sha = compute_spec_sha256(target_rule["rule_spec"])
+    rec_spec_sha = receipt_doc.get("spec_sha256")
+    if not isinstance(rule_spec_sha, str) or not isinstance(rec_spec_sha, str) or not hmac.compare_digest(rec_spec_sha, rule_spec_sha):
+        return {"ok": False, "rule_id": rule_id, "error": "Gate receipt spec_sha256 mismatch (stale or replayed receipt)"}
+
+    rec_ir_sha = receipt_doc.get("ir_sha256")
+    if not isinstance(rec_ir_sha, str) or not hmac.compare_digest(rec_ir_sha, expected_ir_sha):
+        return {"ok": False, "rule_id": rule_id, "error": "Gate receipt ir_sha256 mismatch (stale or replayed receipt)"}
+
+    rule_val_sha = target_rule.get("validator_sha256")
+    rec_val_sha = receipt_doc.get("validator_sha256")
+    if not isinstance(rule_val_sha, str) or not isinstance(rec_val_sha, str) or not hmac.compare_digest(rec_val_sha, rule_val_sha):
+        return {"ok": False, "rule_id": rule_id, "error": "Gate receipt validator_sha256 mismatch (stale or replayed receipt)"}
+
+    # If repo_dir is supplied, also verify live validator file bytes match validator_sha256
+    if repo_dir is not None:
+        repo_root = Path(repo_dir).expanduser().resolve()
+        val_res, val_err_c, val_err_d = _resolve_repo_file(repo_root, target_rule.get("validator_path"))
+        if val_err_c is not None or val_res is None:
+            return {"ok": False, "rule_id": rule_id, "error": f"Validator missing/invalid on disk: {val_err_d}"}
+        actual_val_sha = compute_file_sha256(val_res)
+        if not hmac.compare_digest(actual_val_sha, rule_val_sha):
+            return {"ok": False, "rule_id": rule_id, "error": "Validator on disk drifted since gate receipt"}
+
+    # Enforce operator authorization
+    promoted_by, auth_err = _verify_operator_authorization(
+        action="promote",
+        rule_id=rule_id,
+        ir_sha256=expected_ir_sha,
+        unlock_envelope_path=unlock_envelope_path,
+        approval_token_file=approval_token_file,
+        now_ts=now_ts,
+        stdin_stream=stdin_stream,
+    )
+    if auth_err is not None or promoted_by is None:
+        return {"ok": False, "rule_id": rule_id, "status": target_rule.get("status", "pending"), "error": auth_err}
+
+    promoted_at = _utc_now_iso(now_ts)
+    evidence_sha256 = hashlib.sha256(receipt_bytes).hexdigest()
+
+    updated_rule = dict(target_rule)
+    updated_rule["status"] = "verified"
+    updated_rule["promoted_by"] = promoted_by
+    updated_rule["promoted_at"] = promoted_at
+    updated_rule["evidence_sha256"] = evidence_sha256
+    updated_rule["ir_sha256"] = expected_ir_sha
+
+    new_rules = list(rules)
+    new_rules[target_idx] = updated_rule
+    new_ledger = dict(ledger_doc)
+    new_ledger["rules"] = new_rules
+    _atomic_write_json_file(lp, new_ledger)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ok": True,
+        "rule_id": rule_id,
+        "status": "verified",
+        "promoted_by": promoted_by,
+        "promoted_at": promoted_at,
+        "evidence_sha256": evidence_sha256,
+        "ir_sha256": expected_ir_sha,
+        "ledger_path": str(lp),
+    }
+
+
+def demote_rule(
+    ledger_path: Union[str, Path],
+    rule_id: str,
+    *,
+    unlock_envelope_path: Optional[Union[str, Path]] = None,
+    approval_token_file: Optional[Union[str, Path]] = None,
+    now_ts: Optional[float] = None,
+    stdin_stream: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Explicitly demote a rule from `verified` -> `pending` with the same operator authorization."""
+    lp = _lexical_abs_path(ledger_path)
+    ledger_doc, load_err = _load_ledger_json(lp)
+    if load_err is not None or ledger_doc is None:
+        return {"ok": False, "rule_id": rule_id, "error": load_err or "Unable to load ledger"}
+    rules = ledger_doc.get("rules")
+    if ledger_doc.get("schema_version") != SCHEMA_VERSION or not isinstance(rules, list):
+        return {"ok": False, "rule_id": rule_id, "error": "Invalid rule ledger schema"}
+
+    target_idx: Optional[int] = None
+    target_rule: Optional[Dict[str, Any]] = None
+    for idx, entry in enumerate(rules):
+        if isinstance(entry, dict) and entry.get("rule_id") == rule_id:
+            target_idx = idx
+            target_rule = entry
+            break
+    if target_idx is None or target_rule is None:
+        return {"ok": False, "rule_id": rule_id, "error": f"Rule {rule_id!r} not found in ledger"}
+
+    ir_sha = target_rule.get("ir_sha256")
+    if not isinstance(ir_sha, str) or not _HEX64_RE.fullmatch(ir_sha):
+        if isinstance(target_rule.get("ir"), dict):
+            ir_sha = compute_ir_sha256(target_rule["ir"])
+        else:
+            ir_sha = hashlib.sha256(rule_id.encode("utf-8")).hexdigest()
+
+    demoted_by, auth_err = _verify_operator_authorization(
+        action="demote",
+        rule_id=rule_id,
+        ir_sha256=ir_sha,
+        unlock_envelope_path=unlock_envelope_path,
+        approval_token_file=approval_token_file,
+        now_ts=now_ts,
+        stdin_stream=stdin_stream,
+    )
+    if auth_err is not None or demoted_by is None:
+        return {"ok": False, "rule_id": rule_id, "status": target_rule.get("status"), "error": auth_err}
+
+    demoted_at = _utc_now_iso(now_ts)
+    updated_rule = dict(target_rule)
+    updated_rule["status"] = "pending"
+    updated_rule["demoted_by"] = demoted_by
+    updated_rule["demoted_at"] = demoted_at
+
+    new_rules = list(rules)
+    new_rules[target_idx] = updated_rule
+    new_ledger = dict(ledger_doc)
+    new_ledger["rules"] = new_rules
+    _atomic_write_json_file(lp, new_ledger)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ok": True,
+        "rule_id": rule_id,
+        "status": "pending",
+        "demoted_by": demoted_by,
+        "demoted_at": demoted_at,
+        "ir_sha256": ir_sha,
+        "ledger_path": str(lp),
+    }
+
+
+def show_rule(
+    ledger_path: Union[str, Path],
+    rule_id: str,
+) -> Dict[str, Any]:
+    """Inspect one rule's origin, status, canonical IR, hashes, and enforcement scope."""
+    lp = _lexical_abs_path(ledger_path)
+    ledger_doc, load_err = _load_ledger_json(lp)
+    if load_err is not None or ledger_doc is None:
+        return {"ok": False, "rule_id": rule_id, "error": load_err or "Unable to load ledger"}
+    rules = ledger_doc.get("rules")
+    if not isinstance(rules, list):
+        return {"ok": False, "rule_id": rule_id, "error": "Invalid rule ledger schema"}
+
+    for entry in rules:
+        if isinstance(entry, dict) and entry.get("rule_id") == rule_id:
+            ir_obj = entry.get("ir")
+            kind = ir_obj.get("kind") if isinstance(ir_obj, dict) else (
+                entry.get("rule_spec", {}).get("kind") if isinstance(entry.get("rule_spec"), dict) else None
+            )
+            if entry.get("codifiable") is not True:
+                scope = "prose_only"
+            elif kind in RUNTIME_ENFORCEABLE_KINDS:
+                scope = "runtime_g8"
+            else:
+                scope = "offline_only"
+            origin = "pure_spec" if entry.get("origin") == "pure_spec" or entry.get("source_file") is None else "clause"
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "ok": True,
+                "rule_id": rule_id,
+                "title": entry.get("title"),
+                "origin": origin,
+                "source_mode": entry.get("source_mode", origin),
+                "source_file": entry.get("source_file"),
+                "line_start": entry.get("line_start"),
+                "line_end": entry.get("line_end"),
+                "status": entry.get("status"),
+                "codifiable": entry.get("codifiable"),
+                "enforcement_scope": scope,
+                "enforced_at_runtime": bool(entry.get("status") == "verified" and scope == "runtime_g8"),
+                "kind": kind,
+                "ir": ir_obj,
+                "ir_sha256": entry.get("ir_sha256"),
+                "spec_sha256": entry.get("spec_sha256"),
+                "validator_path": entry.get("validator_path"),
+                "validator_sha256": entry.get("validator_sha256"),
+                "evaporation_check": entry.get("evaporation_check", "skipped" if origin == "pure_spec" else "enabled"),
+                "promoted_by": entry.get("promoted_by"),
+                "promoted_at": entry.get("promoted_at"),
+                "evidence_sha256": entry.get("evidence_sha256"),
+                "demoted_by": entry.get("demoted_by"),
+                "demoted_at": entry.get("demoted_at"),
+                "ledger_path": str(lp),
+            }
+
+    return {"ok": False, "rule_id": rule_id, "error": f"Rule {rule_id!r} not found in ledger"}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2724,6 +3551,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_gate.add_argument("--skip-mutation", action="store_true", default=False, help="Skip AST mutation gate (legacy smoke checks only).")
     p_gate.add_argument("--min-mutation-score", type=float, default=0.80, help="Minimum AST mutation kill score (default: 0.80).")
+    p_gate.add_argument("--receipt-out", type=Path, default=None, help="Optional output path to write bound gate_receipt JSON.")
     p_gate.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output.")
 
     p_hash = sub.add_parser("hash-slice", help="Compute deterministic LF-normalized SHA-256 of a 1-based line slice.")
@@ -2774,9 +3602,33 @@ def _build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--repo", type=Path, required=True, help="Target repository directory.")
     p_apply.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
     p_apply.add_argument("--out-dir", type=Path, default=None, help="Optional repo-relative output directory.")
+    p_apply.add_argument("--source-file", type=str, default=None, help="Explicit repo-relative source prompt file path.")
+    p_apply.add_argument("--no-source", "--pure-spec", action="store_true", default=False, dest="no_source", help="Register rule in sourceless pure-spec mode (skips clause-evaporation check).")
+    p_apply.add_argument("--receipt-out", type=Path, default=None, help="Optional output path to write bound gate_receipt JSON.")
     p_apply.add_argument("--dry-run", action="store_true", default=False, help="Preview plan without writing files.")
     p_apply.add_argument("--min-mutation-score", type=float, default=0.80, help="Minimum AST mutation kill score (default: 0.80).")
     p_apply.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output.")
+
+    p_prom = sub.add_parser("promote", help="Explicitly promote a gated rule from pending to verified (requires TTY, unlock envelope, or read-only CI token).")
+    p_prom.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
+    p_prom.add_argument("--rule-id", type=str, required=True, help="Rule identifier to promote.")
+    p_prom.add_argument("--gate-receipt", type=Path, required=True, help="Path to bound gate_receipt JSON.")
+    p_prom.add_argument("--repo", type=Path, default=None, help="Optional repository directory for live validator verification.")
+    p_prom.add_argument("--unlock-envelope", type=Path, default=None, help="Optional signed G6 unlock envelope path.")
+    p_prom.add_argument("--approval-token-file", type=Path, default=None, help="Optional read-only CI approval token file bound to ir_sha256.")
+    p_prom.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output.")
+
+    p_dem = sub.add_parser("demote", help="Explicitly demote a verified rule back to pending (requires operator auth).")
+    p_dem.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
+    p_dem.add_argument("--rule-id", type=str, required=True, help="Rule identifier to demote.")
+    p_dem.add_argument("--unlock-envelope", type=Path, default=None, help="Optional signed G6 unlock envelope path.")
+    p_dem.add_argument("--approval-token-file", type=Path, default=None, help="Optional read-only CI approval token file bound to ir_sha256.")
+    p_dem.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output.")
+
+    p_show = sub.add_parser("show", help="Inspect one rule's origin, status, canonical IR, hashes, and enforcement scope.")
+    p_show.add_argument("rule_id", type=str, help="Rule identifier to inspect.")
+    p_show.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
+    p_show.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output.")
 
     return parser
 
@@ -2889,6 +3741,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             out_dir=args.out_dir,
             dry_run=args.dry_run,
             min_mutation_score=args.min_mutation_score,
+            source_file=args.source_file,
+            no_source=args.no_source,
+            receipt_out=args.receipt_out,
         )
         if args.as_json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -2900,6 +3755,54 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             else:
                 print(f"error ({res.get('stage')}): {res.get('error')} (rolled_back={res.get('rolled_back')})", file=sys.stderr)
+        return 0 if res["ok"] else 1
+
+    if args.action == "promote":
+        res = promote_rule(
+            args.ledger,
+            args.rule_id,
+            gate_receipt_path=args.gate_receipt,
+            repo_dir=args.repo,
+            unlock_envelope_path=args.unlock_envelope,
+            approval_token_file=args.approval_token_file,
+        )
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if res["ok"]:
+                print(f"Promoted {res['rule_id']} -> verified (by={res['promoted_by']}, ir={res['ir_sha256'][:12]})")
+            else:
+                print(f"error: {res.get('error')}", file=sys.stderr)
+        return 0 if res["ok"] else 1
+
+    if args.action == "demote":
+        res = demote_rule(
+            args.ledger,
+            args.rule_id,
+            unlock_envelope_path=args.unlock_envelope,
+            approval_token_file=args.approval_token_file,
+        )
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if res["ok"]:
+                print(f"Demoted {res['rule_id']} -> pending (by={res['demoted_by']})")
+            else:
+                print(f"error: {res.get('error')}", file=sys.stderr)
+        return 0 if res["ok"] else 1
+
+    if args.action == "show":
+        res = show_rule(args.ledger, args.rule_id)
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if res["ok"]:
+                print(
+                    f"{res['rule_id']} [{res['status']}] kind={res['kind']} origin={res['origin']} "
+                    f"scope={res['enforcement_scope']} ir={str(res.get('ir_sha256') or '')[:12]}"
+                )
+            else:
+                print(f"error: {res.get('error')}", file=sys.stderr)
         return 0 if res["ok"] else 1
 
     if args.action == "report":
@@ -2946,6 +3849,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         runner_adapter=runner,
         run_mutation=not args.skip_mutation,
         min_mutation_score=args.min_mutation_score,
+        receipt_out=args.receipt_out,
     )
     if args.as_json:
         print(json.dumps(res, ensure_ascii=False, indent=2))

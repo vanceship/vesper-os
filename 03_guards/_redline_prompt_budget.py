@@ -45,10 +45,13 @@ _SKIP_WALK_DIRS: frozenset[str] = frozenset(
     {".git", "__pycache__", ".vesper_worktrees", ".vesper_journal", "node_modules", ".venv", "venv"}
 )
 _MAX_CLOSURE_FILES = 256
+_MAX_GLOBAL_CLOSURE_FILES = 256
+_MAX_WORKSPACE_CLOSURE_FILES = 256
 _MAX_CLOSURE_FILE_BYTES = 4 * 1024 * 1024
 _MAX_LEDGER_BYTES = 2 * 1024 * 1024
 _MAX_BOUNCE_STATE_BYTES = 1 * 1024 * 1024
 _MAX_SCAN_ENTRIES = 5000
+# S-R2-4: Enforced uniformly in both forward-index construction and closure BFS traversal.
 _MAX_FORWARD_INDEX_DEPTH = 3
 _FORWARD_INDEX_SCHEMA_VERSION = "1.1"
 
@@ -281,7 +284,9 @@ def _resolve_dual_domain_target(
     norm_low = norm_abs.lower()
     preal_low = parent_real_abs.lower()
 
-    # 1. Global absolute/home budget keys take precedence across ANY cwd (never folded to relative)
+    # 1. Global absolute/home budget keys take precedence across ANY cwd (never folded to relative).
+    # S-R2-2: Single-declared 1-hop global symlinks already register both the symlink path and its
+    # 1-hop regular target in global_prompt_budget_aliases; never follow workspace-relative symlinks!
     global_aliases: Mapping[str, str] = custom_policy.get("global_prompt_budget_aliases") or {}
     global_display: Mapping[str, str] = custom_policy.get("global_prompt_budget_display") or {}
     matched_global_key = global_aliases.get(preal_low) or global_aliases.get(norm_low)
@@ -300,7 +305,14 @@ def _resolve_dual_domain_target(
     for gpat in global_closure_files:
         if not any(ch in gpat for ch in "*?["):
             g_norm, g_preal = _normalize_parent_real_abs(gpat)
-            if preal_low == g_preal.lower() or norm_low == g_norm.lower():
+            g_match = preal_low == g_preal.lower() or norm_low == g_norm.lower()
+            if not g_match and os.path.islink(g_preal):
+                _, _g_err, g_hop = _read_global_file_controlled_1hop(Path(g_preal))
+                if _g_err is None and g_hop is not None:
+                    g_hop_low = g_hop.as_posix().lower()
+                    if preal_low == g_hop_low or norm_low == g_hop_low:
+                        g_match = True
+            if g_match:
                 return _ResolvedTarget(
                     abs_path=Path(parent_real_abs),
                     display=g_norm,
@@ -1271,21 +1283,28 @@ def _load_or_build_forward_index(
             if valid:
                 return set(str(x) for x in c_members), roots
 
-    # Cache miss or stale: BFS forward traversal from known roots (max depth 3, cycle-safe)
+    # Cache miss or stale: BFS forward traversal from known roots (max depth _MAX_FORWARD_INDEX_DEPTH, cycle-safe)
+    # S-R2-1: Independent 256-entry caps per domain (global vs workspace) rather than one shared pool.
     members: Set[str] = set()
-    visited: Set[str] = set()
+    visited_global: Set[str] = set()
+    visited_workspace: Set[str] = set()
     node_stats: Dict[str, List[int]] = {}
     missing_abs: List[str] = []
     queue: List[Tuple[str, str, Path, Path, bool, bool, int]] = [
         (r.key, r.display, r.abs_path, r.domain_root, r.is_global, r.allow_1hop, 0) for r in roots
     ]
 
-    while queue and len(visited) < _MAX_CLOSURE_FILES:
+    while queue and (
+        len(visited_global) < _MAX_GLOBAL_CLOSURE_FILES
+        or len(visited_workspace) < _MAX_WORKSPACE_CLOSURE_FILES
+    ):
         key, disp, abs_p, dom_root, is_glob, allow_1hop, depth = queue.pop(0)
-        members.add(key)
-        if key in visited:
+        dom_visited = visited_global if is_glob else visited_workspace
+        dom_cap = _MAX_GLOBAL_CLOSURE_FILES if is_glob else _MAX_WORKSPACE_CLOSURE_FILES
+        if key in dom_visited or len(dom_visited) >= dom_cap:
             continue
-        visited.add(key)
+        members.add(key)
+        dom_visited.add(key)
 
         raw_bytes, err, resolved_p = _read_closure_node_bytes(abs_p, dom_root, allow_1hop=allow_1hop)
         if err == "MISSING":
@@ -1315,7 +1334,7 @@ def _load_or_build_forward_index(
                 continue
             c_key, c_disp, c_abs, c_dom = child
             members.add(c_key)
-            if c_key not in visited:
+            if c_key not in dom_visited:
                 queue.append((c_key, c_disp, c_abs, c_dom, is_glob, False, depth + 1))
 
     _write_cached_forward_index(
@@ -1382,16 +1401,24 @@ def _compute_closure_bytes(
         return disk_cache[ck]
 
     def _traverse(override_key: Optional[str], override_bytes: Optional[bytes], override_active: bool) -> Tuple[int, str, Set[str]]:
-        queue: List[Tuple[str, str, Path, Path, bool, bool]] = [
-            (r.key, r.display, r.abs_path, r.domain_root, r.is_global, r.allow_1hop) for r in base_roots
+        # S-R2-1: Independent 256-entry caps per domain (global vs workspace).
+        # S-R2-4: Enforce _MAX_FORWARD_INDEX_DEPTH consistently with forward-index construction.
+        queue: List[Tuple[str, str, Path, Path, bool, bool, int]] = [
+            (r.key, r.display, r.abs_path, r.domain_root, r.is_global, r.allow_1hop, 0) for r in base_roots
         ]
-        visited: Set[str] = set()
+        visited_global: Set[str] = set()
+        visited_workspace: Set[str] = set()
         missing: Set[str] = set()
         unique_sha_sizes: Dict[str, int] = {}
 
-        while queue and len(visited) < _MAX_CLOSURE_FILES:
-            key, disp, abs_p, dom_root, is_glob, allow_1hop = queue.pop(0)
-            if key in visited or key in missing:
+        while queue and (
+            len(visited_global) < _MAX_GLOBAL_CLOSURE_FILES
+            or len(visited_workspace) < _MAX_WORKSPACE_CLOSURE_FILES
+        ):
+            key, disp, abs_p, dom_root, is_glob, allow_1hop, depth = queue.pop(0)
+            dom_visited = visited_global if is_glob else visited_workspace
+            dom_cap = _MAX_GLOBAL_CLOSURE_FILES if is_glob else _MAX_WORKSPACE_CLOSURE_FILES
+            if key in dom_visited or key in missing or len(dom_visited) >= dom_cap:
                 continue
 
             raw_bytes: Optional[bytes] = None
@@ -1417,10 +1444,13 @@ def _compute_closure_bytes(
                 if rp is not None:
                     resolved_p = rp
 
-            visited.add(key)
+            dom_visited.add(key)
             digest = hashlib.sha256(raw_bytes).hexdigest()
             if digest not in unique_sha_sizes:
                 unique_sha_sizes[digest] = len(raw_bytes)
+
+            if depth >= _MAX_FORWARD_INDEX_DEPTH:
+                continue
 
             try:
                 text = raw_bytes.decode("utf-8")
@@ -1434,14 +1464,14 @@ def _compute_closure_bytes(
                 if child is None:
                     continue
                 c_key, c_disp, c_abs, c_dom = child
-                if c_key not in visited:
-                    queue.append((c_key, c_disp, c_abs, c_dom, is_glob, False))
+                if c_key not in dom_visited:
+                    queue.append((c_key, c_disp, c_abs, c_dom, is_glob, False, depth + 1))
 
         total_bytes = sum(unique_sha_sizes.values())
         graph_digest = hashlib.sha256(
             "|".join(sorted(unique_sha_sizes.keys())).encode("ascii")
         ).hexdigest()
-        return total_bytes, graph_digest, visited | missing
+        return total_bytes, graph_digest, visited_global | visited_workspace | missing
 
     t_key = target.key if target is not None else None
     old_total, old_digest, old_seen = _traverse(t_key, old_target_bytes, has_projected_edit)
@@ -1833,7 +1863,18 @@ def _slice_intact_in_text(projected_text: str, line_start: int, line_end: int, e
 
 
 def _rule_is_verified_on_disk(rule: Mapping[str, Any], cwd_real: Path) -> bool:
-    """True iff rule has status=='verified', existing validator matching SHA-256, and existing test_paths."""
+    """True iff clause-origin rule has status=='verified', existing validator matching SHA-256, and existing test_paths.
+
+    Pure-spec rules (`origin == 'pure_spec'` / `source_mode == 'pure_spec'` / `source_file is None`)
+    NEVER grant prompt-budget ratchet clause-evaporation exemption.
+    """
+    if (
+        rule.get("origin") == "pure_spec"
+        or rule.get("source_mode") == "pure_spec"
+        or rule.get("evaporation_check") == "skipped"
+        or rule.get("source_file") is None
+    ):
+        return False
     if rule.get("status") != "verified":
         return False
     val_rel = rule.get("validator_path")
@@ -1886,6 +1927,12 @@ def _check_rule_conservation(
     tracked_rules: List[Mapping[str, Any]] = []
     for rule in ledger.get("rules", ()):
         if not isinstance(rule, Mapping):
+            continue
+        if (
+            rule.get("origin") == "pure_spec"
+            or rule.get("source_mode") == "pure_spec"
+            or rule.get("evaporation_check") == "skipped"
+        ):
             continue
         sf = rule.get("source_file")
         if not isinstance(sf, str) or not sf.strip():

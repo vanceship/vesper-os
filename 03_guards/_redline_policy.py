@@ -122,16 +122,244 @@ def _norm_policy_forms(
     return an.lower(), ar.lower(), (rel.lower() if rel is not None else None)
 
 
+def _resolve_1hop_global_symlink_target(parent_real_abs: str) -> Optional[str]:
+    """S-R2-2: If `parent_real_abs` is a 1-hop symlink to a same-UID regular file, return its normalized target."""
+    try:
+        lst = os.lstat(parent_real_abs)
+    except OSError:
+        return None
+    if not stat.S_ISLNK(lst.st_mode):
+        return None
+    try:
+        link_raw = os.readlink(parent_real_abs)
+    except OSError:
+        return None
+    if os.path.isabs(link_raw):
+        hop1_str = os.path.normpath(link_raw)
+    else:
+        hop1_str = os.path.normpath(os.path.join(os.path.dirname(parent_real_abs), link_raw))
+    for alias_root in ("/tmp", "/var"):
+        if hop1_str == alias_root or hop1_str.startswith(alias_root + "/"):
+            real_alias = os.path.realpath(alias_root)
+            if real_alias != alias_root:
+                hop1_str = real_alias + hop1_str[len(alias_root) :]
+            break
+    try:
+        hop_st = os.lstat(hop1_str)
+    except OSError:
+        return None
+    if stat.S_ISLNK(hop_st.st_mode) or not stat.S_ISREG(hop_st.st_mode) or hop_st.st_uid != os.getuid():
+        return None
+    return hop1_str.replace("\\", "/")
+
+
+def _read_exact_file_nofollow(path: str, max_bytes: int = CUSTOM_POLICY_MAX_BYTES) -> Tuple[Optional[bytes], Optional[str]]:
+    """Open file once with O_RDONLY | O_NOFOLLOW, verify regular file, return exact bytes."""
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return None, "missing_or_unreadable"
+    if stat.S_ISLNK(lst.st_mode):
+        return None, "symlink_rejected"
+    if not stat.S_ISREG(lst.st_mode):
+        return None, "not_regular_file"
+    if lst.st_size > max_bytes:
+        return None, "file_too_large"
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, open_flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                return None, "not_regular_file"
+            if fst.st_size > max_bytes:
+                return None, "file_too_large"
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 8192)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return None, "file_too_large"
+                chunks.append(chunk)
+            return b"".join(chunks), None
+        finally:
+            os.close(fd)
+    except OSError:
+        return None, "read_error"
+
+
+def verify_defense_manifest(manifest_path: str) -> Optional[str]:
+    """Inline per-invocation SHA drift gate with lstat fast path (<0.2 ms) and O_NOFOLLOW fallback.
+
+    Returns `None` when clean, or fail-closed `[G6:DEFENSE_DRIFT] file=<path> fix=vesper activate`.
+    """
+    raw_bytes, err = _read_exact_file_nofollow(manifest_path, max_bytes=1024 * 1024)
+    if err is not None or raw_bytes is None:
+        return f"[G6:DEFENSE_DRIFT] file={manifest_path} fix=vesper activate"
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return f"[G6:DEFENSE_DRIFT] file={manifest_path} fix=vesper activate"
+    if not isinstance(doc, dict) or doc.get("schema_version") != "1.0" or not isinstance(doc.get("entries"), dict):
+        return f"[G6:DEFENSE_DRIFT] file={manifest_path} fix=vesper activate"
+
+    hashlib_mod = None
+    for entry_path, meta in doc["entries"].items():
+        if not isinstance(entry_path, str) or not isinstance(meta, dict):
+            return f"[G6:DEFENSE_DRIFT] file={manifest_path} fix=vesper activate"
+        expected_sha = meta.get("sha256")
+        if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+            return f"[G6:DEFENSE_DRIFT] file={entry_path} fix=vesper activate"
+        try:
+            st = os.lstat(entry_path)
+        except OSError:
+            return f"[G6:DEFENSE_DRIFT] file={entry_path} fix=vesper activate"
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return f"[G6:DEFENSE_DRIFT] file={entry_path} fix=vesper activate"
+
+        # Fast path: compare full lstat identity tuple (dev, ino, size, mtime_ns, ctime_ns)
+        if (
+            st.st_dev == meta.get("dev")
+            and st.st_ino == meta.get("ino")
+            and st.st_size == meta.get("size")
+            and st.st_mtime_ns == meta.get("mtime_ns")
+            and st.st_ctime_ns == meta.get("ctime_ns")
+        ):
+            continue
+
+        # Any stat field changed (including ctime_ns / ino / mtime_ns): re-read via O_NOFOLLOW & hash exact buffer
+        buf, r_err = _read_exact_file_nofollow(entry_path, max_bytes=2 * 1024 * 1024)
+        if r_err is not None or buf is None:
+            return f"[G6:DEFENSE_DRIFT] file={entry_path} fix=vesper activate"
+        if hashlib_mod is None:
+            import hashlib as hashlib_mod
+        if hashlib_mod.sha256(buf).hexdigest() != expected_sha.lower():
+            return f"[G6:DEFENSE_DRIFT] file={entry_path} fix=vesper activate"
+
+    return None
+
+
+def inspect_redlines_config(
+    *,
+    repo_root: Optional[str] = None,
+    cwd: Optional[str] = None,
+    explicit_path: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """S-R2-3: Distinguish absent optional `redlines.json` from dangling symlink / corrupt config."""
+    eff_env = os.environ if env is None else env
+    cand: Optional[str] = None
+    is_optional = True
+    if explicit_path and str(explicit_path).strip():
+        cand = os.path.normpath(os.path.expanduser(str(explicit_path).strip()))
+        is_optional = False
+    elif eff_env.get("VESPER_REDLINES_FILE", "").strip():
+        cand = os.path.normpath(os.path.expanduser(eff_env["VESPER_REDLINES_FILE"].strip()))
+        is_optional = False
+    elif cwd:
+        ws_cand = os.path.join(cwd, ".vesper", "redlines.json")
+        if os.path.lexists(ws_cand):
+            cand = os.path.normpath(ws_cand)
+            is_optional = True
+
+    if cand is None:
+        return {
+            "ok": True,
+            "status": "absent",
+            "path": None,
+            "optional": True,
+            "detail": "Optional redlines.json not configured",
+        }
+
+    if not os.path.lexists(cand):
+        if is_optional:
+            return {
+                "ok": True,
+                "status": "absent",
+                "path": cand,
+                "optional": True,
+                "detail": "Optional redlines.json not present",
+            }
+        return {
+            "ok": False,
+            "status": "missing",
+            "path": cand,
+            "optional": False,
+            "detail": f"Configured redlines.json is missing: {cand}",
+        }
+
+    if os.path.islink(cand):
+        if not os.path.exists(cand):
+            return {
+                "ok": False,
+                "status": "dangling_symlink",
+                "path": cand,
+                "optional": is_optional,
+                "detail": f"Dangling symlink at redlines.json: {cand}",
+            }
+        return {
+            "ok": False,
+            "status": "symlink_rejected",
+            "path": cand,
+            "optional": is_optional,
+            "detail": f"Symlink redlines.json rejected: {cand}",
+        }
+
+    buf, r_err = _read_exact_file_nofollow(cand, max_bytes=1024 * 1024)
+    if r_err is not None or buf is None:
+        return {
+            "ok": False,
+            "status": "corrupt",
+            "path": cand,
+            "optional": is_optional,
+            "detail": f"Unreadable redlines.json ({r_err}): {cand}",
+        }
+    try:
+        parsed = json.loads(buf.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {
+            "ok": False,
+            "status": "corrupt",
+            "path": cand,
+            "optional": is_optional,
+            "detail": f"Invalid JSON in redlines.json: {exc}",
+        }
+    if not isinstance(parsed, dict):
+        return {
+            "ok": False,
+            "status": "corrupt",
+            "path": cand,
+            "optional": is_optional,
+            "detail": "redlines.json root must be a JSON object",
+        }
+    return {
+        "ok": True,
+        "status": "ok",
+        "path": cand,
+        "optional": is_optional,
+        "detail": "ok",
+    }
+
+
 def _read_and_validate_policy_file(
     cand_path: str,
     raw_label: str,
+    *,
+    expected_sha256: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[bytes], Optional[str]]:
-    """Read and strictly validate one protected_paths policy file (fail-closed)."""
+    """Read and strictly validate one protected_paths policy file (fail-closed, zero TOCTOU)."""
     try:
         lst = os.lstat(cand_path)
     except OSError:
+        if expected_sha256:
+            return None, None, f"[G6:DEFENSE_DRIFT] file={cand_path} fix=vesper activate"
         return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file is missing or unreadable: {raw_label!r}."
     if stat.S_ISLNK(lst.st_mode):
+        if expected_sha256:
+            return None, None, f"[G6:DEFENSE_DRIFT] file={cand_path} fix=vesper activate"
         return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file must not be a symlink: {raw_label!r}."
     if not stat.S_ISREG(lst.st_mode):
         return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file must be a regular file: {raw_label!r}."
@@ -160,8 +388,16 @@ def _read_and_validate_policy_file(
             raw_bytes = b"".join(chunks)
         finally:
             os.close(fd)
+        # Zero-TOCTOU inline SHA-256 verification on the EXACT buffer read from the single O_NOFOLLOW fd
+        if expected_sha256:
+            import hashlib
+
+            if hashlib.sha256(raw_bytes).hexdigest() != expected_sha256.strip().lower():
+                return None, None, f"[G6:DEFENSE_DRIFT] file={cand_path} fix=vesper activate"
         data = json.loads(raw_bytes.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        if expected_sha256:
+            return None, None, f"[G6:DEFENSE_DRIFT] file={cand_path} fix=vesper activate"
         return None, None, f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy file is unreadable or invalid JSON: {raw_label!r}."
 
     if not isinstance(data, dict):
@@ -305,13 +541,29 @@ def load_custom_protected_policy(
         if os.path.lexists(auto_cand):
             candidates.append(auto_cand)
 
-    if not candidates:
+    # Inline SHA drift gate for explicit defense manifest (zero TOCTOU), even when no policy file is configured.
+    env_manifest = os.environ.get("VESPER_DEFENSE_MANIFEST", "").strip()
+    if env_manifest:
+        drift_err = verify_defense_manifest(os.path.expanduser(env_manifest))
+        if drift_err is not None:
+            return None, drift_err
+
+    has_auto_g6_context = bool(
+        env_manifest
+        or os.environ.get("VESPER_RULE_LEDGER_PATH", "").strip()
+        or os.environ.get("VESPER_ACTIVATION_STATE_FILE", "").strip()
+        or (cwd and os.path.lexists(os.path.join(cwd, ".vesper", "rule_ledger.json")))
+    )
+    if not candidates and not has_auto_g6_context:
         return None, None
+
+    pinned_policy_sha = os.environ.get("VESPER_POLICY_SHA256", "").strip().lower() or None
 
     cwd_norm_fwd = os.path.normpath(os.path.abspath(cwd)).replace("\\", "/") if cwd else None
     cwd_real_fwd = os.path.realpath(cwd).replace("\\", "/") if cwd else None
 
     self_paths: set[str] = set()
+    self_dirs: set[str] = set()
     exact_paths: set[str] = set()
     basenames: set[str] = set()
     dir_segments: set[str] = set()
@@ -333,6 +585,11 @@ def load_custom_protected_policy(
     prompt_bounce_state_path: Optional[str] = None
     seen_files: set[str] = set()
 
+    env_pol_resolved: Optional[str] = None
+    if env_pol.strip():
+        ep = os.path.expanduser(env_pol.strip())
+        env_pol_resolved = os.path.normpath(os.path.join(cwd_norm_fwd, ep)) if (not os.path.isabs(ep) and cwd_norm_fwd) else os.path.normpath(ep)
+
     for raw_cand in candidates:
         cand_exp = os.path.expanduser(raw_cand)
         if not os.path.isabs(cand_exp) and cwd_norm_fwd is not None:
@@ -345,7 +602,8 @@ def load_custom_protected_policy(
             continue
         seen_files.add(cand_path)
 
-        data, _raw_bytes, err = _read_and_validate_policy_file(cand_path, raw_cand)
+        exp_sha_for_file = pinned_policy_sha if (pinned_policy_sha and (env_pol_resolved is None or cand_path == env_pol_resolved)) else None
+        data, _raw_bytes, err = _read_and_validate_policy_file(cand_path, raw_cand, expected_sha256=exp_sha_for_file)
         if err is not None or data is None:
             return None, err or f"[G6:PROTECTED_PATHS_POLICY_INVALID] Policy validation failed: {raw_cand!r}."
 
@@ -360,6 +618,10 @@ def load_custom_protected_policy(
                         global_prompt_budgets[canon_low] = pb_v
                     global_prompt_budget_aliases[norm_abs.lower()] = canon_low
                     global_prompt_budget_aliases[canon_low] = canon_low
+                    # S-R2-2: Register 1-hop symlink target alias so single-declared symlink root works seamlessly
+                    hop1_target = _resolve_1hop_global_symlink_target(parent_real_abs)
+                    if hop1_target:
+                        global_prompt_budget_aliases[hop1_target.lower()] = canon_low
                     global_prompt_budget_display.setdefault(canon_low, norm_abs)
                 else:
                     norm_k = pb_k.strip().replace("\\", "/")
@@ -496,11 +758,108 @@ def load_custom_protected_policy(
                     if form is not None:
                         self_paths.add(form)
 
+    # Auto-G6 defense set registration (policy, optional redlines.json, XDG bounce/,
+    # rule_ledger.json + validators/ + gate_receipts/, activation/manifest/harden state,
+    # managed shims dir & scripts, and discovered managed host hook configs).
+    def _add_self_file(p_str: Optional[str]) -> None:
+        if not p_str or not str(p_str).strip():
+            return
+        for form in _norm_policy_forms(str(p_str), cwd_norm_fwd, cwd_real_fwd):
+            if form is not None:
+                self_paths.add(form)
+
+    def _add_self_dir(d_str: Optional[str]) -> None:
+        if not d_str or not str(d_str).strip():
+            return
+        for form in _norm_policy_forms(str(d_str), cwd_norm_fwd, cwd_real_fwd):
+            if form is not None:
+                clean_d = form.rstrip("/")
+                if clean_d:
+                    self_paths.add(clean_d)
+                    self_dirs.add(clean_d)
+
+    xdg_vesper_dir = os.path.normpath(os.path.join(_xdg_state_home(), "vesper"))
+    _add_self_dir(os.path.join(xdg_vesper_dir, "bounce"))
+    _add_self_file(os.path.join(xdg_vesper_dir, "activation.json"))
+    _add_self_file(os.path.join(xdg_vesper_dir, "activation.pointer.json"))
+    _add_self_file(os.path.join(xdg_vesper_dir, "defense_manifest.json"))
+    _add_self_file(os.path.join(xdg_vesper_dir, "harden_state.json"))
+    if env_manifest:
+        _add_self_file(os.path.expanduser(env_manifest))
+
+    env_redlines = os.environ.get("VESPER_REDLINES_FILE", "").strip()
+    if env_redlines:
+        _add_self_file(env_redlines)
+    if cwd_norm_fwd is not None:
+        _add_self_file(os.path.join(cwd_norm_fwd, ".vesper", "redlines.json"))
+
+    eff_ledger_for_g6 = rule_ledger_path or os.environ.get("VESPER_RULE_LEDGER_PATH", "").strip() or None
+    if eff_ledger_for_g6 is None and cwd_norm_fwd is not None:
+        auto_rl = os.path.join(cwd_norm_fwd, ".vesper", "rule_ledger.json")
+        if os.path.lexists(auto_rl):
+            eff_ledger_for_g6 = auto_rl
+    if eff_ledger_for_g6:
+        _add_self_file(eff_ledger_for_g6)
+        rl_abs = os.path.expanduser(eff_ledger_for_g6)
+        if not os.path.isabs(rl_abs) and cwd_norm_fwd is not None:
+            rl_abs = os.path.normpath(os.path.join(cwd_norm_fwd, rl_abs))
+        rl_parent = os.path.dirname(rl_abs)
+        _add_self_file(os.path.join(rl_parent, "compiled_rules.json"))
+        _add_self_dir(os.path.join(rl_parent, "gate_receipts"))
+        if cwd_norm_fwd is not None:
+            _add_self_dir(os.path.join(cwd_norm_fwd, "validators"))
+            _add_self_dir(os.path.join(cwd_norm_fwd, "gate_receipts"))
+
+    # Inspect active activation state (read-only) to auto-protect managed shims, manifest & host hook configs
+    act_state_candidates: list[str] = []
+    env_act_state = os.environ.get("VESPER_ACTIVATION_STATE_FILE", "").strip()
+    if env_act_state:
+        act_state_candidates.append(os.path.normpath(os.path.expanduser(env_act_state)))
+    ptr_path = os.path.join(xdg_vesper_dir, "activation.pointer.json")
+    if os.path.isfile(ptr_path) and not os.path.islink(ptr_path):
+        try:
+            with open(ptr_path, "r", encoding="utf-8") as fh:
+                ptr_doc = json.load(fh)
+            if isinstance(ptr_doc, dict) and isinstance(ptr_doc.get("redirect"), str) and ptr_doc["redirect"].strip():
+                act_state_candidates.append(os.path.normpath(os.path.expanduser(ptr_doc["redirect"].strip())))
+        except (OSError, json.JSONDecodeError):
+            pass
+    act_state_candidates.append(os.path.join(xdg_vesper_dir, "activation.json"))
+
+    for act_cand in act_state_candidates:
+        if not act_cand or os.path.islink(act_cand) or not os.path.isfile(act_cand):
+            continue
+        _add_self_file(act_cand)
+        _add_self_file(os.path.join(os.path.dirname(act_cand), "defense_manifest.json"))
+        _add_self_file(os.path.join(os.path.dirname(act_cand), "harden_state.json"))
+        try:
+            with open(act_cand, "r", encoding="utf-8") as fh:
+                act_doc = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            break
+        if isinstance(act_doc, dict):
+            if isinstance(act_doc.get("bin_dir"), str) and act_doc["bin_dir"].strip():
+                _add_self_dir(act_doc["bin_dir"].strip())
+            if isinstance(act_doc.get("defense_manifest_path"), str) and act_doc["defense_manifest_path"].strip():
+                _add_self_file(act_doc["defense_manifest_path"].strip())
+            shims_rec = act_doc.get("shims")
+            if isinstance(shims_rec, dict):
+                for s_info in shims_rec.values():
+                    if isinstance(s_info, dict) and isinstance(s_info.get("path"), str):
+                        _add_self_file(s_info["path"])
+            hooks_rec = act_doc.get("hooks_detected")
+            if isinstance(hooks_rec, list):
+                for h_item in hooks_rec:
+                    if isinstance(h_item, dict) and isinstance(h_item.get("path"), str):
+                        _add_self_file(h_item["path"])
+        break
+
     return {
         "cwd_norm_fwd": cwd_norm_fwd,
         "cwd_real_fwd": cwd_real_fwd,
         "policy_files": tuple(sorted(seen_files)),
         "self_paths": frozenset(self_paths),
+        "self_dirs": frozenset(self_dirs),
         "exact_paths": frozenset(exact_paths),
         "basenames": frozenset(basenames),
         "dir_segments": frozenset(dir_segments),
@@ -600,6 +959,7 @@ def make_protected_path_matcher(
     cwd_norm_fwd = custom_policy["cwd_norm_fwd"]
     cwd_real_fwd = custom_policy["cwd_real_fwd"]
     self_paths = custom_policy["self_paths"]
+    self_dirs = custom_policy.get("self_dirs") or frozenset()
     exact_paths = custom_policy["exact_paths"]
     basenames = custom_policy["basenames"]
     dir_segments = custom_policy["dir_segments"]
@@ -614,6 +974,13 @@ def make_protected_path_matcher(
         an, ar, rel = _norm_policy_forms(cleaned, cwd_norm_fwd, cwd_real_fwd)
         if an in self_paths or ar in self_paths or (rel is not None and rel in self_paths):
             return True
+        if self_dirs:
+            for cand in (an, ar, rel):
+                if cand is None:
+                    continue
+                for sd in self_dirs:
+                    if cand == sd or cand.startswith(sd + "/"):
+                        return True
         if exact_paths:
             for cand in (an, ar, rel):
                 if cand is None:

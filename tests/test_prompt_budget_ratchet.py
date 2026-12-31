@@ -281,6 +281,7 @@ class TestPromptBudgetRatchet(unittest.TestCase):
         val_sha = rc.compute_file_sha256(val_file)
 
         ledger_path = self.ws / ".vesper" / "rule_ledger.json"
+        env_ir = {"schema_version": "1.0", "kind": "forbid_path", "params": {"paths": [".env"]}}
         ledger_doc = {
             "schema_version": "1.0",
             "rules": [
@@ -292,6 +293,8 @@ class TestPromptBudgetRatchet(unittest.TestCase):
                     "line_end": 2,
                     "source_sha256": r1_sha,
                     "codifiable": True,
+                    "ir": env_ir,
+                    "ir_sha256": rc.compute_ir_sha256(env_ir),
                     "validator_path": "validators/check_env.py",
                     "validator_sha256": val_sha,
                     "test_paths": ["tests/test_check_env.py"],

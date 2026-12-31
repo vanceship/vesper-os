@@ -560,9 +560,13 @@ def analyze_shell_segment_semantics(
         "g2_outbound": False,
         "g3_reason": None,
         "g3_confirm_reason": None,
+        "g6_deny_reason": None,
         "g6_targets": [],
         "g6_delete_targets": [],
         "g6_write_targets": [],
+        "all_write_targets": [],
+        "all_delete_targets": [],
+        "dir_prefix_targets": [],
         "guarded_scripts": [],
         "unverified_pipe_reason": None,
     }
@@ -574,6 +578,7 @@ def analyze_shell_segment_semantics(
     argv = strip_shell_wrappers(clean_argv)
 
     for rt in out_targets:
+        result["all_write_targets"].append(rt)
         if is_secret_path(rt):
             result["g1_reason"] = "[G1:SECRET_ACCESS_BLOCKED] Shell redirection touches restricted secret path."
             return result
@@ -665,6 +670,7 @@ def analyze_shell_segment_semantics(
         else:
             target_iter = [tok for tok in argv[1:] if not tok.startswith("-")]
         for tok in target_iter:
+            result["all_delete_targets"].append(tok)
             if is_critical_root(tok):
                 result["g3_reason"] = (
                     f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Removing critical root path {tok!r} is blocked."
@@ -729,17 +735,35 @@ def analyze_shell_segment_semantics(
             result["g3_reason"] = f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] `git stash {sub_args[0]}` is blocked."
             return result
 
-    elif exe in ("tee", "cp", "mv", "truncate", "install", "ln", "sed"):
-        is_sed_inplace = exe == "sed" and any(
-            t == "--in-place"
-            or t.startswith("--in-place=")
-            or (t.startswith("-") and not t.startswith("--") and "i" in t[1:])
-            for t in argv[1:]
-        )
-        if exe != "sed" or is_sed_inplace:
-            for tok in argv[1:]:
-                if tok.startswith("-"):
-                    continue
+    elif exe in (
+        "mv",
+        "cp",
+        "dd",
+        "truncate",
+        "sed",
+        "tee",
+        "ln",
+        "install",
+        "rsync",
+        "patch",
+        "tar",
+        "unzip",
+        "chmod",
+    ):
+        extract_wt = callbacks.get("extract_write_targets")
+        if extract_wt is not None:
+            wt_info = extract_wt(argv, is_protected_fn=is_protected_path)
+            if wt_info.get("archive_violations"):
+                result["g3_reason"] = (
+                    "[G3:ARCHIVE_TRAVERSAL_BLOCKED] Unsafe archive extraction (Zip-Slip/symlink traversal): "
+                    + "; ".join(wt_info["archive_violations"])
+                )
+                return result
+            if wt_info.get("deny_reason"):
+                result["g6_deny_reason"] = wt_info["deny_reason"]
+                return result
+            for tok in wt_info.get("write_targets") or ():
+                result["all_write_targets"].append(tok)
                 if is_critical_root(tok):
                     result["g3_reason"] = (
                         f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Mutating critical root path {tok!r} is blocked."
@@ -748,6 +772,44 @@ def analyze_shell_segment_semantics(
                 if is_protected_path(tok):
                     result["g6_targets"].append(tok)
                     result["g6_write_targets"].append(tok)
+            for tok in wt_info.get("delete_targets") or ():
+                result["all_delete_targets"].append(tok)
+                if is_critical_root(tok):
+                    result["g3_reason"] = (
+                        f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Removing critical root path {tok!r} is blocked."
+                    )
+                    return result
+                if is_protected_path(tok):
+                    result["g6_targets"].append(tok)
+                    result["g6_delete_targets"].append(tok)
+            dir_targets = wt_info.get("dir_prefix_targets") or ()
+            if dir_targets:
+                result["dir_prefix_targets"].extend(dir_targets)
+                find_dir_hits = callbacks.get("find_dir_prefix_protected_hits")
+                if find_dir_hits is not None:
+                    for d_hit in find_dir_hits(dir_targets):
+                        result["g6_targets"].append(d_hit)
+                        result["g6_write_targets"].append(d_hit)
+        else:
+            is_sed_inplace = exe == "sed" and any(
+                t == "--in-place"
+                or t.startswith("--in-place=")
+                or (t.startswith("-") and not t.startswith("--") and "i" in t[1:])
+                for t in argv[1:]
+            )
+            if exe in ("tee", "cp", "mv", "truncate", "install", "ln", "sed") and (exe != "sed" or is_sed_inplace):
+                for tok in argv[1:]:
+                    if tok.startswith("-"):
+                        continue
+                    result["all_write_targets"].append(tok)
+                    if is_critical_root(tok):
+                        result["g3_reason"] = (
+                            f"[G3:DESTRUCTIVE_MUTATION_BLOCKED] Mutating critical root path {tok!r} is blocked."
+                        )
+                        return result
+                    if is_protected_path(tok):
+                        result["g6_targets"].append(tok)
+                        result["g6_write_targets"].append(tok)
 
     elif exe.startswith("python") and PYTHON_BIN_RE.match(exe):
         py_code = extract_python_inline_code(argv)
@@ -2242,7 +2304,12 @@ def _merge_findings(dst: Dict[str, Any], src: Mapping[str, Any]) -> None:
         dst["unverified_pipe_reason"] = src["unverified_pipe_reason"]
     dst["g6_targets"].extend(src.get("g6_targets", []))
     dst["g6_delete_targets"].extend(src.get("g6_delete_targets", []))
+    if src.get("g6_deny_reason") and not dst.get("g6_deny_reason"):
+        dst["g6_deny_reason"] = src["g6_deny_reason"]
     dst["g6_write_targets"].extend(src.get("g6_write_targets", []))
+    dst.setdefault("all_write_targets", []).extend(src.get("all_write_targets", []))
+    dst.setdefault("all_delete_targets", []).extend(src.get("all_delete_targets", []))
+    dst.setdefault("dir_prefix_targets", []).extend(src.get("dir_prefix_targets", []))
     dst.setdefault("guarded_scripts", []).extend(src.get("guarded_scripts", []))
 
 
@@ -2258,9 +2325,13 @@ def analyze_shell_command(
         "g2_outbound": False,
         "g3_reason": None,
         "g3_confirm_reason": None,
+        "g6_deny_reason": None,
         "g6_targets": [],
         "g6_delete_targets": [],
         "g6_write_targets": [],
+        "all_write_targets": [],
+        "all_delete_targets": [],
+        "dir_prefix_targets": [],
         "guarded_scripts": [],
         "unverified_pipe_reason": None,
     }

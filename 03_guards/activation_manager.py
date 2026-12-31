@@ -35,7 +35,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 ACTIVATION_SCHEMA_VERSION = "1.0"
 POINTER_SCHEMA_VERSION = "1.0"
-VESPER_VERSION = "1.9.0"
+DEFENSE_MANIFEST_SCHEMA_VERSION = "1.0"
+VESPER_VERSION = "2.0.0"
 DEFAULT_ACTIVATION_COMMANDS: Tuple[str, ...] = ("rm", "mv", "cp", "dd")
 PROFILE_MARKER_START = "# >>> vesper-activate v1 >>>"
 PROFILE_MARKER_END = "# <<< vesper-activate v1 <<<"
@@ -44,6 +45,135 @@ BOUNDARY_NOTE = (
     "they do not intercept absolute binary paths (e.g. /bin/rm) or in-process calls (e.g. os.remove())."
 )
 INACTIVE_WARNING = "WARN: guard installed but not active \u2014 run 'vesper activate'"
+
+
+def build_itemized_boundary_note(
+    *,
+    has_hooks: bool = False,
+    has_active_shims: bool = False,
+    shims_commands: Sequence[str] = (),
+    is_hardened: bool = False,
+) -> List[Dict[str, Any]]:
+    """Return structured itemized boundary report (>= 8 entries) with honest limits and concrete fix commands."""
+    wrapped_set = set(shims_commands)
+    full_write_preset = len(wrapped_set.intersection({"rm", "mv", "cp", "dd", "truncate", "sed", "tee", "ln", "install", "rsync", "patch", "tar", "unzip"})) >= 13
+    return [
+        {
+            "channel": "absolute_path_binaries (/bin/rm)",
+            "covered": bool(has_hooks),
+            "risk": "high",
+            "honest_limit": (
+                "Advisory L1 PATH shims intercept PATH-resolved command names only and never intercept "
+                "direct absolute paths like /bin/rm; native L2 PreToolUse hooks are required."
+            ),
+            "fix_cmd": "vesper install-hooks --client claude-code --output ~/.claude/settings.json",
+        },
+        {
+            "channel": "shell_redirects (> / >>)",
+            "covered": bool(has_hooks),
+            "risk": "high",
+            "honest_limit": (
+                "Shell redirection operators (> / >>) are handled by the shell before any command binary runs, "
+                "so advisory L1 PATH shims cannot see them without native L2 PreToolUse hooks."
+            ),
+            "fix_cmd": "vesper install-hooks --client generic --dry-run",
+        },
+        {
+            "channel": "direct_interpreter_writes (python3 -c / node -e)",
+            "covered": bool(has_hooks),
+            "risk": "high",
+            "honest_limit": (
+                "In-process interpreter calls (python3 -c, node -e, os.remove()) bypass PATH shims; "
+                "only native L2 hooks run static Python AST and inline-interpreter checks."
+            ),
+            "fix_cmd": "vesper install-hooks --client claude-code --dry-run",
+        },
+        {
+            "channel": "unwrapped_write_tools (vim / git checkout / reset / clean)",
+            "covered": bool(has_hooks and full_write_preset),
+            "risk": "medium",
+            "honest_limit": (
+                "Editors (vim/nano) and unwrapped git subcommands (git checkout/reset/clean) are not covered "
+                "by default 4-command shims; use the 13-command write preset plus native L2 hooks."
+            ),
+            "fix_cmd": "vesper activate --preset recommended --policy .vesper/protected_paths.json",
+        },
+        {
+            "channel": "host_hook_config_edits",
+            "covered": bool(has_hooks and is_hardened),
+            "risk": "high",
+            "honest_limit": (
+                "Agent edits to host hook configs (~/.claude/settings.json, hooks.json) are guarded by auto-G6 "
+                "self-protection only when hooks are active; add reversible OS file hardening for static defense files."
+            ),
+            "fix_cmd": "vesper harden --level immutable",
+        },
+        {
+            "channel": "path_reordering_and_env_i",
+            "covered": bool(has_hooks),
+            "risk": "medium",
+            "honest_limit": (
+                "A caller running `env -i` or prepending /bin ahead of the shim directory bypasses advisory L1 shims; "
+                "native L2 hooks remain enforced by the host client."
+            ),
+            "fix_cmd": "vesper audit --json",
+        },
+        {
+            "channel": "same_uid_uchg_chmod_reversal",
+            "covered": False,
+            "risk": "medium",
+            "honest_limit": (
+                "User-reversible chmod a-w and macOS chflags uchg can be reversed by the same UID without root "
+                "(schg is intentionally never used to prevent host lockouts); use Linux chattr +i or separate OS accounts for stronger isolation."
+            ),
+            "fix_cmd": "vesper harden --level immutable && vesper audit --json",
+        },
+        {
+            "channel": "non_daemon_audit_window_gaps",
+            "covered": False,
+            "risk": "low",
+            "honest_limit": (
+                "VesperOS intentionally runs zero background daemons; offline tampering between invocations is caught "
+                "on the next mutating/shim invocation via inline SHA drift checks or on-demand `vesper audit`."
+            ),
+            "fix_cmd": "vesper audit --json",
+        },
+    ]
+
+
+def _stat_manifest_entry(path: Path) -> Optional[Dict[str, Any]]:
+    """Build `{sha256, dev, ino, size, mtime_ns, ctime_ns}` for a regular non-symlink file."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    return {
+        "sha256": _file_sha256(path),
+        "dev": st.st_dev,
+        "ino": st.st_ino,
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "ctime_ns": st.st_ctime_ns,
+    }
+
+
+def build_defense_manifest(paths: Sequence[Path]) -> Dict[str, Any]:
+    """Build canonical defense_manifest.json dict covering static defense files (never bounce/)."""
+    entries: Dict[str, Dict[str, Any]] = {}
+    for p in paths:
+        if p is None:
+            continue
+        p_abs = p.expanduser().absolute()
+        meta = _stat_manifest_entry(p_abs)
+        if meta is not None:
+            entries[str(p_abs)] = meta
+    return {
+        "schema_version": DEFENSE_MANIFEST_SCHEMA_VERSION,
+        "generated_at": _utc_now_iso(),
+        "entries": entries,
+    }
 
 
 class PolicyValidationError(ValueError):
@@ -594,6 +724,8 @@ def activate(
     *,
     policy_path: Optional[Union[str, Path]] = None,
     commands: Optional[Sequence[str]] = None,
+    preset: Optional[str] = None,
+    rule_ledger_path: Optional[Union[str, Path]] = None,
     mode: str = "auto",
     bin_dir: Optional[Union[str, Path]] = None,
     state_file: Optional[Union[str, Path]] = None,
@@ -608,7 +740,7 @@ def activate(
     env: Optional[Mapping[str, str]] = None,
     cwd: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """Transactionally activate VesperOS shims, shell profile block, live probe, and 0600 state file."""
+    """Transactionally activate VesperOS shims, shell profile block, defense manifest, live probe, and 0600 state file."""
     eff_env = os.environ if env is None else env
     sg_mod = _load_sibling("vesper_shim_generator", "shim_generator.py")
     pol_mod = _load_sibling("vesper_redline_policy", "_redline_policy.py")
@@ -616,14 +748,12 @@ def activate(
     if mode not in sg_mod.VALID_MODES:
         raise ValueError(f"Invalid mode {mode!r}; expected one of {sorted(sg_mod.VALID_MODES)}")
 
-    raw_cmds = list(commands) if commands else list(DEFAULT_ACTIVATION_COMMANDS)
-    validated_cmds: List[str] = []
-    seen_cmds: set[str] = set()
-    for c in raw_cmds:
-        clean_c = sg_mod.validate_command_name(c)
-        if clean_c not in seen_cmds:
-            seen_cmds.add(clean_c)
-            validated_cmds.append(clean_c)
+    if preset is not None:
+        validated_cmds = sg_mod.resolve_shim_commands(commands, preset=preset)
+    elif commands:
+        validated_cmds = sg_mod.resolve_shim_commands(commands)
+    else:
+        validated_cmds = list(DEFAULT_ACTIVATION_COMMANDS)
 
     eff_guard = (
         Path(guard_path).expanduser().resolve()
@@ -648,6 +778,7 @@ def activate(
     is_non_default_state = not _same_path(eff_state_file, default_xdg_state)
     propagated_state_file: Optional[Path] = eff_state_file if is_non_default_state else None
     ptr_file = default_pointer_file(eff_env).absolute()
+    manifest_file = (eff_state_file.parent / "defense_manifest.json").absolute()
 
     eff_profile: Optional[Path] = None
     if not no_profile:
@@ -660,6 +791,7 @@ def activate(
     # Step 1: Validate policy before ANY write
     resolved_policy: Optional[str] = None
     policy_sha256: Optional[str] = None
+    resolved_ledger: Optional[str] = None
     if policy_path is not None:
         val_res = pol_mod.validate_policy_file(policy_path, cwd=str(cwd) if cwd is not None else None)
         if not val_res.get("ok"):
@@ -670,6 +802,21 @@ def activate(
             )
         resolved_policy = str(Path(val_res["path"]).resolve())
         policy_sha256 = str(val_res["sha256"])
+        pol_rlp = val_res.get("policy", {}).get("rule_ledger_path")
+        if isinstance(pol_rlp, str) and pol_rlp.strip() and rule_ledger_path is None:
+            cand_rl = Path(pol_rlp.strip()).expanduser()
+            if not cand_rl.is_absolute():
+                base_c = Path(cwd).expanduser().resolve() if cwd is not None else Path.cwd().resolve()
+                cand_rl = base_c / cand_rl
+            resolved_ledger = str(cand_rl.absolute())
+
+    if rule_ledger_path is not None and str(rule_ledger_path).strip():
+        cand_rl = Path(str(rule_ledger_path).strip()).expanduser()
+        if not cand_rl.is_absolute() and cwd is not None:
+            cand_rl = Path(cwd).expanduser().resolve() / cand_rl
+        resolved_ledger = str(cand_rl.absolute())
+    elif resolved_ledger is None and eff_env.get("VESPER_RULE_LEDGER_PATH", "").strip():
+        resolved_ledger = str(Path(eff_env["VESPER_RULE_LEDGER_PATH"].strip()).expanduser().absolute())
 
     env_export = render_env_export(
         eff_bin_dir,
@@ -696,6 +843,8 @@ def activate(
             python_bin=eff_python,
             mode=mode,
             policy_path=resolved_policy,
+            defense_manifest_path=manifest_file,
+            rule_ledger_path=resolved_ledger,
             output_dir=eff_bin_dir,
             dry_run=True,
             force=force,
@@ -707,10 +856,12 @@ def activate(
             "version": VESPER_VERSION,
             "bin_dir": str(eff_bin_dir),
             "state_file": str(eff_state_file),
+            "defense_manifest_path": str(manifest_file),
             "pointer_file": str(ptr_file) if is_non_default_state else None,
             "mode": mode,
             "policy_path": resolved_policy,
             "policy_sha256": policy_sha256,
+            "rule_ledger_path": resolved_ledger,
             "commands": validated_cmds,
             "shims": {
                 item["command"]: {
@@ -734,6 +885,8 @@ def activate(
         raise ValueError(f"Refusing to overwrite symlink state file: {eff_state_file}")
     if ptr_file.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink pointer file: {ptr_file}")
+    if manifest_file.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink defense manifest file: {manifest_file}")
 
     created_dirs: List[Path] = []
     for target in (
@@ -810,6 +963,8 @@ def activate(
             python_bin=eff_python,
             mode=mode,
             policy_path=resolved_policy,
+            defense_manifest_path=manifest_file,
+            rule_ledger_path=resolved_ledger,
             output_dir=eff_bin_dir,
             dry_run=False,
             force=force,
@@ -870,20 +1025,7 @@ def activate(
             _atomic_write_bytes(eff_profile, new_prof_bytes, mode=prof_orig_mode)
             profile_files_record[str(eff_profile)] = prof_meta
 
-        # Step 4: Read-only native hooks probe + non-destructive live subprocess probe
-        probe_res = run_live_probe(
-            bin_dir=eff_bin_dir,
-            guard_path=eff_guard,
-            python_bin=eff_python,
-            mode=mode,
-            policy_path=resolved_policy,
-            commands=validated_cmds,
-            env=eff_env,
-        )
-        if not probe_res["ok"]:
-            raise RuntimeError(f"Activation live probe failed: {probe_res['detail']}")
-
-        # Step 5: Atomically write 0600 activation.json
+        # Step 4: Atomically write 0600 activation.json, pointer, and defense_manifest.json (LIFO rollback on failure)
         state_existed = eff_state_file.exists()
         state_orig_bytes = eff_state_file.read_bytes() if state_existed else None
         state_orig_mode = stat.S_IMODE(os.lstat(eff_state_file).st_mode) if state_existed else 0o600
@@ -906,6 +1048,8 @@ def activate(
             "mode": mode,
             "policy_path": resolved_policy,
             "policy_sha256": policy_sha256,
+            "defense_manifest_path": str(manifest_file),
+            "rule_ledger_path": resolved_ledger,
             "shims": shims_record,
             "profile_files": profile_files_record,
             "hooks_detected": hooks_detected,
@@ -918,7 +1062,7 @@ def activate(
             mode=0o600,
         )
 
-        # Step 5b: Atomically write 0600 activation.pointer.json when using non-default state_file
+        # Step 4b: Atomically write 0600 activation.pointer.json when using non-default state_file
         # (or remove stale pointer when re-activating to the default state_file).
         ptr_existed = ptr_file.exists()
         ptr_orig_bytes = ptr_file.read_bytes() if ptr_existed else None
@@ -947,6 +1091,51 @@ def activate(
         elif ptr_existed:
             rollback_stack.append(_rollback_pointer)
             ptr_file.unlink(missing_ok=True)
+
+        # Step 4c: Atomically write 0600 defense_manifest.json covering static defense artifacts
+        man_existed = manifest_file.exists()
+        man_orig_bytes = manifest_file.read_bytes() if man_existed else None
+        man_orig_mode = stat.S_IMODE(os.lstat(manifest_file).st_mode) if man_existed else 0o600
+
+        def _rollback_manifest() -> None:
+            if not man_existed or man_orig_bytes is None:
+                try:
+                    manifest_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            else:
+                _atomic_write_bytes(manifest_file, man_orig_bytes, mode=man_orig_mode)
+
+        rollback_stack.append(_rollback_manifest)
+        manifest_targets: List[Path] = [eff_state_file]
+        if is_non_default_state and ptr_file.is_file():
+            manifest_targets.append(ptr_file)
+        if resolved_policy:
+            manifest_targets.append(Path(resolved_policy))
+        if resolved_ledger and Path(resolved_ledger).is_file():
+            manifest_targets.append(Path(resolved_ledger))
+        for cmd in validated_cmds:
+            manifest_targets.append(eff_bin_dir / cmd)
+
+        manifest_doc = build_defense_manifest(manifest_targets)
+        _atomic_write_bytes(
+            manifest_file,
+            (json.dumps(manifest_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+            mode=0o600,
+        )
+
+        # Step 5: Non-destructive live subprocess probe (also exercises pinned policy SHA + defense manifest)
+        probe_res = run_live_probe(
+            bin_dir=eff_bin_dir,
+            guard_path=eff_guard,
+            python_bin=eff_python,
+            mode=mode,
+            policy_path=resolved_policy,
+            commands=validated_cmds,
+            env=eff_env,
+        )
+        if not probe_res["ok"]:
+            raise RuntimeError(f"Activation live probe failed: {probe_res['detail']}")
     except Exception:
         _run_rollback()
         raise
@@ -1079,6 +1268,11 @@ def deactivate(
     eff_state_file.unlink(missing_ok=True)
     if should_remove_pointer:
         ptr_file.unlink(missing_ok=True)
+    man_path_raw = state_doc.get("defense_manifest_path")
+    if isinstance(man_path_raw, str) and man_path_raw.strip():
+        mp = Path(man_path_raw)
+        if mp.is_file() and not mp.is_symlink():
+            mp.unlink(missing_ok=True)
 
     return {
         "ok": True,
@@ -1112,15 +1306,23 @@ def inspect_activation_status(
     hooks_detected = detect_native_hooks(env=eff_env, cwd=cwd)
     has_hooks = len(hooks_detected) > 0
     pointer_drift = pointer_conflict is not None
+    harden_wal_exists = (default_state_dir(eff_env) / "harden_state.json").is_file()
 
     if not eff_state_file.exists() and not eff_state_file.is_symlink():
         protection_level = "L2_HOOKS" if has_hooks else "L0_INACTIVE"
+        bn_items = build_itemized_boundary_note(
+            has_hooks=has_hooks,
+            has_active_shims=False,
+            shims_commands=(),
+            is_hardened=harden_wal_exists,
+        )
         if pointer_drift:
             return {
                 "state_file": str(eff_state_file),
                 "state_source": state_source,
                 "activation_status": "DRIFT",
                 "protection_level": protection_level,
+                "boundary_note": bn_items,
                 "coverage": {
                     "shims_configured": 0,
                     "shims_active_in_path": 0,
@@ -1131,7 +1333,8 @@ def inspect_activation_status(
                     "policy_drift": False,
                     "shim_drift": False,
                     "pointer_drift": True,
-                    "boundary_note": BOUNDARY_NOTE,
+                    "boundary_note": bn_items,
+                    "boundary_summary": BOUNDARY_NOTE,
                 },
                 "warnings": [
                     f"WARN: activation state drift ({pointer_conflict}) \u2014 run 'vesper activate' to re-sync"
@@ -1142,6 +1345,7 @@ def inspect_activation_status(
             "state_source": state_source,
             "activation_status": "INACTIVE",
             "protection_level": protection_level,
+            "boundary_note": bn_items,
             "coverage": {
                 "shims_configured": 0,
                 "shims_active_in_path": 0,
@@ -1152,18 +1356,26 @@ def inspect_activation_status(
                 "policy_drift": False,
                 "shim_drift": False,
                 "pointer_drift": False,
-                "boundary_note": BOUNDARY_NOTE,
+                "boundary_note": bn_items,
+                "boundary_summary": BOUNDARY_NOTE,
             },
             "warnings": [INACTIVE_WARNING],
         }
 
     # Pointer itself failed validation -> report DRIFT immediately
     if state_source == "pointer" and pointer_conflict is not None:
+        bn_items = build_itemized_boundary_note(
+            has_hooks=has_hooks,
+            has_active_shims=False,
+            shims_commands=(),
+            is_hardened=harden_wal_exists,
+        )
         return {
             "state_file": str(eff_state_file),
             "state_source": state_source,
             "activation_status": "DRIFT",
             "protection_level": "L2_HOOKS" if has_hooks else "L0_INACTIVE",
+            "boundary_note": bn_items,
             "coverage": {
                 "shims_configured": 0,
                 "shims_active_in_path": 0,
@@ -1174,7 +1386,8 @@ def inspect_activation_status(
                 "policy_drift": False,
                 "shim_drift": False,
                 "pointer_drift": True,
-                "boundary_note": BOUNDARY_NOTE,
+                "boundary_note": bn_items,
+                "boundary_summary": BOUNDARY_NOTE,
             },
             "warnings": [
                 f"WARN: activation pointer file is invalid ({pointer_conflict}) \u2014 run 'vesper activate'"
@@ -1194,11 +1407,18 @@ def inspect_activation_status(
             err_warnings.append(
                 f"WARN: activation state drift ({pointer_conflict}) \u2014 run 'vesper activate' to re-sync"
             )
+        bn_items = build_itemized_boundary_note(
+            has_hooks=has_hooks,
+            has_active_shims=False,
+            shims_commands=(),
+            is_hardened=harden_wal_exists,
+        )
         return {
             "state_file": str(eff_state_file),
             "state_source": state_source,
             "activation_status": "DRIFT",
             "protection_level": "L2_HOOKS" if has_hooks else "L0_INACTIVE",
+            "boundary_note": bn_items,
             "coverage": {
                 "shims_configured": 0,
                 "shims_active_in_path": 0,
@@ -1209,7 +1429,8 @@ def inspect_activation_status(
                 "policy_drift": True,
                 "shim_drift": True,
                 "pointer_drift": pointer_drift,
-                "boundary_note": BOUNDARY_NOTE,
+                "boundary_note": bn_items,
+                "boundary_summary": BOUNDARY_NOTE,
             },
             "warnings": err_warnings,
         }
@@ -1248,7 +1469,9 @@ def inspect_activation_status(
             continue
         sp = Path(info["path"])
         try:
-            if not _is_recorded_shim(sp, info, sg_mod) or stat.S_IMODE(sp.lstat().st_mode) != sg_mod.SHIM_FILE_MODE:
+            cur_mode = stat.S_IMODE(sp.lstat().st_mode)
+            valid_shim_modes = (sg_mod.SHIM_FILE_MODE, sg_mod.SHIM_FILE_MODE & ~0o222)
+            if not _is_recorded_shim(sp, info, sg_mod) or cur_mode not in valid_shim_modes:
                 shim_drift = True
         except OSError:
             shim_drift = True
@@ -1308,11 +1531,19 @@ def inspect_activation_status(
     else:
         protection_level = "L0_INACTIVE"
 
+    bn_items = build_itemized_boundary_note(
+        has_hooks=has_hooks,
+        has_active_shims=has_active_shims,
+        shims_commands=tuple(shims_map.keys()),
+        is_hardened=harden_wal_exists,
+    )
+
     return {
         "state_file": str(eff_state_file),
         "state_source": state_source,
         "activation_status": activation_status,
         "protection_level": protection_level,
+        "boundary_note": bn_items,
         "coverage": {
             "shims_configured": shims_configured,
             "shims_active_in_path": shims_active_in_path,
@@ -1323,7 +1554,8 @@ def inspect_activation_status(
             "policy_drift": policy_drift,
             "shim_drift": shim_drift,
             "pointer_drift": pointer_drift,
-            "boundary_note": BOUNDARY_NOTE,
+            "boundary_note": bn_items,
+            "boundary_summary": BOUNDARY_NOTE,
         },
         "warnings": warnings,
     }

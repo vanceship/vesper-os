@@ -27,6 +27,8 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 SUPPORTED_SIG_ALGS: frozenset[str] = frozenset({"hmac-sha256", "ssh-ed25519"})
 SSH_SIG_NAMESPACE = "vesper-envelope"
 RETIRE_PROMPT_RULE_ACTION = "retire_prompt_rule"
+PROMOTE_RULE_ACTION = "promote_rule"
+DEMOTE_RULE_ACTION = "demote_rule"
 ALLOWED_UNLOCK_ENVELOPE_KEYS: frozenset[str] = frozenset(
     {
         "envelope_id",
@@ -421,6 +423,26 @@ def verify_unlock_envelope(
                 return False, "Projected prompt SHA-256 does not match retire_prompt_rule grant"
             return True, f"Prompt rule retirement unlocked by cryptographically verified envelope {env_id!r}"
         return False, f"No matching retire_prompt_rule unlock grant for target {norm_req_target!r}"
+
+    if required_action in (PROMOTE_RULE_ACTION, DEMOTE_RULE_ACTION):
+        expected_ir_sha = str(content_text or "").strip().lower()
+        if len(expected_ir_sha) != 64 or not all(c in "0123456789abcdef" for c in expected_ir_sha):
+            return False, f"Cannot verify {required_action} without 64-hex ir_sha256"
+        req_rule_id = target_path.strip()
+        for grant in grants:
+            if not isinstance(grant, Mapping):
+                continue
+            g_action = str(grant.get("action", "")).strip()
+            g_target = str(grant.get("target", "")).strip()
+            g_sha = str(grant.get("content_sha256", "")).strip().lower()
+            if g_action != required_action or g_target != req_rule_id:
+                continue
+            if len(g_sha) != 64 or not all(c in "0123456789abcdef" for c in g_sha):
+                return False, "Grant missing valid 64-hex content_sha256"
+            if not hmac.compare_digest(expected_ir_sha, g_sha):
+                return False, f"Rule ir_sha256 does not match {required_action} grant"
+            return True, f"Rule {required_action} unlocked by cryptographically verified envelope {env_id!r}"
+        return False, f"No matching {required_action} unlock grant for rule {req_rule_id!r}"
 
     actual_sha: Optional[str] = None
     if content_text is not None:

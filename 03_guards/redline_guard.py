@@ -181,6 +181,7 @@ _DEEP_SHELL_BINS: frozenset[str] = frozenset(
         "env", "command", "builtin", "nohup", "nice", "time", "sudo", "doas", "exec", "timeout",
         "sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "eval",
         "rm", "unlink", "find", "tee", "cp", "mv", "truncate", "install", "ln", "sed",
+        "dd", "rsync", "patch", "tar", "unzip", "chmod",
         "busybox", "xargs",
     }
 )
@@ -348,6 +349,14 @@ def _load_g3():
     return _load_sibling("vesper_redline_g3", "_redline_g3.py")
 
 
+def _load_g8():
+    return _load_sibling("vesper_redline_g8", "_redline_g8.py")
+
+
+def _load_write_targets():
+    return _load_sibling("vesper_redline_write_targets", "_redline_write_targets.py")
+
+
 def _load_triage():
     return _load_sibling("vesper_escalation_triage", "escalation_triage.py")
 
@@ -473,9 +482,18 @@ def _has_custom_protected_policy(payload: dict, cwd: str | None) -> bool:
         payload.get("protectedPathsFile") is not None
         or payload.get("protected_paths_file") is not None
         or os.environ.get("VESPER_PROTECTED_PATHS_FILE", "").strip()
+        or os.environ.get("VESPER_DEFENSE_MANIFEST", "").strip()
+        or os.environ.get("VESPER_POLICY_SHA256", "").strip()
+        or os.environ.get("VESPER_RULE_LEDGER_PATH", "").strip()
+        or os.environ.get("VESPER_ACTIVATION_STATE_FILE", "").strip()
     ):
         return True
-    return bool(cwd and os.path.lexists(os.path.join(cwd, ".vesper", "protected_paths.json")))
+    if cwd:
+        if os.path.lexists(os.path.join(cwd, ".vesper", "protected_paths.json")):
+            return True
+        if os.path.lexists(os.path.join(cwd, ".vesper", "rule_ledger.json")):
+            return True
+    return False
 
 
 def _resolve_protected_path_policy(payload: dict, cwd: str | None):
@@ -535,6 +553,21 @@ def _ast_callbacks(
             wrapped=wrapped,
         )
 
+    def _extract_write_targets(argv, *, is_protected_fn=None):
+        return _load_write_targets().extract_write_targets(
+            argv,
+            cwd=cwd,
+            is_protected_fn=(prot_fn if is_protected_fn is None else is_protected_fn),
+        )
+
+    def _find_dir_prefix_protected_hits(dir_targets):
+        return _load_write_targets().find_dir_prefix_protected_hits(
+            dir_targets,
+            cwd=cwd,
+            custom_policy=custom_policy,
+            is_protected_fn=prot_fn,
+        )
+
     return {
         "is_secret_path": _is_secret_path,
         "is_critical_root": _is_critical_root_target,
@@ -542,6 +575,8 @@ def _ast_callbacks(
         "is_guarded_script": is_guarded_script,
         "check_g1_raw_cred": _is_g1_raw_cred_or_secret,
         "classify_g3_recursive_delete": _classify_g3_recursive_delete,
+        "extract_write_targets": _extract_write_targets,
+        "find_dir_prefix_protected_hits": _find_dir_prefix_protected_hits,
     }
 
 
@@ -656,13 +691,15 @@ _G7_DEFAULT_TRIGGER_PATTERNS: tuple[str, ...] = (
 
 
 def _g7_constitution_needs_full_eval() -> bool:
-    """True when `00_constitution/redlines.json` customizes G7 CLI triggers or is unreadable (fail-closed)."""
+    """True when `00_constitution/redlines.json` customizes G7 CLI triggers or is unreadable/dangling (fail-closed)."""
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "00_constitution", "redlines.json")
+    if not os.path.lexists(path):
+        return False
+    if os.path.islink(path):
+        return True
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = _json_loads(fh.read())
-    except FileNotFoundError:
-        return False
     except Exception:
         return True
     if not isinstance(data, dict):
@@ -742,7 +779,9 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None, *, g3_mo
         return {"decision": "allow"}
 
     # Pure ASCII read-only shell fast path skips policy & prompt-budget loading even when VESPER_PROTECTED_PATHS_FILE is set
-    is_readonly_shell_fast = is_shell and _is_pure_readonly_shell_fast(cmd_text)
+    # (Shim invocations set VESPER_SHIM_CMD so inline SHA drift gate still runs on every shim invocation.)
+    is_shim_invocation = bool(os.environ.get("VESPER_SHIM_CMD", "").strip())
+    is_readonly_shell_fast = is_shell and (not is_shim_invocation) and _is_pure_readonly_shell_fast(cmd_text)
     if is_readonly_shell_fast:
         is_protected_fn = _is_protected_constitution_path
         is_guarded_script_fn = None
@@ -754,10 +793,14 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None, *, g3_mo
     sem_g1: str | None = None
     sem_g3: str | None = None
     sem_g3_confirm: str | None = None
+    sem_g6_deny: str | None = None
     sem_g2 = False
     sem_g6: list[str] = []
     sem_g6_del: list[str] = []
     sem_g6_wr: list[str] = []
+    sem_all_wr: list[str] = []
+    sem_all_del: list[str] = []
+    sem_dir_prefixes: list[str] = []
     sem_guarded_scripts: list[str] = []
     sem_unverified_pipe: str | None = None
 
@@ -780,10 +823,14 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None, *, g3_mo
             sem_g1 = sem.get("g1_reason")
             sem_g3 = sem.get("g3_reason")
             sem_g3_confirm = sem.get("g3_confirm_reason")
+            sem_g6_deny = sem.get("g6_deny_reason")
             sem_g2 = bool(sem.get("g2_outbound"))
             sem_g6 = sem.get("g6_targets") or []
             sem_g6_del = sem.get("g6_delete_targets") or []
             sem_g6_wr = sem.get("g6_write_targets") or []
+            sem_all_wr = sem.get("all_write_targets") or []
+            sem_all_del = sem.get("all_delete_targets") or []
+            sem_dir_prefixes = sem.get("dir_prefix_targets") or []
             sem_guarded_scripts = sem.get("guarded_scripts") or []
             sem_unverified_pipe = sem.get("unverified_pipe_reason")
 
@@ -816,6 +863,9 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None, *, g3_mo
     if custom_policy_err is not None and (tool_lower in WRITE_TOOL_NAMES or is_shell):
         return {"decision": "deny", "reason": custom_policy_err}
 
+    if sem_g6_deny is not None:
+        return {"decision": "deny", "reason": sem_g6_deny}
+
     # G5b: Prompt-Budget Closure Ratchet & Rule Conservation Lock (lazy-loaded only when configured)
     pb_reset_cb = None
     if (
@@ -839,6 +889,34 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None, *, g3_mo
         if pb_denial is not None:
             return pb_denial
 
+    # G8: Zero-ACE Declarative IR Runtime Gate (lazy-loaded on mutating ops even when protected_paths is empty)
+    if (not is_readonly_shell_fast) and (tool_lower in WRITE_TOOL_NAMES or is_shell):
+        _xdg_state = os.environ.get("XDG_STATE_HOME", "").strip() or os.path.join(
+            os.path.expanduser("~"), ".local", "state"
+        )
+        has_g8_hint = bool(
+            (custom_policy is not None and custom_policy.get("rule_ledger_path"))
+            or os.environ.get("VESPER_RULE_LEDGER_PATH", "").strip()
+            or os.environ.get("VESPER_ACTIVATION_STATE_FILE", "").strip()
+            or (cwd and os.path.lexists(os.path.join(cwd, ".vesper", "rule_ledger.json")))
+            or os.path.lexists(os.path.join(_xdg_state, "vesper", "activation.json"))
+        )
+        if has_g8_hint:
+            g8_denial = _load_g8().evaluate_g8_gate(
+                tool_lower=tool_lower,
+                args=args,
+                path_values=path_values,
+                is_shell=is_shell,
+                cmd_text=cmd_text,
+                cwd=cwd,
+                custom_policy=custom_policy,
+                write_targets=sem_all_wr,
+                delete_targets=sem_all_del,
+                dir_prefix_targets=sem_dir_prefixes,
+            )
+            if g8_denial is not None:
+                return g8_denial
+
     protected_hits: list[str] = []
     if tool_lower in WRITE_TOOL_NAMES:
         for pval in path_values:
@@ -847,7 +925,7 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None, *, g3_mo
     if sem_g6:
         protected_hits.extend(sem_g6)
     if is_shell:
-        if any(h in cmd_text for h in _G6_WRITE_HINTS):
+        if ">" in cmd_text:
             for m in _rx("g6_shell_write_target").finditer(cmd_text):
                 if is_protected_fn(m.group(1)):
                     protected_hits.append(m.group(1))

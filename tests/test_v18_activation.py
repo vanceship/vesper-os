@@ -167,7 +167,7 @@ class TestV18ActivationAndPolicy(unittest.TestCase):
         self.assertTrue(res1["ok"])
         self.assertTrue(res1["probe_ok"])
         self.assertTrue(res1["live_probe"]["ok"])
-        self.assertEqual(res1["version"], "1.9.0")
+        self.assertEqual(res1["version"], "2.0.0")
         self.assertEqual(stat.S_IMODE(os.lstat(self.state_file).st_mode), 0o600)
         self.assertIn("export PATH=", res1["env_export"])
         self.assertIn("VESPER_PROTECTED_PATHS_FILE", res1["env_export"])
@@ -267,7 +267,9 @@ class TestV18ActivationAndPolicy(unittest.TestCase):
         self.assertTrue(doc_def["ok"])
         self.assertEqual(doc_def["activation_status"], "INACTIVE")
         self.assertEqual(doc_def["protection_level"], "L0_INACTIVE")
-        self.assertIn("advisory L1", doc_def["coverage"]["boundary_note"])
+        self.assertIsInstance(doc_def["coverage"]["boundary_note"], list)
+        self.assertGreaterEqual(len(doc_def["coverage"]["boundary_note"]), 8)
+        self.assertIn("advisory L1", doc_def["coverage"]["boundary_summary"])
         self.assertTrue(any("vesper activate" in w for w in doc_def["warnings"]))
 
         p_req = subprocess.run(
