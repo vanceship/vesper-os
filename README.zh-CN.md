@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v0.0.10` · `100% Python 标准库 + 零网络 Rust 工作区` · `运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
+`v0.0.10` · `100% Python 标准库 + 零网络 Rust 工作区` · `Python 运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可（Python）` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
 
-> VesperOS v0.0.10 是一套面向本地自主编程智能体（Claude Code、Codex、Cursor、Antigravity 或任意通用客户端）的零依赖本地控制面。采用 Python 3.9+ 标准库实现 `<= 19.0 ms` 确定性物理护栏（并配套 `<= 2.5 ms` 零网络单二进制 Rust `0.0.10` 工作区），将无损上下文瘦身、进程边界日志分页与重试熔断、Poteto 自进化闭环、零密钥防递归多模型会诊以及 `127.0.0.1` 五锁只读驾驶舱整合在一个工具里。
+> VesperOS v0.0.10 是一套面向本地自主编程智能体（Claude Code、Codex、Cursor、Antigravity 或任意通用客户端）的零依赖本地控制面。采用 Python 3.9+ 标准库实现 `<= 19.0 ms` 确定性物理护栏（并配套零网络 Rust `0.0.10` 实验工作区，hook 启动目标为 `<= 2.5 ms`），将无损上下文瘦身、进程边界日志分页与重试熔断、Poteto 自进化闭环、零密钥防递归多模型会诊以及 `127.0.0.1` 五锁只读驾驶舱整合在一个工具里。
 
 ```sh
 uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.10
@@ -122,7 +122,7 @@ VesperOS 全部安全锁以纯标准库代码落实，并明确标出覆盖范�
 | **自进化与多模型会诊** | `08_evolve/` | `poteto_loop`（`ruminate`、`ablate`、`principles`、`init`）与零密钥防递归 `model_council`（`models`、`ask`、`review`） |
 | **驾驶舱** | `04_cockpit/` | `cockpit_server`（127.0.0.1 五锁只读 UI 与 `--export-html`） |
 | **宪法源与引擎** | `00_constitution/`、`05_engines/`、`06_playbooks/` | `redlines.json`；提示词转代码 `rule_crystallizer`、`_rule_lexicon`、`mutation_tester`；`prompt_to_code_extraction.md` |
-| **Rust 工作区与一致性套件** | `crates/`、`conformance/`、`contrib/labs/` | 零网络单二进制 Rust `0.0.10` 工作区（`vesper-core`、`vesper-guard`、`vesper-ctx`、`vesper-hud`、`vesper` 与 `deny.toml`）；5 套跨语言黑盒一致性向量（`153` 条向量 + `run_oracle.py`）；归档早期实验原型（`contrib/labs/`） |
+| **Rust 工作区与一致性套件** | `crates/`、`conformance/`、`contrib/labs/` | 零网络单二进制 Rust `0.0.10` 工作区（`vesper-core`、`vesper-guard`、`vesper-ctx`、`vesper-hud`、`vesper` 与 `deny.toml`）；5 套黑盒测试（Python oracle 共 `153` 条向量，可选严格对比 Rust hook 判决）；归档早期实验原型（`contrib/labs/`） |
 
 ---
 
@@ -227,4 +227,4 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B 03_guards/privacy_lint.py --root . --json
 - 版本变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 - 客户端无关钩子协议与适配器指南见 [docs/HOOK_PROTOCOL.md](docs/HOOK_PROTOCOL.md)。
 - 欢迎提交 Issue、讨论与 Pull Request，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
-- 基于 [MIT License](LICENSE) 开源发布。
+- Python 代码基于 [MIT License](LICENSE) 发布。Rust 工作区的 Cargo 清单声明 Apache-2.0。

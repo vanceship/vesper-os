@@ -94,7 +94,7 @@ pub fn render_card_ascii(rep: &UpReport) -> String {
         rep.version,
         rep.savings.uncached_saved_tokens,
         rep.savings.cached_read_saved_tokens,
-        -(rep.savings.recall_spent_tokens + rep.savings.retry_penalty_tokens),
+        -(i128::from(rep.savings.recall_spent_tokens) + i128::from(rep.savings.retry_penalty_tokens)),
         rep.savings.net_honest_tokens,
         rep.near_misses.total_interceptions,
     )

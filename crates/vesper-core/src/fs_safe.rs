@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 use crate::CoreError;
 
@@ -49,11 +49,11 @@ pub fn ensure_no_symlink_components(path: &Path) -> Result<(), CoreError> {
 pub fn ensure_secure_dir(dir: &Path) -> Result<(), CoreError> {
     ensure_no_symlink_components(dir)?;
     if !dir.exists() {
-        fs::create_dir_all(dir)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
         #[cfg(unix)]
-        {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
+        builder.mode(0o700);
+        builder.create(dir)?;
     }
     ensure_no_symlink_components(dir)?;
     let meta = fs::symlink_metadata(dir)?;
@@ -73,7 +73,7 @@ pub fn open_read_nofollow(path: &Path) -> Result<File, CoreError> {
     opts.read(true);
     #[cfg(unix)]
     {
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path).map_err(|e| map_nofollow_err(path, e))?;
     let meta = file.metadata()?;
@@ -107,13 +107,17 @@ pub fn open_append_0600_nofollow(path: &Path) -> Result<File, CoreError> {
     #[cfg(unix)]
     {
         opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path).map_err(|e| map_nofollow_err(path, e))?;
-    #[cfg(unix)]
-    {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    if !file.metadata()?.is_file() {
+        return Err(CoreError::UnsafePath(format!(
+            "non-regular file refused: {}",
+            path.display()
+        )));
     }
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(file)
 }
 
@@ -143,10 +147,12 @@ pub fn atomic_write_0600(path: &Path, data: &[u8]) -> Result<(), CoreError> {
         opts.custom_flags(libc::O_NOFOLLOW);
     }
 
+    let mut tmp_file = opts
+        .open(&tmp_path)
+        .map_err(|e| map_nofollow_err(&tmp_path, e))?;
     let write_res = (|| -> Result<(), CoreError> {
-        let mut tmp_file = opts
-            .open(&tmp_path)
-            .map_err(|e| map_nofollow_err(&tmp_path, e))?;
+        #[cfg(unix)]
+        tmp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
         tmp_file.write_all(data)?;
         tmp_file.sync_all()?;
         drop(tmp_file);

@@ -126,14 +126,16 @@ impl StateDb {
 
     /// Indexes a text chunk simultaneously into both `porter` and `trigram` FTS5 tables.
     pub fn index_chunk(&self, chunk_id: &str, source_ref: &str, body: &str) -> Result<(), CoreError> {
-        self.conn.execute(
+        let transaction = self.conn.unchecked_transaction()?;
+        transaction.execute(
             "INSERT INTO chunks_fts_porter(chunk_id, source_ref, body) VALUES (?1, ?2, ?3)",
             params![chunk_id, source_ref, body],
         )?;
-        self.conn.execute(
+        transaction.execute(
             "INSERT INTO chunks_fts_trigram(chunk_id, source_ref, body) VALUES (?1, ?2, ?3)",
             params![chunk_id, source_ref, body],
         )?;
+        transaction.commit()?;
         Ok(())
     }
 

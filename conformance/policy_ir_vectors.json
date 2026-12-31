@@ -364,9 +364,10 @@
           "delete"
         ]
       },
-      "hook_tool": "Bash",
+      "hook_tool": "Write",
       "hook_input": {
-        "command": "rm -r deploy"
+        "file_path": "$WS/deploy/prod.yaml",
+        "content": "env: updated\n"
       },
       "expect": {
         "decision": "deny",

@@ -110,9 +110,10 @@ def _run_hook_guard_suite(doc: Dict[str, Any], rust_bin: Optional[Path]) -> Tupl
     for vec in doc["vectors"]:
         vid = vec["id"]
         tmp_base = Path(tempfile.mkdtemp(prefix=f"vesper_hg_{vid}_")).resolve()
-        # Separate scratch directory under /tmp for G3 scratch tiering tests
-        scratch_dir = Path(tempfile.mkdtemp(prefix=f"vesper_g3_{vid}_", dir="/tmp"))
+        scratch_dir = None
         try:
+            # Separate scratch directory under /tmp for G3 scratch tiering tests.
+            scratch_dir = Path(tempfile.mkdtemp(prefix=f"vesper_g3_{vid}_", dir="/tmp"))
             ws = tmp_base / "ws"
             ws.mkdir()
             (ws / "README.md").write_text("# Sample Workspace\n", encoding="utf-8")
@@ -236,30 +237,41 @@ def _run_hook_guard_suite(doc: Dict[str, Any], rust_bin: Optional[Path]) -> Tupl
                 continue
 
             if rust_bin is not None:
-                host_map = {"claude-code": "claude", "antigravity": "antigravity", "generic": "generic"}
+                host = "claude" if protocol == "claude-code" else protocol
                 rproc = subprocess.run(
-                    [str(rust_bin), "hook", host_map.get(protocol, "generic")],
+                    [str(rust_bin), "hook", host],
                     input=raw_stdin,
                     capture_output=True,
                     text=True,
                     check=False,
+                    timeout=10,
                 )
-                if rproc.returncode != 0:
-                    failures.append(f"{vid} [rust]: non-zero hook exit {rproc.returncode}: {rproc.stderr}")
+                if rproc.returncode != exp.get("exit_code", 0):
+                    failures.append(f"{vid} [rust]: unexpected hook exit {rproc.returncode}")
                     continue
-                if exp.get("no_rewrite") and rproc.stdout.strip():
+                try:
                     rjson = json.loads(rproc.stdout)
-                    _, _, r_rw = _normalize_hook_response(protocol, parsed_payload, rjson)
-                    if r_rw:
-                        failures.append(f"{vid} [rust]: zero-command-mangling violated in {rjson}")
-                        continue
+                except ValueError:
+                    failures.append(f"{vid} [rust]: output is not JSON")
+                    continue
+                if not isinstance(rjson, dict):
+                    failures.append(f"{vid} [rust]: output is not a JSON object")
+                    continue
+                r_dec, r_reason, r_rw = _normalize_hook_response(protocol, parsed_payload, rjson)
+                if r_dec != dec or r_rw != has_rw:
+                    failures.append(f"{vid} [rust]: decision or rewrite presence differs from Python")
+                    continue
+                if "reason_contains" in exp and exp["reason_contains"] not in r_reason:
+                    failures.append(f"{vid} [rust]: reason marker differs from Python")
+                    continue
 
             passed += 1
         except Exception as exc:
             failures.append(f"{vid}: exception {type(exc).__name__}: {exc}")
         finally:
             shutil.rmtree(tmp_base, ignore_errors=True)
-            shutil.rmtree(scratch_dir, ignore_errors=True)
+            if scratch_dir is not None:
+                shutil.rmtree(scratch_dir, ignore_errors=True)
 
     return passed, failures
 
@@ -1123,7 +1135,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
     args = parser.parse_args(argv)
 
-    report = run_all_suites(rust_bin=args.rust_bin)
+    report = run_all_suites(rust_bin=args.rust_bin.resolve() if args.rust_bin else None)
     if args.json:
         print(json.dumps(report, indent=2))
     else:

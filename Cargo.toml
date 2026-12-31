@@ -12,8 +12,8 @@ members = [
 version = "0.0.10"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.75"
-description = "Sub-2ms local-first safety guardrails, lossless output pager, and cache-honest context HUD for AI coding agents"
+rust-version = "1.88"
+description = "Local-first guardrail, output skeletonizer, and cache-honest context HUD scaffolding"
 
 [workspace.dependencies]
 vesper-core = { path = "crates/vesper-core" }

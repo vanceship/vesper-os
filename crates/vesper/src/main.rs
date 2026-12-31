@@ -3,23 +3,64 @@
 //! so cold-start hook invocations complete in `< 2.5 ms` without initializing `clap`, SQLite, or TUI.
 
 use std::env;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use vesper_core::db::StateDb;
-use vesper_ctx::{skeletonize_output, SkeletonConfig};
+use vesper_ctx::{skeletonize_output, PassthroughContext, SkeletonConfig};
 use vesper_guard::{evaluate_hook_bytes_safe, HostProtocol};
 use vesper_hud::{render_card_ascii, render_up_ascii, run_top_lazy, UpReport};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn pager_store() -> Result<vesper_core::cas::CasStore, vesper_core::CoreError> {
+    let state_root = env::var_os("VESPER_STATE_DIR")
+        .filter(|root| !root.is_empty())
+        .unwrap_or_else(|| ".vesper".into());
+    vesper_core::cas::CasStore::new(std::path::PathBuf::from(state_root))
+}
+
+fn page_output(page_id: &str, lines: Option<&str>, grep: Option<&str>, raw: bool) -> Result<Vec<u8>, String> {
+    if raw && (lines.is_some() || grep.is_some()) {
+        return Err("--raw cannot be combined with --lines or --grep".into());
+    }
+    let range = lines
+        .map(|value| {
+            let (start, end) = value.split_once(':').ok_or("expected --lines START:END")?;
+            let start = start.parse::<usize>().map_err(|_| "invalid start line")?;
+            let end = end.parse::<usize>().map_err(|_| "invalid end line")?;
+            if start == 0 || end < start {
+                return Err("expected a positive, increasing line range");
+            }
+            Ok(start..=end)
+        })
+        .transpose()?;
+    let pattern = grep.map(regex::Regex::new).transpose().map_err(|err| err.to_string())?;
+    let bytes = pager_store()
+        .and_then(|store| store.get(page_id))
+        .map_err(|err| err.to_string())?;
+    if range.is_none() && pattern.is_none() {
+        return Ok(bytes);
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "non-UTF-8 page; use --raw")?;
+    let mut out = Vec::new();
+    for (idx, line) in text.split_inclusive('\n').enumerate() {
+        if range.as_ref().is_none_or(|r| r.contains(&(idx + 1)))
+            && pattern.as_ref().is_none_or(|rx| rx.is_match(line.trim_end_matches(['\r', '\n'])))
+        {
+            out.extend_from_slice(line.as_bytes());
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "vesper",
     version = VERSION,
-    about = "Sub-2ms local-first safety guardrails, lossless output pager, and cache-honest HUD for AI coding agents"
+    about = "Fast local-first safety guardrails, lossless output pager, and cache-honest HUD for AI coding agents"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -28,7 +69,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Sub-2ms PreToolUse / Stop guardrail hook dispatcher (`claude`, `codex`, `cursor`, `antigravity`, `generic`)
+    /// Fast PreToolUse / Stop guardrail hook dispatcher (`claude`, `codex`, `cursor`, `antigravity`, `generic`)
     Hook {
         /// Host protocol selector
         host: String,
@@ -92,30 +133,25 @@ fn try_fast_hook_dispatch() -> Option<ExitCode> {
     if first != "hook" {
         return None;
     }
-    let host_os = args.next();
-    // Fall back to clap if `--help` / `-h` was requested on `vesper hook`.
-    if let Some(ref h) = host_os {
-        if h == "-h" || h == "--help" {
-            return None;
-        }
-    }
+    let host_os = args.next()?;
     if args.next().is_some() {
         return None;
     }
+    let host = HostProtocol::parse_host(host_os.to_str()?)?;
+    Some(run_hook(host))
+}
 
-    let host_str = host_os
-        .and_then(|s| s.into_string().ok())
-        .unwrap_or_else(|| "generic".to_string());
-    let host = HostProtocol::parse_host(&host_str).unwrap_or(HostProtocol::Generic);
-
+fn run_hook(host: HostProtocol) -> ExitCode {
     let mut input = Vec::with_capacity(1024);
-    let _ = io::stdin().lock().read_to_end(&mut input);
+    if io::stdin().lock().read_to_end(&mut input).is_err() {
+        input.clear();
+    }
     let out = evaluate_hook_bytes_safe(host, &input);
     let mut stdout = io::stdout().lock();
-    let _ = stdout.write_all(out.as_bytes());
-    let _ = stdout.write_all(b"\n");
-    let _ = stdout.flush();
-    Some(ExitCode::SUCCESS)
+    match writeln!(stdout, "{out}") {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::from(1),
+    }
 }
 
 fn main() -> ExitCode {
@@ -132,11 +168,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Commands::Hook { host }) => {
-            let proto = HostProtocol::parse_host(&host).unwrap_or(HostProtocol::Generic);
-            let mut input = Vec::with_capacity(1024);
-            let _ = io::stdin().lock().read_to_end(&mut input);
-            println!("{}", evaluate_hook_bytes_safe(proto, &input));
-            ExitCode::SUCCESS
+            let Some(proto) = HostProtocol::parse_host(&host) else {
+                eprintln!("error: unknown hook host {host:?}");
+                return ExitCode::from(2);
+            };
+            run_hook(proto)
         }
         Some(Commands::Up { json }) => {
             if json {
@@ -185,13 +221,20 @@ fn main() -> ExitCode {
                         }
                         combined.extend_from_slice(&output.stderr);
                     }
+                    let context = PassthroughContext {
+                        args: rest,
+                        stdout_isatty: io::stdout().is_terminal(),
+                        vesper_passthrough_env: env::var_os("VESPER_PASSTHROUGH").is_some_and(|value| value == "1"),
+                        raw_output: &combined,
+                    };
+                    let page_id = vesper_core::cas::sha256_hex(&combined);
                     let skel = skeletonize_output(
                         &combined,
-                        "m0-ephemeral",
-                        None,
+                        &page_id,
+                        Some(&context),
                         &SkeletonConfig::default(),
                     );
-                    if skel.folded {
+                    if skel.folded && pager_store().and_then(|store| store.put(&combined)).is_ok() {
                         println!("{}", skel.rendered);
                     } else {
                         let _ = io::stdout().write_all(&combined);
@@ -205,24 +248,17 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some(Commands::Page {
-            page_id,
-            lines,
-            grep,
-            raw,
-        }) => {
-            println!(
-                "{}",
-                json!({
-                    "ok": false,
-                    "status": "m0_scaffold",
-                    "page_id": page_id,
-                    "lines": lines,
-                    "grep": grep,
-                    "raw": raw,
-                })
-            );
-            ExitCode::from(1)
+        Some(Commands::Page { page_id, lines, grep, raw }) => {
+            match page_output(&page_id, lines.as_deref(), grep.as_deref(), raw) {
+                Ok(bytes) => match io::stdout().write_all(&bytes) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(_) => ExitCode::from(1),
+                },
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(1)
+                }
+            }
         }
         Some(Commands::Rewind { list }) => {
             println!(

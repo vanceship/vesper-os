@@ -7,11 +7,8 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-import shutil
-import subprocess
-import tempfile
+import re
 import unittest
 
 from tests._loader import REPO_ROOT, load_vesper_module
@@ -65,13 +62,6 @@ BANNED_NETWORK_CRATES = frozenset(
         "openssl-sys",
     }
 )
-
-
-def _resolve_cargo_bin() -> str | None:
-    home_cargo = Path.home() / ".cargo" / "bin" / "cargo"
-    if home_cargo.is_file():
-        return str(home_cargo)
-    return shutil.which("cargo")
 
 
 class TestV40M0ConformanceAndRustWorkspace(unittest.TestCase):
@@ -141,39 +131,14 @@ class TestV40M0ConformanceAndRustWorkspace(unittest.TestCase):
             raw = rs.read_bytes()
             self.assertEqual([b for b in raw if b >= 128], [], msg=f"Non-ASCII byte in {rs}")
 
-        cargo_bin = _resolve_cargo_bin()
-        if cargo_bin is not None and (Path.home() / ".cargo" / "registry" / "cache").is_dir():
-            tmp_target = Path(tempfile.mkdtemp(prefix="vesper_cargo_meta_"))
-            try:
-                env = {**os.environ, "CARGO_TARGET_DIR": str(tmp_target)}
-                rustc_bin = str(Path(cargo_bin).with_name("rustc"))
-                host_triple = None
-                if Path(rustc_bin).is_file():
-                    vv = subprocess.run([rustc_bin, "-vV"], capture_output=True, text=True, check=False)
-                    for ln in vv.stdout.splitlines():
-                        if ln.startswith("host:"):
-                            host_triple = ln.split(":", 1)[1].strip()
-                            break
-                meta_cmd = [cargo_bin, "metadata", "--offline", "--format-version", "1"]
-                if host_triple:
-                    meta_cmd.extend(["--filter-platform", host_triple])
-                meta_proc = subprocess.run(
-                    meta_cmd,
-                    cwd=str(REPO_ROOT),
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    check=False,
-                )
-                self.assertEqual(meta_proc.returncode, 0, msg=meta_proc.stderr)
-                meta = json.loads(meta_proc.stdout)
-                resolved_names = {pkg["name"] for pkg in meta["packages"]}
-                self.assertEqual(resolved_names.intersection(BANNED_NETWORK_CRATES), set())
-                self.assertTrue(
-                    {"vesper-core", "vesper-guard", "vesper-ctx", "vesper-hud", "vesper"}.issubset(resolved_names)
-                )
-            finally:
-                shutil.rmtree(tmp_target, ignore_errors=True)
+        # The committed lockfile covers every target without a populated registry.
+        # Full offline Cargo metadata is independently checked after cache seeding.
+        lock = (REPO_ROOT / "Cargo.lock").read_text(encoding="ascii")
+        names = set(re.findall(r'^name = "([^"]+)"$', lock, re.M))
+        self.assertFalse(names.intersection(BANNED_NETWORK_CRATES))
+        self.assertTrue(
+            {"vesper-core", "vesper-guard", "vesper-ctx", "vesper-hud", "vesper"}.issubset(names)
+        )
 
     def test_04_full_repo_0_0_10_version_parity(self) -> None:
         vesper_mod = load_vesper_module("vesper_v40_root", "vesper.py")

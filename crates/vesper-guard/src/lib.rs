@@ -58,72 +58,72 @@ pub enum HookVerdict {
     StopBlock { reason: String },
 }
 
+fn hook_field<'a>(obj: &'a serde_json::Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
+    names.iter().find_map(|name| obj.get(*name))
+}
+
+fn hook_string<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    names: &[&str],
+) -> Result<Option<&'a str>, &'static str> {
+    hook_field(obj, names)
+        .map(|value| value.as_str().ok_or("expected string hook field"))
+        .transpose()
+}
+
+fn hook_object<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<Option<&'a serde_json::Map<String, Value>>, &'static str> {
+    obj.get(name)
+        .map(|value| value.as_object().ok_or("expected object hook field"))
+        .transpose()
+}
+
 impl HookRequest {
     pub fn from_json(default_host: HostProtocol, doc: &Value) -> Result<Self, &'static str> {
         let obj = doc.as_object().ok_or("hook payload must be a JSON object")?;
-        if let Some(sv) = obj.get("schema_version").and_then(Value::as_str) {
-            if sv != "1.0" {
-                return Err("unsupported generic hook schema_version");
-            }
+        if hook_string(obj, &["schema_version"])?.is_some_and(|version| version != "1.0") {
+            return Err("unsupported generic hook schema_version");
         }
 
-        let raw_event = obj
-            .get("hook_event_name")
-            .or_else(|| obj.get("hookEventName"))
-            .or_else(|| obj.get("event"))
-            .and_then(Value::as_str)
-            .unwrap_or("PreToolUse");
-
-        let event = match raw_event {
-            "Stop" => HookEventKind::Stop,
-            "PreInvocation" | "UserPromptSubmit" => HookEventKind::PreInvocation,
-            _ => HookEventKind::PreToolUse,
+        let event = match hook_string(obj, &["hook_event_name", "hookEventName", "event"])? {
+            None | Some("PreToolUse") => HookEventKind::PreToolUse,
+            Some("Stop") => HookEventKind::Stop,
+            Some("PreInvocation" | "UserPromptSubmit") => HookEventKind::PreInvocation,
+            Some(_) => return Err("unsupported hook event"),
         };
 
-        let tool_call = obj.get("toolCall").and_then(Value::as_object);
-        let tool_name = obj
-            .get("tool_name")
-            .or_else(|| obj.get("tool"))
-            .and_then(Value::as_str)
-            .or_else(|| tool_call.and_then(|tc| tc.get("name")).and_then(Value::as_str))
-            .map(str::to_string);
+        let tool_call = hook_object(obj, "toolCall")?;
+        let nested_name = tool_call
+            .map(|call| hook_string(call, &["name"]))
+            .transpose()?
+            .flatten();
+        let tool_name = hook_string(obj, &["tool_name", "tool"])?.or(nested_name);
+        let nested_args = tool_call
+            .map(|call| hook_object(call, "args"))
+            .transpose()?
+            .flatten();
+        let args = hook_object(obj, "tool_input")?.or(nested_args);
+        let (command, target_path) = match args {
+            Some(args) => (
+                hook_string(args, &["command", "CommandLine", "cmd"])?,
+                hook_string(args, &["file_path", "path", "Path", "TargetFile"])?,
+            ),
+            None => (None, None),
+        };
 
-        let args_obj = obj
-            .get("tool_input")
-            .and_then(Value::as_object)
-            .or_else(|| tool_call.and_then(|tc| tc.get("args")).and_then(Value::as_object));
-
-        let command = args_obj
-            .and_then(|a| {
-                a.get("command")
-                    .or_else(|| a.get("CommandLine"))
-                    .or_else(|| a.get("cmd"))
-            })
-            .and_then(Value::as_str)
-            .map(str::to_string);
-
-        let target_path = args_obj
-            .and_then(|a| {
-                a.get("file_path")
-                    .or_else(|| a.get("path"))
-                    .or_else(|| a.get("Path"))
-                    .or_else(|| a.get("TargetFile"))
-            })
-            .and_then(Value::as_str)
-            .map(str::to_string);
-
-        let stop_hook_active = obj
-            .get("stop_hook_active")
-            .or_else(|| obj.get("continuationActive"))
-            .and_then(Value::as_bool)
+        let stop_hook_active = hook_field(obj, &["stop_hook_active", "continuationActive"])
+            .map(|value| value.as_bool().ok_or("expected boolean hook field"))
+            .transpose()?
             .unwrap_or(false);
 
         Ok(Self {
             host: default_host,
             event,
-            tool_name,
-            command,
-            target_path,
+            tool_name: tool_name.map(str::to_owned),
+            command: command.map(str::to_owned),
+            target_path: target_path.map(str::to_owned),
             stop_hook_active,
         })
     }
@@ -297,7 +297,7 @@ fn fallback_wire_json(host: HostProtocol) -> String {
     serde_json::to_string(&v).unwrap_or_else(|_| "{\"decision\":\"deny\"}".to_string())
 }
 
-/// Sub-2ms entry point for `vesper hook <host>` reading raw stdin bytes and emitting 1 JSON line.
+/// Fast entry point for `vesper hook <host>` reading raw stdin bytes and emitting 1 JSON line.
 pub fn evaluate_hook_bytes_safe(host: HostProtocol, raw_stdin: &[u8]) -> String {
     run_with_catch_unwind(host, || {
         let parsed: Value = match serde_json::from_slice(raw_stdin) {

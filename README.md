@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v0.0.10` · `100% Python Stdlib + Zero-Network Rust Workspace` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
+`v0.0.10` · `100% Python Stdlib + Zero-Network Rust Workspace` · `Zero Python Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License (Python)` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
 
-> VesperOS v0.0.10 is a local-first, zero-dependency control plane for autonomous coding agents (Claude Code, Codex, Cursor, Antigravity, or any generic client). It combines deterministic `<= 19.0 ms` Python safety guardrails (plus a `<= 2.5 ms` zero-network Rust `0.0.10` single-binary workspace), lossless context slimming, process-boundary output paging, a Poteto self-evolution loop, an anti-recursion multi-model CLI council, and a `127.0.0.1` 5-lock read-only cockpit.
+> VesperOS v0.0.10 is a local-first, zero-dependency control plane for autonomous coding agents (Claude Code, Codex, Cursor, Antigravity, or any generic client). It combines deterministic `<= 19.0 ms` Python safety guardrails (plus an experimental zero-network Rust `0.0.10` workspace targeting `<= 2.5 ms` hook startup), lossless context slimming, process-boundary output paging, a Poteto self-evolution loop, an anti-recursion multi-model CLI council, and a `127.0.0.1` 5-lock read-only cockpit.
 
 ```sh
 uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.10
@@ -124,7 +124,7 @@ Strictly built on **macOS / Linux + Git + Python 3.9+ stdlib** (`requires = []`,
 | **Self-Evolution & Council** | `08_evolve/` | `poteto_loop` (`ruminate`, `ablate`, `principles`, `init`) and zero-key anti-recursion `model_council` (`models`, `ask`, `review`) |
 | **Cockpit** | `04_cockpit/` | `cockpit_server` (127.0.0.1 5-lock read-only UI & `--export-html`) |
 | **Rule Source & Engines** | `00_constitution/`, `05_engines/`, `06_playbooks/` | `redlines.json`; prompt-to-code `rule_crystallizer`, `_rule_lexicon`, `mutation_tester`; `prompt_to_code_extraction.md` |
-| **Rust Workspace & Conformance** | `crates/`, `conformance/`, `contrib/labs/` | Zero-network Rust `0.0.10` Cargo workspace (`vesper-core`, `vesper-guard`, `vesper-ctx`, `vesper-hud`, `vesper` + `deny.toml`); 5 cross-language black-box JSON suites (`153` vectors + `run_oracle.py`); archived early prototypes (`contrib/labs/`) |
+| **Rust Workspace & Conformance** | `crates/`, `conformance/`, `contrib/labs/` | Zero-network Rust `0.0.10` Cargo workspace (`vesper-core`, `vesper-guard`, `vesper-ctx`, `vesper-hud`, `vesper` + `deny.toml`); 5 black-box JSON suites (`153` Python oracle vectors, with optional strict Rust hook comparison); archived early prototypes (`contrib/labs/`) |
 
 ---
 
@@ -216,7 +216,7 @@ vesper undo snapshot --target /path/to/draft.md --json
 
 ## Local Verification, CI & Contributing
 
-GitHub Actions tests Python `3.9` on `ubuntu-24.04` and Python `3.11` and `3.12` on `ubuntu-latest`, covering the full unit suite, `privacy_lint`, `vesper doctor`, offline zero-dependency wheel install, pure-English doc and CLI lint, and Linux `systemd` unit generation. See [the CI workflow](.github/workflows/ci.yml).
+GitHub Actions tests Python `3.9` on `ubuntu-24.04` and Python `3.11` and `3.12` on `ubuntu-latest`, covering the core and archived unit suites, `privacy_lint`, `vesper doctor`, offline zero-dependency wheel install, pure-English doc and CLI lint, and Linux `systemd` unit generation. See [the CI workflow](.github/workflows/ci.yml).
 
 ```sh
 # 1. Run full unit and red-team regression suite (zero .pyc residue)
@@ -229,4 +229,4 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B 03_guards/privacy_lint.py --root . --json
 - Release history: [CHANGELOG.md](CHANGELOG.md).
 - Client-neutral hook wire spec and adapter guide: [docs/HOOK_PROTOCOL.md](docs/HOOK_PROTOCOL.md).
 - Issues, discussions, and Pull Requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
-- Released under the [MIT License](LICENSE).
+- Python is released under the [MIT License](LICENSE). The Rust workspace declares Apache-2.0 in its Cargo manifest.

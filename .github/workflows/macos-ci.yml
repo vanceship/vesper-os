@@ -28,7 +28,9 @@ jobs:
       - name: Run full unit and regression test suite
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -B -m unittest discover -s tests -v
+        run: |
+          python -B -m unittest discover -s tests -v
+          python -B -m unittest discover -s contrib/labs/tests -v
 
       - name: Run Day-0 zero-privacy lint gate
         env:
@@ -60,7 +62,7 @@ jobs:
         run: |
           VENV_DIR="$RUNNER_TEMP/vesper_pkg_venv"
           python -m venv "$VENV_DIR"
-          "$VENV_DIR/bin/python" -m pip install --no-build-isolation --no-deps --no-compile .
+          "$VENV_DIR/bin/python" -m pip install --no-index --no-build-isolation --no-deps --no-compile .
           REPO_DIR="$PWD"
           cd "$RUNNER_TEMP"
           "$VENV_DIR/bin/vesper" doctor --json > "$RUNNER_TEMP/pkg_doctor.json"
@@ -68,8 +70,9 @@ jobs:
           import json, os
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_doctor.json"), encoding="utf-8"))
           assert d["ok"] is True, d
+          assert d["version"] == "0.0.10", d
           scanned = d["checks"]["privacy_lint"]["scanned_files"]
-          assert 10 <= scanned < 60, f"Unexpected scanned_files={scanned}"
+          assert scanned == 59, f"Unexpected scanned_files={scanned}"
           print(f"Installed wheel doctor OK (scanned_files={scanned})")
           PYEOF
           "$VENV_DIR/bin/vesper" install-hooks --client claude-code --dry-run > "$RUNNER_TEMP/pkg_hooks.json"

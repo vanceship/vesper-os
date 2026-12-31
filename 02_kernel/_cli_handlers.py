@@ -120,9 +120,18 @@ def load_vesper_module(module_alias: str, rel_path: str) -> ModuleType:
     return module
 
 
+class ArchivedLabUnavailable(RuntimeError):
+    exit_code = 2
+
+
 def _load_repo_module(key: str) -> ModuleType:
     """Single cached loader over `_MODULE_REGISTRY`."""
     alias, rel_path = _MODULE_REGISTRY[key]
+    if rel_path.startswith("contrib/labs/") and not (REPO_ROOT / rel_path).is_file():
+        raise ArchivedLabUnavailable(
+            "This command uses archived VesperOS labs. Run it from a source checkout "
+            "that includes contrib/labs."
+        )
     return load_vesper_module(alias, rel_path)
 
 

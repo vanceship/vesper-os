@@ -98,12 +98,14 @@ impl NetSavedBreakdown {
         retry_penalty_tokens: i64,
     ) -> Self {
         let gross_raw_saved_tokens = uncached_saved_tokens.saturating_add(cached_read_saved_tokens);
-        let weighted = (uncached_saved_tokens as f64 * UNCACHED_TOKEN_WEIGHT)
-            + (cached_read_saved_tokens as f64 * CACHE_READ_DISCOUNT_WEIGHT);
-        let cache_adjusted_saved_tokens = weighted.round() as i64;
-        let net_honest_tokens = cache_adjusted_saved_tokens
-            .saturating_sub(recall_spent_tokens)
-            .saturating_sub(retry_penalty_tokens);
+        let weighted_tenths = 10 * i128::from(uncached_saved_tokens)
+            + i128::from(cached_read_saved_tokens);
+        // Round half away from zero without floating-point precision loss.
+        let adjusted = (weighted_tenths + 5 * weighted_tenths.signum()) / 10;
+        let net = adjusted - i128::from(recall_spent_tokens) - i128::from(retry_penalty_tokens);
+        let clamp = |tokens: i128| tokens.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+        let cache_adjusted_saved_tokens = clamp(adjusted);
+        let net_honest_tokens = clamp(net);
         Self {
             uncached_saved_tokens,
             cached_read_saved_tokens,

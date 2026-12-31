@@ -1,7 +1,10 @@
 //! Append-only `events.jsonl` writer and sequence cursor reader.
 
-use std::io::{BufRead, BufReader, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,56 +23,72 @@ pub struct EventEnvelope {
 #[derive(Debug)]
 pub struct EventLog {
     path: PathBuf,
-    next_seq: u64,
+}
+
+// Parse byte lines independently so an invalid UTF-8 or malformed record cannot
+// hide later valid events. An otherwise complete final line can be recovered.
+fn scan_records(
+    file: &File,
+    mut on_event: impl FnMut(EventEnvelope) -> bool,
+) -> Result<bool, CoreError> {
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut needs_newline = false;
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        needs_newline = !line.ends_with(b"\n");
+        if let Ok(event) = serde_json::from_slice(&line) {
+            if !on_event(event) {
+                break;
+            }
+        }
+        line.clear();
+    }
+    Ok(needs_newline)
+}
+
+#[cfg(unix)]
+fn lock_file(file: &File, operation: libc::c_int) -> io::Result<()> {
+    // The descriptor is valid while borrowed and owns the lock until close.
+    while unsafe { libc::flock(file.as_raw_fd(), operation) } == -1 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 impl EventLog {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path = path.as_ref().to_path_buf();
-        let _ = open_append_0600_nofollow(&path)?;
-        let last_seq = Self::scan_high_water_seq(&path)?;
-        Ok(Self {
-            path,
-            next_seq: last_seq + 1,
-        })
-    }
-
-    fn scan_high_water_seq(path: &Path) -> Result<u64, CoreError> {
-        if !path.exists() {
-            return Ok(0);
-        }
-        let file = open_read_nofollow(path)?;
-        let reader = BufReader::new(file);
-        let mut max_seq = 0u64;
-        for line_res in reader.lines() {
-            let line = line_res?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let env: EventEnvelope = serde_json::from_str(trimmed)?;
-            if env.seq > max_seq {
-                max_seq = env.seq;
-            }
-        }
-        Ok(max_seq)
+        open_append_0600_nofollow(&path)?;
+        Ok(Self { path })
     }
 
     pub fn append(&mut self, ts_ms: i64, kind: &str, payload: Value) -> Result<EventEnvelope, CoreError> {
-        let env = EventEnvelope {
-            seq: self.next_seq,
-            ts_ms,
-            kind: kind.to_string(),
-            payload,
-        };
-        let mut line = serde_json::to_vec(&env)?;
-        line.push(b'\n');
-
         let mut file = open_append_0600_nofollow(&self.path)?;
-        file.write_all(&line)?;
+        // The lock is released when this descriptor is closed, including errors.
+        #[cfg(unix)]
+        lock_file(&file, libc::LOCK_EX)?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut high_water = 0u64;
+        let needs_newline = scan_records(&file, |event| {
+            high_water = high_water.max(event.seq);
+            true
+        })?;
+        let seq = high_water.checked_add(1).ok_or_else(|| {
+            io::Error::other("event sequence exhausted")
+        })?;
+        let event = EventEnvelope { seq, ts_ms, kind: kind.to_string(), payload };
+        let mut bytes = Vec::new();
+        if needs_newline {
+            bytes.push(b'\n');
+        }
+        serde_json::to_writer(&mut bytes, &event)?;
+        bytes.push(b'\n');
+        file.write_all(&bytes)?;
         file.sync_data()?;
-        self.next_seq += 1;
-        Ok(env)
+        Ok(event)
     }
 
     /// Reads up to `limit` events strictly after `after_seq`, returning `(events, new_cursor_seq)`.
@@ -78,28 +97,27 @@ impl EventLog {
         after_seq: u64,
         limit: usize,
     ) -> Result<(Vec<EventEnvelope>, u64), CoreError> {
-        if !self.path.exists() || limit == 0 {
+        if limit == 0 {
             return Ok((Vec::new(), after_seq));
         }
-        let file = open_read_nofollow(&self.path)?;
-        let reader = BufReader::new(file);
+        let file = match open_read_nofollow(&self.path) {
+            Ok(file) => file,
+            Err(CoreError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), after_seq));
+            }
+            Err(err) => return Err(err),
+        };
+        #[cfg(unix)]
+        lock_file(&file, libc::LOCK_SH)?;
         let mut out = Vec::new();
         let mut cursor = after_seq;
-        for line_res in reader.lines() {
-            let line = line_res?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        scan_records(&file, |event| {
+            if event.seq > cursor {
+                cursor = event.seq;
+                out.push(event);
             }
-            let env: EventEnvelope = serde_json::from_str(trimmed)?;
-            if env.seq > after_seq {
-                cursor = cursor.max(env.seq);
-                out.push(env);
-                if out.len() >= limit {
-                    break;
-                }
-            }
-        }
+            out.len() < limit
+        })?;
         Ok((out, cursor))
     }
 }

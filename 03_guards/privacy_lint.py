@@ -245,6 +245,8 @@ def _iter_scannable_files(root: Path) -> Iterable[Path]:
             yield root
         return
 
+    cargo_target = root / "target"
+    has_cargo_artifacts = (root / "Cargo.toml").is_file() and (cargo_target / "CACHEDIR.TAG").is_file()
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(
             d
@@ -255,6 +257,9 @@ def _iter_scannable_files(root: Path) -> Iterable[Path]:
             if fname in SKIP_FILE_NAMES or fname.startswith("._") or fname.endswith(SKIP_SUFFIXES):
                 continue
             fpath = Path(dirpath) / fname
+            # Cargo dep-info records absolute source paths by design.
+            if has_cargo_artifacts and fname.endswith(".d") and cargo_target in fpath.parents:
+                continue
             if fpath.is_symlink() or not fpath.is_file():
                 continue
             if _is_binary_file(fpath):
