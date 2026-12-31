@@ -590,9 +590,10 @@ class HealArbiter:
 
         patch_path = Path(finding.patch_diff_path)
         if not patch_path.is_absolute():
-            patch_path = (self.repo_dir / patch_path).resolve()
+            patch_path = (eff_finding_base / patch_path).resolve()
 
-        if not patch_path.is_file():
+        patch_bytes = patch_path.read_bytes() if patch_path.is_file() else b""
+        if not patch_bytes.strip():
             raw_rel = raw_patch_diff_path or finding.patch_diff_path
             raw_p = Path(raw_rel)
             if raw_p.is_absolute():
@@ -604,7 +605,7 @@ class HealArbiter:
             exists_finding = from_finding_dir.is_file()
             exists_repo = from_repo_dir.is_file()
             hint = (
-                f"Patch diff not found via finding_base_dir: {str(from_finding_dir)!r} (exists={exists_finding}); "
+                f"Patch diff missing or empty via finding_base_dir: {str(from_finding_dir)!r} (exists={exists_finding}); "
                 f"via repo_dir: {str(from_repo_dir)!r} (exists={exists_repo}). "
                 "Remember: finding.patch_diff_path resolves relative to the finding file's directory (finding_base_dir), not repo_dir."
             )
@@ -628,19 +629,6 @@ class HealArbiter:
                 total_duration_sec=round(time.monotonic() - started, 6),
                 gates=gates,
                 diagnostics=diagnostics,
-            )
-
-        patch_bytes = patch_path.read_bytes()
-        if not patch_bytes.strip():
-            return ArbiterDecision(
-                finding_id=finding.id,
-                verdict="DROPPED",
-                reason="missing_or_empty_patch",
-                patch_sha256=None,
-                base_revision=self.vcs.current_revision(self.repo_dir),
-                sandbox_no_net=self.sandbox_no_net,
-                total_duration_sec=round(time.monotonic() - started, 6),
-                gates=gates,
             )
 
         patch_sha256 = hashlib.sha256(patch_bytes).hexdigest()

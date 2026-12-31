@@ -147,7 +147,7 @@ def render_profile_block(bin_dir: Union[str, Path], policy_path: Optional[Union[
 
 
 def _escape_dockerfile_double_quoted(val: str) -> str:
-    return val.replace("\\", "\\\\").replace('"', '\\"')
+    return val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
 
 
 def render_persist_hint(
@@ -614,6 +614,18 @@ def activate(
     if eff_state_file.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink state file: {eff_state_file}")
 
+    created_dirs: List[Path] = []
+    for target in (eff_bin_dir, eff_profile.parent if eff_profile else None, eff_state_file.parent):
+        if target is None:
+            continue
+        missing = []
+        while not target.exists() and not target.is_symlink():
+            missing.append(target)
+            target = target.parent
+        for directory in reversed(missing):
+            if directory not in created_dirs:
+                created_dirs.append(directory)
+
     rollback_stack: List[Callable[[], None]] = []
 
     def _run_rollback() -> None:
@@ -622,10 +634,14 @@ def activate(
                 fn()
             except Exception:
                 pass
+        for directory in reversed(created_dirs):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
 
     try:
         # Step 2: Snapshot & atomically install shims into bin_dir
-        bin_dir_existed = eff_bin_dir.exists()
         shim_backups: Dict[Path, Optional[Tuple[str, Any]]] = {}
         for cmd in validated_cmds:
             p = eff_bin_dir / cmd
@@ -633,37 +649,33 @@ def activate(
                 shim_backups[p] = ("symlink", os.readlink(p))
             elif p.is_file():
                 shim_backups[p] = ("file", (p.read_bytes(), stat.S_IMODE(os.lstat(p).st_mode)))
-            elif p.is_dir():
-                shim_backups[p] = ("directory", None)
+            elif p.exists():
+                # The generator refuses existing directories and other non-regular entries.
+                shim_backups[p] = ("untouched", None)
             else:
                 shim_backups[p] = None
 
         def _rollback_shims() -> None:
             for p, backup in shim_backups.items():
-                if backup is None:
-                    try:
+                try:
+                    if backup is None:
                         p.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                else:
+                        continue
                     kind, payload_val = backup
                     if kind == "symlink":
-                        try:
-                            if p.exists() or p.is_symlink():
-                                p.unlink(missing_ok=True)
-                            os.symlink(str(payload_val), str(p))
-                        except OSError:
-                            pass
+                        if p.is_symlink() and os.readlink(p) == payload_val:
+                            continue
+                        p.unlink(missing_ok=True)
+                        p.symlink_to(payload_val)
                     elif kind == "file":
                         orig_bytes, orig_mode = payload_val
-                        _atomic_write_bytes(p, orig_bytes, mode=orig_mode)
-                    elif kind == "directory":
-                        pass
-            if not bin_dir_existed:
-                try:
-                    eff_bin_dir.rmdir()
+                        if not (not p.is_symlink() and p.is_file()
+                                and stat.S_IMODE(p.lstat().st_mode) == orig_mode
+                                and p.read_bytes() == orig_bytes):
+                            _atomic_write_bytes(p, orig_bytes, mode=orig_mode)
                 except OSError:
-                    pass
+                    # Preserve the original activation error and try the remaining shims.
+                    continue
 
         rollback_stack.append(_rollback_shims)
         sg_mod.generate_shims(
@@ -792,6 +804,16 @@ def activate(
     }
 
 
+def _is_recorded_shim(path: Path, record: Mapping[str, Any], shim_module: ModuleType) -> bool:
+    digest = record.get("sha256")
+    if not digest or not shim_module._is_vesper_managed_shim(path):
+        return False
+    try:
+        return _file_sha256(path) == digest
+    except OSError:
+        return False
+
+
 def deactivate(
     *,
     state_file: Optional[Union[str, Path]] = None,
@@ -861,7 +883,7 @@ def deactivate(
             sp = Path(info["path"])
             if not sp.exists() and not sp.is_symlink():
                 continue
-            if sg_mod._is_vesper_managed_shim(sp):
+            if _is_recorded_shim(sp, info, sg_mod) or (force and sg_mod._is_vesper_managed_shim(sp)):
                 shims_to_remove.append(sp)
             else:
                 skipped_shims.append(str(sp))
@@ -983,6 +1005,12 @@ def inspect_activation_status(
     path_shadowed_commands: List[str] = []
     shim_drift = False
     env_path = eff_env.get("PATH", "")
+    if cwd is not None:
+        # Keep symlink components intact: the OS resolves relative PATH entries
+        # against the requested working directory.
+        env_path = os.pathsep.join(
+            os.path.join(os.fspath(cwd), part) for part in env_path.split(os.pathsep)
+        )
 
     for cmd, info in shims_map.items():
         if not isinstance(info, Mapping) or not isinstance(info.get("path"), str):
@@ -990,15 +1018,11 @@ def inspect_activation_status(
             path_shadowed_commands.append(str(cmd))
             continue
         sp = Path(info["path"])
-        recorded_sha = str(info.get("sha256", ""))
-        if not sg_mod._is_vesper_managed_shim(sp):
-            shim_drift = True
-        else:
-            try:
-                if recorded_sha and _file_sha256(sp) != recorded_sha:
-                    shim_drift = True
-            except OSError:
+        try:
+            if not _is_recorded_shim(sp, info, sg_mod) or stat.S_IMODE(sp.lstat().st_mode) != sg_mod.SHIM_FILE_MODE:
                 shim_drift = True
+        except OSError:
+            shim_drift = True
 
         resolved_in_path = shutil.which(str(cmd), path=env_path)
         if resolved_in_path is not None:

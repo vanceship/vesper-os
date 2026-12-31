@@ -26,6 +26,7 @@ from types import ModuleType
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 SHIM_MARKER_PREFIX = "# VesperOS-Managed-Shim:"
+SHIM_FILE_MODE = 0o755
 SHIM_MARKER = "# VesperOS-Managed-Shim: v1"
 BOUNDARY_NOTE = (
     "Shims intercept PATH-resolved command invocations only "
@@ -237,7 +238,7 @@ def _atomic_write_executable(dest_path: Path, content: str) -> None:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp_path, 0o755)
+        os.chmod(tmp_path, SHIM_FILE_MODE)
         os.replace(tmp_path, dest_path)
     except Exception:
         try:
@@ -327,6 +328,8 @@ def generate_shims(
             if dest.is_symlink() or dest.exists():
                 if dest.is_dir() and not dest.is_symlink():
                     raise IsADirectoryError(f"Refusing to overwrite directory: {dest}")
+                if not dest.is_symlink() and not dest.is_file():
+                    raise OSError(f"Refusing to overwrite non-regular path: {dest}")
                 if not force and not _is_vesper_managed_shim(dest):
                     raise FileExistsError(
                         f"Refusing to overwrite existing non-VesperOS file at {dest}; pass --force to override"

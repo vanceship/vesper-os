@@ -353,7 +353,7 @@ vesper activate --dry-run --persist-hint
 vesper doctor --require-active --json
 VESPER_REQUIRE_ACTIVE=1 vesper doctor --json
 
-# Cleanly remove managed shims, verified profile block, and state file (refuses user-edited blocks unless --force)
+# Remove verified shims, profile block and state. Use --force to remove a modified block or marked shim.
 vesper deactivate --json
 ```
 

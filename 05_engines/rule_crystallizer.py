@@ -1083,10 +1083,10 @@ def _extract_byte_limit(text: str) -> int:
     unit = (m.group(2) or m.group(4) or "b").lower()
     val = int(num_str.replace(",", ""))
     if unit in ("kb", "kib"):
-        return max(64, val * 1024)
+        return val * 1024
     if unit in ("mb", "mib"):
-        return max(64, val * 1024 * 1024)
-    return max(64, val)
+        return val * 1024 * 1024
+    return val
 
 
 def _classify_prompt_clause(text: str) -> Tuple[str, bool, Optional[Dict[str, Any]], Optional[str], bool]:
@@ -1094,9 +1094,11 @@ def _classify_prompt_clause(text: str) -> Tuple[str, bool, Optional[Dict[str, An
     lex = _load_rule_lexicon()
     anchors = lex.extract_hard_anchors(text)
     backticks = anchors["backticks"]
-    has_subjective = lex.has_subjective_cue(text) or bool(_JUDGMENT_SIGNAL_RE.search(text))
-    has_mandatory = lex.has_mandatory_cue(text)
-    has_prohibition = lex.has_prohibition_cue(text)
+    literals = backticks + anchors["quoted"]
+    prose = lex.without_inline_literals(text)
+    has_subjective = lex.has_subjective_cue(prose) or bool(_JUDGMENT_SIGNAL_RE.search(prose))
+    has_prohibition = lex.has_prohibition_cue(prose)
+    has_mandatory = lex.has_mandatory_cue(prose) or has_prohibition
     has_anchor = lex.has_hard_anchor(anchors)
 
     # Two-stage gate: mechanical classification requires BOTH a mandatory/prohibition modal cue
@@ -1104,26 +1106,27 @@ def _classify_prompt_clause(text: str) -> Tuple[str, bool, Optional[Dict[str, An
     # is always protected as judgment (`protected_judgment: True`).
     if has_mandatory and has_anchor:
         # 1. Explicit byte/size ceiling -> max_file_bytes
-        if lex.BYTE_THRESHOLD_RE.search(text) or (
-            _BYTE_LIMIT_RE.search(text)
-            and any(w in text.lower() for w in ("byte", "kb", "mb", "size", "budget", "ceiling", "limit"))
+        if lex.BYTE_THRESHOLD_RE.search(prose) or (
+            _BYTE_LIMIT_RE.search(prose)
+            and any(w in prose.lower() for w in ("byte", "kb", "mb", "size", "budget", "ceiling", "limit"))
         ):
-            limit = _extract_byte_limit(text)
-            path_cands = [bt for bt in backticks if ("." in bt or "/" in bt) and " " not in bt]
-            if not path_cands:
-                path_cands = [p for p in anchors["paths"] if "." in p or "/" in p]
-            spec = {
-                "kind": "max_file_bytes",
-                "params": {"max_bytes": limit, "paths": path_cands or ["AGENTS.md"]},
-            }
-            return "mechanical", True, spec, None, False
+            limit = _extract_byte_limit(prose)
+            if limit > 0:
+                path_cands = [value for value in literals if "." in value or "/" in value]
+                if not path_cands:
+                    path_cands = [p for p in anchors["paths"] if "." in p or "/" in p]
+                spec = {
+                    "kind": "max_file_bytes",
+                    "params": {"max_bytes": limit, "paths": path_cands or ["AGENTS.md"]},
+                }
+                return "mechanical", True, spec, None, False
 
         # 2. Required JSON keys -> require_json_keys
-        if lex.JSON_KEY_SIGNAL_RE.search(text) or _JSON_KEY_SIGNAL_RE.search(text):
-            file_cands = [bt for bt in backticks if bt.endswith(".json")]
+        if lex.JSON_KEY_SIGNAL_RE.search(prose) or _JSON_KEY_SIGNAL_RE.search(prose):
+            file_cands = [value for value in literals if value.endswith(".json")]
             if not file_cands:
                 file_cands = [p for p in anchors["paths"] if p.endswith(".json")]
-            key_cands = [bt for bt in backticks if not bt.endswith(".json") and " " not in bt and "/" not in bt]
+            key_cands = [value for value in literals if not value.endswith(".json") and "/" not in value]
             spec = {
                 "kind": "require_json_keys",
                 "params": {
@@ -2383,22 +2386,18 @@ def init_rule_spec(
     }
 
 
-def _atomic_write_json_file(target_path: Path, doc: Mapping[str, Any]) -> None:
+def _atomic_write_rule_bytes(target_path: Path, data: bytes, mode: int) -> None:
     import tempfile
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    orig_mode: Optional[int] = None
-    if target_path.is_file() and not target_path.is_symlink():
-        orig_mode = stat.S_IMODE(target_path.lstat().st_mode)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target_path.name}.vesper_ledger_", dir=str(target_path.parent))
     tmp_p = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        if orig_mode is not None:
-            os.chmod(tmp_p, orig_mode)
+        os.chmod(tmp_p, mode)
         os.replace(tmp_p, target_path)
     except Exception:
         try:
@@ -2406,6 +2405,14 @@ def _atomic_write_json_file(target_path: Path, doc: Mapping[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_write_json_file(target_path: Path, doc: Mapping[str, Any]) -> None:
+    mode = 0o600
+    if target_path.is_file() and not target_path.is_symlink():
+        mode = stat.S_IMODE(target_path.lstat().st_mode)
+    data = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_rule_bytes(target_path, data, mode)
 
 
 def apply_rule_spec(
@@ -2533,9 +2540,10 @@ def apply_rule_spec(
                     p.unlink(missing_ok=True)
                 else:
                     orig_bytes, orig_mode = backup
-                    p.parent.mkdir(parents=True, exist_ok=True)
-                    p.write_bytes(orig_bytes)
-                    os.chmod(p, orig_mode)
+                    if (not p.is_file() or p.is_symlink()
+                            or stat.S_IMODE(p.lstat().st_mode) != orig_mode
+                            or p.read_bytes() != orig_bytes):
+                        _atomic_write_rule_bytes(p, orig_bytes, orig_mode)
             except OSError:
                 pass
         for d in reversed(created_dirs):

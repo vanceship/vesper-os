@@ -1257,6 +1257,12 @@ def analyze_inline_python_ast(
             path_node = node.args[0] if node.args else kw_map.get("path")
             path_str = _eval_ast_str(path_node, env_vars, import_aliases) if path_node is not None else None
             if cname in ("shutil.rmtree", "rmtree"):
+                dir_fd = kw_map.get("dir_fd")
+                if dir_fd is not None and not (isinstance(dir_fd, ast.Constant) and dir_fd.value is None):
+                    findings["g3_reason"] = (
+                        "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Cannot resolve a directory-relative shutil.rmtree safely."
+                    )
+                    return findings
                 if not path_str:
                     findings["g3_reason"] = (
                         "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Inline Python executes dynamic shutil.rmtree."

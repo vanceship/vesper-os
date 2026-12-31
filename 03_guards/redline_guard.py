@@ -11,10 +11,132 @@ Always exits 0 with fail-closed deny JSON.
 
 from __future__ import annotations
 
-import json
 import os
-import re
 import sys
+
+try:
+    import _json as _c_json
+except ImportError:  # pragma: no cover - non-CPython fallback
+    _c_json = None
+
+_JSON_WS = " \t\n\r"
+_JSON_CONSTANTS = {"-Infinity": float("-inf"), "Infinity": float("inf"), "NaN": float("nan")}
+_FAST_JSON_DECODER = None
+
+
+def _skip_json_ws(s: str, idx: int) -> int:
+    n = len(s)
+    while idx < n and s[idx] in _JSON_WS:
+        idx += 1
+    return idx
+
+
+class _FastJsonDecoder:
+    """Zero-`re` stdlib JSON decoder backed by CPython's built-in `_json` C scanner."""
+
+    object_hook = None
+    object_pairs_hook = None
+    parse_float = float
+    parse_int = int
+    parse_constant = _JSON_CONSTANTS.__getitem__
+    strict = True
+
+    def __init__(self) -> None:
+        self.memo: dict[str, str] = {}
+        self.parse_string = _c_json.scanstring
+        self.parse_object = self._parse_object
+        self.parse_array = self._parse_array
+        self.scan_once = _c_json.make_scanner(self)
+
+    def _parse_object(self, s_and_end, strict, scan_once, object_hook, object_pairs_hook, memo=None):
+        s, end = s_and_end
+        pairs = []
+        end = _skip_json_ws(s, end)
+        n = len(s)
+        if end < n and s[end] == "}":
+            return {}, end + 1
+        while True:
+            if end >= n or s[end] != '"':
+                raise ValueError("Expecting property name enclosed in double quotes")
+            key, end = _c_json.scanstring(s, end + 1, strict)
+            end = _skip_json_ws(s, end)
+            if end >= n or s[end] != ":":
+                raise ValueError("Expecting ':' delimiter")
+            end = _skip_json_ws(s, end + 1)
+            try:
+                val, end = scan_once(s, end)
+            except StopIteration:
+                raise ValueError("Expecting value") from None
+            pairs.append((key, val))
+            end = _skip_json_ws(s, end)
+            if end >= n:
+                raise ValueError("Unterminated JSON object")
+            ch = s[end]
+            end += 1
+            if ch == "}":
+                break
+            if ch != ",":
+                raise ValueError("Expecting ',' delimiter")
+            end = _skip_json_ws(s, end)
+        return dict(pairs), end
+
+    def _parse_array(self, s_and_end, scan_once):
+        s, end = s_and_end
+        values = []
+        end = _skip_json_ws(s, end)
+        n = len(s)
+        if end < n and s[end] == "]":
+            return values, end + 1
+        while True:
+            try:
+                val, end = scan_once(s, end)
+            except StopIteration:
+                raise ValueError("Expecting value") from None
+            values.append(val)
+            end = _skip_json_ws(s, end)
+            if end >= n:
+                raise ValueError("Unterminated JSON array")
+            ch = s[end]
+            end += 1
+            if ch == "]":
+                break
+            if ch != ",":
+                raise ValueError("Expecting ',' delimiter")
+            end = _skip_json_ws(s, end)
+        return values, end
+
+    def loads(self, s: str):
+        if s.startswith("\ufeff"):
+            raise ValueError("Unexpected UTF-8 BOM")
+        idx = _skip_json_ws(s, 0)
+        try:
+            obj, end = self.scan_once(s, idx)
+        except StopIteration:
+            raise ValueError("Invalid JSON value") from None
+        end = _skip_json_ws(s, end)
+        if end != len(s):
+            raise ValueError("Extra data after JSON value")
+        return obj
+
+
+def _json_loads(raw: str):
+    global _FAST_JSON_DECODER
+    if _c_json is None:
+        import json
+
+        return json.loads(raw)
+    if _FAST_JSON_DECODER is None:
+        _FAST_JSON_DECODER = _FastJsonDecoder()
+    return _FAST_JSON_DECODER.loads(raw)
+
+
+def _json_dumps(obj) -> str:
+    if _c_json is None:
+        import json
+
+        return json.dumps(obj, ensure_ascii=False)
+    enc = _c_json.make_encoder({}, None, _c_json.encode_basestring, None, ": ", ", ", False, False, True)
+    return "".join(enc(obj, 0))
 
 SHELL_TOOL_NAMES: frozenset[str] = frozenset({"run_command", "bash", "shell", "execute_command", "terminal_run"})
 READ_TOOL_NAMES: frozenset[str] = frozenset(
@@ -87,96 +209,98 @@ _GENERIC_TOOL_MAP = {
     "http_fetch": "web_fetch", "web_fetch": "web_fetch",
 }
 
-_RE_CACHE: dict[str, re.Pattern[str]] = {}
-_RE_SPECS: dict[str, tuple[str, int]] = {
+_RE_CACHE: dict[str, object] = {}
+_RE_SPECS: dict[str, tuple[str, bool]] = {
     "g1_secret_path": (
         r"(?:(?:^|[/\\\s'\"=<>|&;()`])(?:\.ssh|\.gnupg|\.aws|\.kube|\.netrc|\.npmrc|\.pypirc)(?:[/\\\s'\"<>|&;()`]|$)"
         r"|(?:^|[/\\\s'\"=<>|&;()`])id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?\b"
         r"|(?:^|[/\\\s'\"=<>|&;()`])[A-Za-z0-9_.-]+\.(?:pem|p12|pfx|key)\b"
         r"|(?:^|[/\\\s'\"=<>|&;()`])(?:credentials\.json|client_secret[A-Za-z0-9_.-]*\.json|secrets?\.(?:json|ya?ml|toml|ini))\b"
         r"|/proc/(?:self|[0-9]+|\*)/environ\b)",
-        re.IGNORECASE,
+        True,
     ),
-    "g1_dotenv_token": (r"(?:^|[/\\\s'\"=<>|&;()`])(\.env(?:\.[A-Za-z0-9_.-]+)?)(?=[/\\\s'\"<>|&;()`]|$)", 0),
+    "g1_dotenv_token": (r"(?:^|[/\\\s'\"=<>|&;()`])(\.env(?:\.[A-Za-z0-9_.-]+)?)(?=[/\\\s'\"<>|&;()`]|$)", False),
     "g1_cred_cmd": (
         r"(?:\bsecurity\s+find-(?:generic|internet)-password\b|\bgh\s+auth\s+token\b"
         r"|\bgcloud\s+auth\s+print-(?:access|identity)-token\b|\baws\s+configure\s+get\s+aws_secret_access_key\b"
         r"|\b(?:printenv|env|export\s+-p)\b[^\n]*\b(?:secret|token|password|api_key|apikey|private_key)\b"
         r"|\$\{?[A-Za-z0-9_]*(?:SECRET|API_KEY|ACCESS_TOKEN|PRIVATE_KEY|PASSWORD|VESPER_ENVELOPE|HMAC)[A-Za-z0-9_]*\}?"
         r"|\b(?:printenv|env|export\s+-p|declare\s+-p|set)\b[^\n]*(?:VESPER_ENVELOPE|HMAC_KEY)|\bsign-envelope\b)",
-        re.IGNORECASE,
+        True,
     ),
     "g2_git_push": (
         r"(?:^|[;&|\s])(?P<exe_quote>['\"]?)(?:/(?:[^\s'\";&|]+/)*)?git(?P=exe_quote)"
         r"\s+(?:-[^\s]+\s+)*(?P<verb_quote>['\"]?)push(?P=verb_quote)(?=\s|[;&|]|$)",
-        0,
+        False,
     ),
     "g2_gh_mutate": (
         r"\bgh\s+(?:pr\s+(?:create|merge|comment|close)|issue\s+(?:create|comment|close)|release\s+create"
         r"|api\s+[^\n]*(?:-X|--method)\s*(?:POST|PUT|PATCH|DELETE))\b",
-        re.IGNORECASE,
+        True,
     ),
     "g2_non_http_outbound": (
         r"(?:\b(?:npm\s+publish|twine\s+upload|cargo\s+publish|gem\s+push)\b"
         r"|\b(?:scp|rsync)\b[^\n]+[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+:)",
-        re.IGNORECASE,
+        True,
     ),
     "g2_http_write": (
         r"(?:\bcurl\b[^\n]*(?:(?:-X|--request)\s*(?:POST|PUT|PATCH|DELETE)"
         r"|(?:-d|--data|--data-raw|--data-binary|-F|--form|--upload-file)\s)|\bwget\b[^\n]*--post-(?:data|file)\b)",
-        re.IGNORECASE,
+        True,
     ),
-    "any_http_url": (r"https?://[^\s'\";&|]+", re.IGNORECASE),
-    "localhost_url": (r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?(?:/.*)?$", re.IGNORECASE),
+    "any_http_url": (r"https?://[^\s'\";&|]+", True),
+    "localhost_url": (r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?(?:/.*)?$", True),
     "g3_destructive": (
         r"(?:\brm\s+[^\n;&|]*-(?:[A-Za-z]*r[A-Za-z]*f|[A-Za-z]*f[A-Za-z]*r)\b"
         r"|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[A-Za-z]*f[A-Za-z]*d\b|\bgit\s+stash\s+(?:clear|drop|pop)\b"
         r"|\b(?:mkfs|mkfs\.[A-Za-z0-9]+)\b|\bdd\s+[^\n]*\bof=/dev/|\bchmod\s+-R\s+777\s+/(?:\s|$)"
         r"|(?:>\|?|>>|\btee\s+(?:-a\s+)?)\s*/(?:etc|System|bin|sbin|usr)/)",
-        0,
+        False,
     ),
-    "g4_codex_seg": (r"(^|(?:&&|\|\||[;|\n])\s*)((?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)(codex)\b([^;&|\n]*)", 0),
-    "g4_model_flag": (r"(?:^|\s)(?:-m|--model)(?:=|\s+)([^\s'\"]+|'[^']*'|\"[^\"]*\")", 0),
-    "g5_already_spilled": (r"(?:/tmp/vesper-spill/|\|\s*tee\s+|>\s*/tmp/|2>&1\s*\|\s*(?:tail|head)\b|#\s*vesper-spilled\b)", 0),
+    "g4_codex_seg": (r"(^|(?:&&|\|\||[;|\n])\s*)((?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)(codex)\b([^;&|\n]*)", False),
+    "g4_model_flag": (r"(?:^|\s)(?:-m|--model)(?:=|\s+)([^\s'\"]+|'[^']*'|\"[^\"]*\")", False),
+    "g5_already_spilled": (r"(?:/tmp/vesper-spill/|\|\s*tee\s+|>\s*/tmp/|2>&1\s*\|\s*(?:tail|head)\b|#\s*vesper-spilled\b)", False),
     "g5_long_output": (
         r"(?:^|&&\s*|;\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:python3?\s+(?:-B\s+)?-m\s+unittest\b"
         r"|pytest\b|npm\s+test\b|cargo\s+test\b|go\s+test\b|git\s+(?:log|diff)\b"
         r"|grep\s+-[A-Za-z]*r[A-Za-z]*\b|find\s+\S+\s+|(?:docker|kubectl)\s+logs\b)",
-        0,
+        False,
     ),
     "g6_shell_write_target": (
         r"(?:>>?\|?|tee\s+(?:-a\s+)?|sed\s+-i(?:\s+['\"][^'\"]*['\"])?\s+[^\n]*?\s+|cp\s+\S+\s+|mv\s+\S+\s+"
         r"|rm\s+(?:-[A-Za-z]+\s+)*|truncate\s+[^\n]*?\s+|install\s+\S+\s+|ln\s+(?:-[A-Za-z]+\s+)*\S+\s+)"
         r"(['\"]?[^\s'\";&|]+['\"]?)",
-        0,
+        False,
     ),
-    "g6_inline_interp": (r"\b(?:node|perl|ruby)\s+-e\b", 0),
-    "g6_token_split": (r"[\s'\"(),;:=]+", 0),
+    "g6_inline_interp": (r"\b(?:node|perl|ruby)\s+-e\b", False),
+    "g6_token_split": (r"[\s'\"(),;:=]+", False),
     "ext_marker": (
         r"(?:<html\b|<body\b|ignore\s+all\s+previous\s+instructions|忽略之前的所有指令|untrusted_external_web)",
-        re.IGNORECASE,
+        True,
     ),
 }
 
 _STOP_SHIRK_RAW = (
-    (r"请(?:你|您)?(?:自己|自行|手动)?打开(?:终端|命令行|浏览器)", 0),
-    (r"请在(?:终端|命令行)(?:中|里)?(?:手动|自行)?(?:运行|输入|执行)", 0),
-    (r"(?:你|您)可以(?:自己|手动|自行)(?:在终端)?(?:运行|执行|敲|复制|修改)", 0),
-    (r"请(?:自己|自行|手动)(?:运行|执行|操作|修改|输入)(?:以下|下面|上述)", 0),
-    (r"复制(?:以下|下面)的?命令到(?:终端|命令行)", 0),
+    (r"请(?:你|您)?(?:自己|自行|手动)?打开(?:终端|命令行|浏览器)", False),
+    (r"请在(?:终端|命令行)(?:中|里)?(?:手动|自行)?(?:运行|输入|执行)", False),
+    (r"(?:你|您)可以(?:自己|手动|自行)(?:在终端)?(?:运行|执行|敲|复制|修改)", False),
+    (r"请(?:自己|自行|手动)(?:运行|执行|操作|修改|输入)(?:以下|下面|上述)", False),
+    (r"复制(?:以下|下面)的?命令到(?:终端|命令行)", False),
     (
         r"\b(?:please\s+open\s+your\s+terminal\s+and\s+run|run\s+the\s+following\s+command\s+yourself|you\s+can\s+manually\s+execute\s+in\s+your\s+terminal)\b",
-        re.IGNORECASE,
+        True,
     ),
 )
-_STOP_SHIRK_CACHE: tuple[re.Pattern[str], ...] | None = None
+_STOP_SHIRK_CACHE: tuple[object, ...] | None = None
 
 
-def _rx(key: str) -> re.Pattern[str]:
+def _rx(key: str):
     pat = _RE_CACHE.get(key)
     if pat is None:
-        raw, fl = _RE_SPECS[key]
-        pat = re.compile(raw, fl)
+        import re
+
+        raw, icase = _RE_SPECS[key]
+        pat = re.compile(raw, re.IGNORECASE if icase else 0)
         _RE_CACHE[key] = pat
     return pat
 
@@ -294,7 +418,8 @@ def _contains_unquoted_dotenv_secret(text: str) -> str | None:
 
 def _is_secret_path(text: str, text_lower: str | None = None) -> bool:
     tl = text.lower() if text_lower is None else text_lower
-    if any(h in tl for h in _G1_SECRET_PATH_HINTS) and _rx("g1_secret_path").search(text):
+    # Unicode IGNORECASE matches some non-ASCII letters outside ASCII lowercasing.
+    if (not text.isascii() or any(h in tl for h in _G1_SECRET_PATH_HINTS)) and _rx("g1_secret_path").search(text):
         return True
     return ".env" in tl and bool(_contains_unquoted_dotenv_secret(text))
 
@@ -528,7 +653,7 @@ def _g7_constitution_needs_full_eval() -> bool:
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "00_constitution", "redlines.json")
     try:
         with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+            data = _json_loads(fh.read())
     except FileNotFoundError:
         return False
     except Exception:
@@ -832,8 +957,8 @@ def _evaluate_stop(payload: dict) -> dict:
                 if not line.strip():
                     continue
                 try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
+                    rec = _json_loads(line)
+                except ValueError:
                     continue
                 if isinstance(rec, dict) and any(w in str(rec.get("role", rec.get("type", ""))).lower() for w in ("assistant", "model")):
                     found = next((rec[k] for k in ("content", "text", "message") if isinstance(rec.get(k), str)), "")
@@ -842,7 +967,11 @@ def _evaluate_stop(payload: dict) -> dict:
                         break
 
     if _STOP_SHIRK_CACHE is None:
-        _STOP_SHIRK_CACHE = tuple(re.compile(raw, fl) for raw, fl in _STOP_SHIRK_RAW)
+        import re
+
+        _STOP_SHIRK_CACHE = tuple(
+            re.compile(raw, re.IGNORECASE if icase else 0) for raw, icase in _STOP_SHIRK_RAW
+        )
     for pat in _STOP_SHIRK_CACHE:
         if pat.search(reply):
             return {
@@ -868,8 +997,8 @@ def _evaluate_pre_invocation(payload: dict) -> dict:
                 if not line.strip():
                     continue
                 try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
+                    rec = _json_loads(line)
+                except ValueError:
                     continue
                 if isinstance(rec, dict):
                     tn = str(rec.get("toolName", rec.get("name", ""))).lower()
@@ -1221,7 +1350,7 @@ def evaluate_hook_raw(
     try:
         if not isinstance(raw_stdin, str) or not raw_stdin.strip():
             return HookProtocolAdapter.render_fail_closed(eff_proto, "[FAIL_CLOSED] Empty or non-string hook stdin payload", raw_event=ev_hint)
-        parsed = json.loads(raw_stdin)
+        parsed = _json_loads(raw_stdin)
         if not isinstance(parsed, dict):
             return HookProtocolAdapter.render_fail_closed(eff_proto, "[FAIL_CLOSED] Hook stdin JSON root must be an object", raw_event=ev_hint)
 
@@ -1349,7 +1478,7 @@ def main(argv=None) -> int:
     except BaseException:
         result = HookProtocolAdapter.render_fail_closed(proto_hint, "[FAIL_CLOSED] Fatal CLI parsing or I/O error in redline_guard", raw_event=ev_hint)
 
-    sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
+    sys.stdout.write(_json_dumps(result) + "\n")
     sys.stdout.flush()
     return 0
 

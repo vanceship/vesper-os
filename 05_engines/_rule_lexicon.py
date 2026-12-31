@@ -14,7 +14,13 @@ from typing import Dict, List
 # Sentence boundary punctuation: English `. ; ! ?` and CJK full-stop / semicolon / exclamation / question.
 CJK_SENTENCE_SEPS = "\u3002\uff1b\uff01\uff1f"
 LIST_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
-BACKTICK_RE = re.compile(r"`([^`]+)`")
+INLINE_LITERAL_RE = re.compile(
+    r"\x60(?P<code>[^\x60]+)\x60"
+    r'|"(?P<double>(?:\\.|[^"\\])*)"'
+    r"|(?<!\w)'(?P<single>(?:\\.|[^'\\])*)'(?!\w)"
+    r"|\u201c(?P<curly_double>[^\u201d]+)\u201d"
+    r"|\u2018(?P<curly_single>[^\u2019]+)\u2019"
+)
 
 # English mandatory and prohibition modal cues.
 EN_PROHIBITION_RE = re.compile(
@@ -162,7 +168,7 @@ WRITE_SCOPE_SIGNAL_RE = re.compile(
 
 
 def split_clauses(text: str) -> List[str]:
-    """Split English and Chinese prose into clauses while preserving backtick spans."""
+    """Split English and Chinese prose while preserving quoted literals."""
     if not text or not text.strip():
         return []
     clauses: List[str] = []
@@ -171,42 +177,23 @@ def split_clauses(text: str) -> List[str]:
         if not line:
             continue
         buf: List[str] = []
-        in_bt = False
+        literal_ends = {match.start(): match.end() for match in INLINE_LITERAL_RE.finditer(line)}
         i = 0
         n = len(line)
         while i < n:
-            ch = line[i]
-            if ch == "`":
-                in_bt = not in_bt
-                buf.append(ch)
-                i += 1
+            end = literal_ends.get(i)
+            if end is not None:
+                buf.append(line[i:end])
+                i = end
                 continue
-            if not in_bt:
-                if ch in CJK_SENTENCE_SEPS or ch == ";":
-                    buf.append(ch)
-                    seg = "".join(buf).strip()
-                    if seg:
-                        clauses.append(seg)
-                    buf = []
-                    i += 1
-                    continue
-                if ch in ".!?" and (i + 1 == n or line[i + 1].isspace()):
-                    # Avoid splitting on version numbers or dotted filenames like `1.0` / `README.md`.
-                    prev = line[i - 1] if i > 0 else ""
-                    nxt = line[i + 1] if i + 1 < n else ""
-                    if ch == "." and prev.isdigit() and nxt.isdigit():
-                        buf.append(ch)
-                        i += 1
-                        continue
-                    buf.append(ch)
-                    seg = "".join(buf).strip()
-                    if seg:
-                        clauses.append(seg)
-                    buf = []
-                    i += 1
-                    continue
+            ch = line[i]
             buf.append(ch)
             i += 1
+            if ch in CJK_SENTENCE_SEPS or ch == ";" or (
+                ch in ".!?" and (i == n or line[i].isspace())
+            ):
+                clauses.append("".join(buf).strip())
+                buf = []
         rem = "".join(buf).strip()
         if rem:
             clauses.append(rem)
@@ -225,15 +212,23 @@ def has_subjective_cue(text: str) -> bool:
     return bool(EN_SUBJECTIVE_RE.search(text) or ZH_SUBJECTIVE_RE.search(text))
 
 
+def without_inline_literals(text: str) -> str:
+    """Blank literal contents while preserving text boundaries for cue matching."""
+    return INLINE_LITERAL_RE.sub(lambda match: " " * len(match[0]), text)
+
+
 def extract_hard_anchors(text: str) -> Dict[str, List[str]]:
-    """Extract machine-checkable anchors (backticks, paths, numeric thresholds, CLI flags, env vars)."""
-    backticks = [bt.strip() for bt in BACKTICK_RE.findall(text) if bt.strip()]
+    """Extract quoted literals, paths, numeric thresholds, CLI flags and env vars."""
+    literals = list(INLINE_LITERAL_RE.finditer(text))
+    backticks = [m["code"].strip() for m in literals if m["code"] and m["code"].strip()]
+    quoted = [m[0][1:-1] for m in literals if m["code"] is None and m[0][1:-1].strip()]
     paths = [m.group(0) for m in PATH_OR_EXT_ANCHOR_RE.finditer(text)]
     numeric_units = [m.group(0).strip() for m in NUMERIC_UNIT_ANCHOR_RE.finditer(text)]
     cli_flags = [m.group(0).strip() for m in CLI_FLAG_ANCHOR_RE.finditer(text)]
     env_vars = [m.group(0).strip() for m in ENV_VAR_ANCHOR_RE.finditer(text)]
     return {
         "backticks": backticks,
+        "quoted": quoted,
         "paths": paths,
         "numeric_units": numeric_units,
         "cli_flags": cli_flags,

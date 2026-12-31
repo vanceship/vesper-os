@@ -3871,7 +3871,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _attach_global_flags(p_deact, prefix="sub_")
     p_deact.add_argument("--state-file", type=Path, default=None, help="Activation state file path (default: $XDG_STATE_HOME/vesper/activation.json).")
-    p_deact.add_argument("--force", action="store_true", default=False, help="Remove managed profile block even if its hash was modified by the user.")
+    p_deact.add_argument("--force", action="store_true", default=False, help="Remove modified profile blocks and recorded shims that retain the managed marker.")
     p_deact.add_argument("--dry-run", action="store_true", default=False, help="Preview deactivation actions without modifying disk.")
 
     return parser

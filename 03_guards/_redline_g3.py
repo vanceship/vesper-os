@@ -348,12 +348,10 @@ def classify_recursive_delete_target(
             return _deny(f"Unable to inspect path segment {cur!r} safely (fail-closed).")
         if stat.S_ISLNK(lst.st_mode):
             return _deny(f"Symlink component rejected at {cur!r} during recursive deletion check.")
+        if lst.st_dev != root_dev:
+            return _deny(f"Cross-filesystem recursive deletion path segment {cur!r} is strictly denied.")
         if idx == len(matched_rel_segs) - 1:
             leaf_stat = lst
-
-    # Verify st_dev matches matched root's st_dev when target exists.
-    if leaf_stat is not None and leaf_stat.st_dev != root_dev:
-        return _deny(f"Cross-filesystem recursive deletion target {real_target!r} is strictly denied.")
 
     # Check configured protected paths strictly inside target (even if not currently present on disk).
     configured_hit = _check_configured_protected_descendants(real_target, lexical_abs, custom_policy)
