@@ -833,9 +833,11 @@ class TestV20G8ShimsHardenLexicon(unittest.TestCase):
         swap_target = self.ws / "swap_me.txt"
         swap_target.write_text("v1\n", encoding="utf-8")
         hm.harden(level="standard", protected_files=[swap_target], state_file=state_file, harden_state_file=wal_path, env=self._clean_env(), cwd=self.ws)
-        # Replace swap_target with a new inode
+        # Replace swap_target with a new inode (allocated while original inode is still live)
+        orig_swap_ino = os.lstat(swap_target).st_ino
         tmp_new = self.ws / "swap_new.txt"
         tmp_new.write_text("v2\n", encoding="utf-8")
+        self.assertNotEqual(os.lstat(tmp_new).st_ino, orig_swap_ino)
         os.chmod(tmp_new, 0o400)
         os.replace(tmp_new, swap_target)
         u_conf = hm.unharden(harden_state_file=wal_path, env=self._clean_env(), cwd=self.ws)

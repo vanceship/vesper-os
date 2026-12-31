@@ -717,10 +717,13 @@ class TestV20QaFixes(unittest.TestCase):
             self.assertIn(os.path.realpath(str(f1)), tracked)
             self.assertIn(os.path.realpath(str(f2)), tracked)
 
-            # Replacing f1 inode while WAL exists must fail closed on re-harden
-            os.chmod(f1, 0o644)
-            f1.unlink()
-            f1.write_text("new_inode", encoding="utf-8")
+            # Replacing f1 inode while WAL exists must fail closed on re-harden.
+            # Allocate replacement before replacing so Linux ext4/tmpfs cannot recycle orig_ino.
+            orig_ino = os.lstat(f1).st_ino
+            f1_new = home / "file_one_new.txt"
+            f1_new.write_text("new_inode", encoding="utf-8")
+            self.assertNotEqual(os.lstat(f1_new).st_ino, orig_ino)
+            os.replace(f1_new, f1)
             with self.assertRaises(ValueError):
                 hm.harden(level="standard", protected_files=[str(f1)], env=env)
 
