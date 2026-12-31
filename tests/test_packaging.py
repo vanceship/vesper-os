@@ -33,7 +33,7 @@ class TestStdlibPackaging(unittest.TestCase):
         self.assertIn('build-backend = "_vesper_build"', pyproject)
         self.assertIn('backend-path = ["."]', pyproject)
         self.assertIn('name = "vesper-os"', pyproject)
-        self.assertIn('version = "2.0.0"', pyproject)
+        self.assertIn('version = "2.1.0"', pyproject)
         self.assertIn("dependencies = []", pyproject)
         self.assertIn('vesper = "vesper_os.vesper:main"', pyproject)
 
@@ -73,6 +73,9 @@ class TestStdlibPackaging(unittest.TestCase):
                 self.assertIn("vesper_os/01_contracts/protected_paths.schema.json", names)
                 self.assertIn("vesper_os/01_contracts/rule_ledger.schema.json", names)
                 self.assertIn("vesper_os/06_playbooks/prompt_to_code_extraction.md", names)
+                self.assertIn("vesper_os/07_context/__init__.py", names)
+                self.assertIn("vesper_os/07_context/context_xray.py", names)
+                self.assertIn("vesper_os/07_context/memory_slimmer.py", names)
 
                 # All packaged files outside dist-info must stay isolated under vesper_os/ and bounded
                 pkg_files = [n for n in names if not n.startswith(f"{backend.DIST_INFO_DIR}/")]
@@ -189,7 +192,7 @@ class TestStdlibPackaging(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(ver_proc.returncode, 0, msg=ver_proc.stderr)
-            self.assertEqual(ver_proc.stdout.strip(), "vesper 2.0.0")
+            self.assertEqual(ver_proc.stdout.strip(), "vesper 2.1.0")
 
             doc_proc = subprocess.run(
                 [str(vesper_bin), "doctor", "--json"],
@@ -208,7 +211,7 @@ class TestStdlibPackaging(unittest.TestCase):
             self.assertTrue(doc["ok"], msg=doc)
             scanned = doc["checks"]["privacy_lint"]["scanned_files"]
             self.assertGreaterEqual(scanned, 10)
-            self.assertLess(scanned, 60)
+            self.assertLess(scanned, 80)
             for check_key in ("jit_crystallizer", "tournament_arena", "evolution_guard", "undo_tombstone"):
                 self.assertTrue(doc["checks"][check_key]["ok"], msg=doc["checks"][check_key])
 

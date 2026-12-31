@@ -2,6 +2,20 @@
 
 All notable changes to **VesperOS** are documented in this file.
 
+## [2.1.0] - 2026-12-31
+
+### Added & Improved
+- **Context X-Ray (`07_context/context_xray.py`, `vesper xray`)**:
+  - Added a 100% Python 3.9+ stdlib, strictly offline (zero network stdlib imports, AST-verified), zero-write Context X-Ray receipt separating three ledgers honestly: `disk_static` (exact startup rule/memory disk bytes, heuristic token estimates, `os.path.realpath` symlink-deduplicated `SKILL.md` descriptions with `disable-model-invocation` classification, key-only MCP server counts from JSON and pure-stdlib TOML headers, same-scope duplicates, cross-scope overlaps, KV-cache breaker static lint, and unresolved local pointers), `session_telemetry` (optional local Claude Code / Codex JSONL numeric usage counters, giant tool output sizes, mid-session cache-bust events, and retry streaks without storing chat prose; reports `billed_tokens: "unavailable"` when absent), and `recoverable_preview` (deterministic 0-100 bloat score/grade, 200k Turn-0 window share, slim-eligible memory files, and heuristic headroom framing).
+  - Enforced strict secret-file exclusion (`.env`, `.env.*`, `*secret*`, `*token*`, `*credential*`, `*.pem`, `*.key`, `*.p12`, `wg0.conf`, `.ssh/*`, `.aws/*`), bounded `--max-seconds` / `--max-files` partial reporting (`coverage_gaps`), `--share` redaction stripping all absolute paths/usernames/repo names, and atomic symlink-refusing standalone dark-theme SVG card generation (`--svg OUT.svg --svg-aspect 16:9|4:5`).
+- **100% Lossless Memory Slimmer & Atomic Undo (`07_context/memory_slimmer.py`, `vesper slim`)**:
+  - Added plan-first (`--plan` default) structural parser handling both bulleted `MEMORY.md` lists (including multi-line indented continuations) and `## Section` Markdown files while pinning `<!-- vesper:pin -->`, `[PIN]`, English hard-constraint keywords (`NEVER`, `MUST`, `CRITICAL`, `FORBIDDEN`, `DO NOT`, `REDLINE`, `SECRET`), and pure-ASCII `\uXXXX`-encoded CJK hard-rule tokens in resident context.
+  - Implemented deterministic verbatim offloading into `memory/offloaded_*.md` with provenance delimiters, pre- and post-write SHA-256 byte-conservation verification on disk before replacing the source file, `NO_SHRINK_POSSIBLE` refusal when no shrink is achievable, `0700`/`0600` multi-file transaction journals (`vesper slim status`), and conflict-safe `vesper slim undo [--tx ID | --latest] [--force]` refusing post-edit overwrites (`CONFLICT_POST_EDIT`).
+  - Added zero-overhead `"suggested_command": "vesper slim memory <target> --plan"` to G5 prompt-budget ratchet deny contracts in `03_guards/_redline_prompt_budget.py` whenever a `MEMORY.md` write is denied (`DENY_BUDGET_EXCEEDED`, `DENY_RATCHET_GROWTH`, `DENY_RATCHET_FLAT_AT_BUDGET`, `DENY_RATCHET_FLAT_OVER_BUDGET`).
+- **Clean Porcelain CLI Facade, Packaging & Regression Suite**:
+  - Grouped top-level `vesper --help` around the 5 core porcelain workflows (`xray`, `slim`, `activate`/`doctor`/`audit`, `rules`, `harden`/`undo`) while preserving all existing subcommands and lazy-loading `07_context/` strictly inside `cmd_xray` / `cmd_slim` (zero hot-path impact on `redline_guard.py`).
+  - Updated version parity (`2.1.0`) across `vesper.py`, `03_guards/activation_manager.py`, `pyproject.toml`, and `_vesper_build.py` (packaging `07_context`), updated documentation, and added permanent regression suite `tests/test_v21_xray_and_slim.py`.
+
 ## [2.0.0] - 2026-12-30
 
 ### Added & Fixed

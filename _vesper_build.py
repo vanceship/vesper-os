@@ -16,7 +16,7 @@ import zipfile
 
 PROJECT_NAME = "vesper-os"
 DIST_NAME = "vesper_os"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 TAG = "py3-none-any"
 DIST_INFO_DIR = f"{DIST_NAME}-{VERSION}.dist-info"
 WHEEL_FILENAME = f"{DIST_NAME}-{VERSION}-{TAG}.whl"
@@ -29,6 +29,7 @@ PACKAGE_DIRS: Tuple[str, ...] = (
     "04_cockpit",
     "05_engines",
     "06_playbooks",
+    "07_context",
 )
 PACKAGE_ROOT_FILES: Tuple[str, ...] = (
     "vesper.py",

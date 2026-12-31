@@ -27,6 +27,8 @@
   22. `policy`           - Validate user-defined protected_paths.json policy files (`validate`)
   23. `activate`         - Transactionally activate VesperOS PATH shims, shell profile block, live probe, and state file
   24. `deactivate`       - Idempotently remove VesperOS-managed shims, verified profile block, and state file
+  25. `xray`             - 10-second zero-write Context X-Ray receipt (disk static, optional session telemetry, share-safe SVG card)
+  26. `slim`             - 100% lossless memory offloader with SHA-256 conservation proof and conflict-safe atomic undo (`memory | undo | status`)
 """
 
 from __future__ import annotations
@@ -52,7 +54,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 CORE_6_TABLES: Tuple[str, ...] = (
     "events",
@@ -86,6 +88,9 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "05_engines/mutation_tester.py",
             "06_playbooks/README.md",
             "06_playbooks/prompt_to_code_extraction.md",
+            "07_context/__init__.py",
+            "07_context/context_xray.py",
+            "07_context/memory_slimmer.py",
         ),
     ),
     (
@@ -3469,6 +3474,100 @@ def cmd_audit(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     return int(res["exit_code"])
 
 
+def cmd_xray(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    xray_mod = load_vesper_module("vesper_context_xray", "07_context/context_xray.py")
+    res = xray_mod.run_xray(
+        args.path,
+        days=args.days,
+        host=args.host,
+        workspace_only=args.workspace_only,
+        no_sessions=args.no_sessions,
+        sessions_dir=args.sessions_dir,
+        share=args.share,
+        svg_out=args.svg,
+        svg_aspect=args.svg_aspect,
+        max_seconds=args.max_seconds,
+        max_files=args.max_files,
+    )
+    plain_text = xray_mod.format_terminal_receipt(res)
+    _emit_output(res, as_json=as_json, plain_text=plain_text)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_slim(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    slim_mod = load_vesper_module("vesper_memory_slimmer", "07_context/memory_slimmer.py")
+    explicit_state_dir = (
+        getattr(args, "leaf_state_dir", None)
+        or getattr(args, "sub_state_dir", None)
+        or getattr(args, "root_state_dir", None)
+    )
+    action = args.slim_action
+    if action == "memory":
+        if args.apply:
+            res = slim_mod.apply_memory_slim(
+                args.target_file,
+                target_bytes=args.target_bytes,
+                out_dir=args.out_dir,
+                min_entry_bytes=args.min_entry_bytes,
+                state_dir=explicit_state_dir,
+            )
+            if res.get("ok"):
+                plain = (
+                    f"VesperOS Slim Applied: tx={res['tx_id']} | "
+                    f"{res['before_bytes']} B -> {res['after_bytes']} B (saved {res['saved_bytes']} B, "
+                    f"offloaded={res['offload_count']}, pinned_kept={res['pinned_kept_count']})"
+                )
+            else:
+                plain = (
+                    f"VesperOS Slim Refused ({res.get('reason')}): "
+                    f"{res['before_bytes']} B -> {res['projected_after_bytes']} B "
+                    f"(pinned_kept={res['pinned_kept_count']}, short_or_pointer={res['short_or_pointer_kept_count']})"
+                )
+            _emit_output(res, as_json=as_json, plain_text=plain)
+            return 0 if res.get("ok") else 1
+        res = slim_mod.plan_memory_slim(
+            args.target_file,
+            target_bytes=args.target_bytes,
+            out_dir=args.out_dir,
+            min_entry_bytes=args.min_entry_bytes,
+        )
+        lines = [
+            f"VesperOS Slim Plan (read-only): {res['before_bytes']} B -> {res['projected_after_bytes']} B "
+            f"(saved {res['saved_bytes']} B, offload={res['offload_count']}, pinned_kept={res['pinned_kept_count']})"
+        ]
+        for item in res["non_resident_summary"]:
+            lines.append(f"  - [{item['index']}] {item['date_or_tag']} {item['label']} ({item['bytes']} B -> {item['dest_rel_path']})")
+        if res["diff_preview"]:
+            lines.append(res["diff_preview"].rstrip("\n"))
+        _emit_output(res, as_json=as_json, plain_text="\n".join(lines))
+        return 0
+    if action == "undo":
+        res = slim_mod.undo_memory_slim(
+            tx_id=args.tx,
+            latest=args.latest,
+            state_dir=explicit_state_dir,
+            force=args.force,
+        )
+        if res.get("ok"):
+            plain = (
+                f"VesperOS Slim Undone: tx={res['tx_id']} | "
+                f"restored={len(res['restored_files'])}, unlinked={len(res['unlinked_files'])}"
+            )
+        else:
+            plain = f"VesperOS Slim Undo Refused ({res.get('reason')}): tx={res.get('tx_id')}"
+        _emit_output(res, as_json=as_json, plain_text=plain)
+        return 0 if res.get("ok") else 1
+    res = slim_mod.slim_status(state_dir=explicit_state_dir)
+    lines = [
+        f"VesperOS Slim Status: {res['transaction_count']} transactions | "
+        f"latest_applied={res['latest_applied_tx']} | active_saved={res['active_saved_bytes']} B"
+    ]
+    for row in res["transactions"]:
+        lines.append(f"  - {row['tx_id']} [{row['status']}] {row['before_bytes']} B -> {row['after_bytes']} B (saved {row['saved_bytes']} B)")
+    _emit_output(res, as_json=as_json, plain_text="\n".join(lines))
+    return 0
+
+
 # =============================================================================
 # Argument Parser Construction
 # =============================================================================
@@ -3505,9 +3604,23 @@ class _ArgumentParser(argparse.ArgumentParser):
 
 
 def build_parser() -> argparse.ArgumentParser:
+    epilog_text = (
+        "Core Porcelain Workflows:\n"
+        "  1. Context X-Ray:     vesper xray [path] --share --svg card.svg\n"
+        "  2. Lossless Slimmer:  vesper slim memory MEMORY.md --plan | --apply | vesper slim undo --latest\n"
+        "  3. Guard Lifecycle:   vesper activate --preset recommended | vesper doctor | vesper audit\n"
+        "  4. Rule Ratchet:      vesper rules scan|apply|gate|promote|report\n"
+        "  5. Hardening & Undo:  vesper harden --level immutable | vesper unharden | vesper undo\n\n"
+        "All plumbing subcommands remain available under the same CLI."
+    )
     parser = _ArgumentParser(
         prog="vesper.py",
-        description="VesperOS: host-agnostic, zero-dependency safety guardrail, 4-gate verification, and zero-idle event exoskeleton CLI (100% Python stdlib).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "VesperOS: host-agnostic, zero-dependency context X-ray, lossless memory slimmer,\n"
+            "deterministic safety guardrails, 4-gate verification, and zero-idle event CLI (100% Python stdlib)."
+        ),
+        epilog=epilog_text,
     )
     parser.add_argument("--version", action="version", version=f"vesper {__version__}")
     _attach_global_flags(parser, prefix="root_")
@@ -4122,6 +4235,57 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--redlines", type=Path, default=None, help="Optional redlines.json path to audit.")
     p_aud.add_argument("--unlock-envelope", type=Path, default=None, help="Optional unlock envelope path to inspect for expiration.")
 
+    # 28. xray
+    p_xray = sub.add_parser(
+        "xray",
+        help="Run a 10-second zero-write Context X-Ray receipt (disk static, optional local session telemetry, share-safe SVG card).",
+    )
+    _attach_global_flags(p_xray, prefix="sub_")
+    p_xray.add_argument("path", nargs="?", type=Path, default=Path("."), help="Target workspace directory to inspect read-only (default: current directory).")
+    p_xray.add_argument("--days", type=int, default=7, help="Lookback window in days for local session telemetry logs (default: 7).")
+    p_xray.add_argument(
+        "--host",
+        choices=("auto", "claude-code", "codex", "cursor", "antigravity", "all"),
+        default="auto",
+        help="Host target filter (default: auto).",
+    )
+    p_xray.add_argument("--workspace-only", action="store_true", default=False, help="Scan workspace files only without inspecting home directory host files.")
+    p_xray.add_argument("--no-sessions", action="store_true", default=False, help="Skip scanning local JSONL session telemetry logs.")
+    p_xray.add_argument("--sessions-dir", type=Path, default=None, help="Optional explicit directory containing local JSONL session logs.")
+    p_xray.add_argument("--share", action="store_true", default=False, help="Anonymize output by stripping all paths, usernames, repo names, and raw text.")
+    p_xray.add_argument("--svg", type=Path, default=None, help="Write a share-safe standalone dark-theme SVG receipt card to this path.")
+    p_xray.add_argument("--svg-aspect", choices=("16:9", "4:5"), default="16:9", help="SVG card aspect ratio (default: 16:9).")
+    p_xray.add_argument("--max-seconds", type=float, default=8.0, help="Soft time budget in seconds before returning a partial report (default: 8.0).")
+    p_xray.add_argument("--max-files", type=int, default=500, help="Maximum number of files to inspect before returning a partial report (default: 500).")
+
+    # 29. slim
+    p_slim = sub.add_parser(
+        "slim",
+        help="Lossless memory offloader with SHA-256 byte-conservation verification and conflict-safe atomic undo (memory | undo | status).",
+    )
+    _attach_global_flags(p_slim, prefix="sub_")
+    slim_sub = p_slim.add_subparsers(dest="slim_action", required=True)
+
+    p_smem = slim_sub.add_parser("memory", help="Plan or apply verbatim offloading of non-pinned entries from a Markdown memory file.")
+    _attach_global_flags(p_smem, prefix="leaf_")
+    p_smem.add_argument("target_file", type=Path, help="Target Markdown memory file (e.g. MEMORY.md).")
+    p_smem.add_argument("--target-bytes", type=int, default=3500, help="Target resident UTF-8 byte ceiling (default: 3500).")
+    p_smem.add_argument("--out-dir", type=Path, default=None, help="Optional destination directory for cold offloaded Markdown files (default: <target_dir>/memory).")
+    p_smem.add_argument("--min-entry-bytes", type=int, default=140, help="Minimum entry byte size eligible for offloading (default: 140).")
+    smem_mode = p_smem.add_mutually_exclusive_group()
+    smem_mode.add_argument("--plan", action="store_true", default=False, help="Preview offload plan and diff without modifying disk (default).")
+    smem_mode.add_argument("--apply", action="store_true", default=False, help="Apply lossless offload atomically with conservation proof and journal.")
+
+    p_sundo = slim_sub.add_parser("undo", help="Conflict-safely restore a previously applied slim transaction to exact pre-apply bytes.")
+    _attach_global_flags(p_sundo, prefix="leaf_")
+    sundo_sel = p_sundo.add_mutually_exclusive_group()
+    sundo_sel.add_argument("--tx", type=str, default=None, help="Specific slim transaction ID to undo.")
+    sundo_sel.add_argument("--latest", action="store_true", default=False, help="Undo the latest applied slim transaction (default when --tx is omitted).")
+    p_sundo.add_argument("--force", action="store_true", default=False, help="Force restore even if touched files were modified after --apply.")
+
+    p_sstat = slim_sub.add_parser("status", help="Inspect slim journal transactions and total active saved bytes.")
+    _attach_global_flags(p_sstat, prefix="leaf_")
+
     return parser
 
 
@@ -4177,6 +4341,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "harden": cmd_harden,
         "unharden": cmd_unharden,
         "audit": cmd_audit,
+        "xray": cmd_xray,
+        "slim": cmd_slim,
     }
     handler = dispatch[args.subcmd]
     try:

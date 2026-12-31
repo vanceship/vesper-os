@@ -1998,6 +1998,16 @@ def _check_rule_conservation(
     return evaporated, "missing signed retire_prompt_rule unlock envelope"
 
 
+_MEMORY_SLIM_DENY_VERDICTS: frozenset[RatchetVerdict] = frozenset(
+    {
+        RatchetVerdict.DENY_BUDGET_EXCEEDED,
+        RatchetVerdict.DENY_RATCHET_GROWTH,
+        RatchetVerdict.DENY_RATCHET_FLAT_AT_BUDGET,
+        RatchetVerdict.DENY_RATCHET_FLAT_OVER_BUDGET,
+    }
+)
+
+
 def _build_denial(
     *,
     underlying_code: str,
@@ -2052,6 +2062,12 @@ def _build_denial(
             "06_playbooks/prompt_to_code_extraction.md",
         ],
     }
+    if _basename_lower(target_display) == "memory.md" and (
+        verdict in _MEMORY_SLIM_DENY_VERDICTS
+        or file_verdict in _MEMORY_SLIM_DENY_VERDICTS
+        or closure_verdict in _MEMORY_SLIM_DENY_VERDICTS
+    ):
+        contract["suggested_command"] = f"vesper slim memory {target_display} --plan"
     prefix = f"[G5:{code}]"
     if is_breaker:
         msg = (

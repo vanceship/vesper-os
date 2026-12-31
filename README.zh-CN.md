@@ -2,18 +2,23 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v2.0.0` · `100% Python 标准库` · `运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
+`v2.1.0` · `100% Python 标准库` · `运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
 
-> 10 秒为 Claude Code、Antigravity 或任意智能体客户端（`--protocol generic` + `vesper activate --preset recommended` / `vesper harden` / `vesper audit`）装上零依赖确定性物理护栏、**G8 零代码执行（Zero-ACE）声明式 IR 运行时拦截**与**省 Token 提示词转代码棘轮**——支持 13 命令写垫片预设与单文件描述符零 TOCTOU 内联 SHA 漂移门禁、带 WAL 日志的可逆 `vesper harden`/`unharden` 与无常驻进程 `vesper audit`、免排版中文条款三元门禁扫描及无源文件 `--no-source` 结晶 + 显式 `promote`/`demote`/`show` 审批闭环，离线确定性拦截 `python -c` / heredoc 偷读 `.env`，用离线 `ssh-ed25519` 锁死受保护路径与脚本，并打回“请手动打开终端运行”推锅回复。
+> 10 秒零写入做完 **Context X-Ray 上下文体检**（`vesper xray --share --svg card.svg`），用 **100% 无损记忆瘦身与冲突安全撤回**（`vesper slim memory MEMORY.md --plan|--apply` + `vesper slim undo`）清理臃肿 `MEMORY.md`，并为 Claude Code、Codex、Cursor、Antigravity 或任意智能体客户端（`--protocol generic` + `vesper activate --preset recommended` / `vesper harden` / `vesper audit`）装上零依赖确定性物理护栏、**G8 零代码执行（Zero-ACE）声明式 IR 运行时拦截**与**省 Token 提示词转代码棘轮**。
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v2.0.0
-vesper install-hooks --client claude-code --dry-run
-# 校验策略、激活 13 命令写垫片预设（含内联 SHA 漂移门禁）、可逆加固并一次性审计：
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v2.1.0
+# 1. 10 秒零写入上下文体检 + 脱敏暗色 SVG 卡片：
+vesper xray . --share --svg context_card.svg
+# 2. 100% 无损记忆瘦身（默认 --plan 只读预览、SHA-256 字节守恒证明、冲突安全撤回）：
+vesper slim memory MEMORY.md --plan
+vesper slim memory MEMORY.md --apply
+vesper slim undo --latest
+# 3. 校验策略、激活 13 命令写垫片预设（含内联 SHA 漂移门禁）、可逆加固并一次性审计：
 vesper policy validate .vesper/protected_paths.json --json
 vesper activate --preset recommended --policy .vesper/protected_paths.json --mode interactive --json
 vesper harden --level immutable --json && vesper audit --json
-# 扫描中英提示词或纯规格入库并经显式授权晋升至 G8 运行时生效：
+# 4. 扫描中英提示词或纯规格入库并经显式授权晋升至 G8 运行时生效：
 vesper rules scan AGENTS.md --json
 vesper rules apply --spec specs/no_env.json --no-source --repo . --ledger .vesper/rule_ledger.json --receipt-out /tmp/r.json --json
 vesper rules promote --ledger .vesper/rule_ledger.json --rule-id RULE-FORBID-PATH-001 --gate-receipt /tmp/r.json --json
@@ -29,6 +34,30 @@ vesper rules promote --ledger .vesper/rule_ledger.json --rule-id RULE-FORBID-PAT
 </p>
 
 </details>
+
+---
+
+## 10 秒上下文体检与无损记忆瘦身（`v2.1.0`）
+
+在动手改提示词或叠加规则前，先看清第 0 轮究竟加载了多少字节，再把臃肿的 `MEMORY.md` 零损失拆到冷文件：
+
+1. **零写入 Context X-Ray（`vesper xray`）**：全程只读、完全离线（零网络标准库导入，严格跳过 `.env`/密钥/`.ssh`/`.aws`）。将**精确磁盘字节**（`CLAUDE.md`、`AGENTS.md`、`.cursorrules`、`.cursor/rules/*.mdc`、`GEMINI.md`、`SOUL.md`、`MEMORY.md`、按 `realpath` 软链去重并识别 `disable-model-invocation` 的 `SKILL.md`、仅读服务名键的 MCP 列表）、**启发式 Token 估算**、**可选本地 Claude Code / Codex JSONL 数值遥测**（无日志时如实标 `billed_tokens: "unavailable"`）与**可回收预览**（0–100 评分与 `A+`–`F` 分级、重复规则、KV-Cache 破坏项、断链指针）严格分账；`--share` 自动剥离全部路径/用户名/仓名，`--svg card.svg [--svg-aspect 16:9|4:5]` 生成脱敏暗色 SVG 卡片。
+2. **100% 无损记忆瘦身（`vesper slim`）**：默认 `--plan` 只读预览，支持日期列表与 `## 章节` 两种 `MEMORY.md` 结构；自动锁死 `<!-- vesper:pin -->`、`[PIN]` 及中英文硬红线规则不外迁；`--apply` 先将非固定条目原字节写入 `memory/offloaded_*.md` 并从磁盘回读校验 SHA-256 守恒后再原子替换 `MEMORY.md`，写入 `0700`/`0600` 事务日志；`vesper slim undo --latest` 若检测到事后人工编辑则拒签保护（`CONFLICT_POST_EDIT`），干净状态或 `--force` 下按精确原字节恢复。当 G5 预算棘轮拦截 `MEMORY.md` 写入时，拒签契约自动附带 `suggested_command: "vesper slim memory <target> --plan"`。
+
+```sh
+# 零写入诊断启动上下文税并生成可公开分享的 16:9 SVG 卡片
+vesper xray . --share --svg context_card.svg
+
+# 只读预览瘦身方案与 diff
+vesper slim memory MEMORY.md --target-bytes 3500 --plan
+
+# 原子执行无损外迁（先验冷文件 SHA-256 守恒再替换 MEMORY.md）
+vesper slim memory MEMORY.md --target-bytes 3500 --apply
+
+# 查看事务状态或无损撤回
+vesper slim status --json
+vesper slim undo --latest
+```
 
 ---
 
@@ -140,7 +169,7 @@ vesper rules report --ledger .vesper/rule_ledger.json --baseline-bytes 8192 --re
 
 ```sh
 # 方式 A：使用 uv 从 GitHub 安装锁定版本（零第三方依赖）
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.9.0
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v2.1.0
 
 # 方式 B：克隆后离线使用 uv 或 pipx 安装
 git clone https://github.com/vanceship/vesper-os.git

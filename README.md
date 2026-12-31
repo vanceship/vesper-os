@@ -2,18 +2,23 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v2.0.0` · `100% Python Stdlib` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
+`v2.1.0` · `100% Python Stdlib` · `Zero Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
 
-> Add zero-dependency deterministic guardrails, **G8 Zero-ACE Declarative IR Runtime Enforcement**, and a **Token-Saving Prompt-to-Code Ratchet** to Claude Code, Antigravity, or any agent client (`--protocol generic` + `vesper activate --preset recommended` / `vesper harden` / `vesper audit`) in 10 seconds—validate policies upfront (`vesper policy validate`), activate the 13-command write shim preset with inline zero-TOCTOU SHA drift checks, reversibly harden static defense files (`vesper harden`/`unharden`) and run one-shot audits (`vesper audit`), deterministically `scan (EN/ZH) -> apply (--no-source / --source-file) -> gate -> promote` rules into pure-data G8 IR (zero runtime `validators/*.py` execution), block `python -c`/heredoc reading `.env`, lock protected paths and scripts with offline `ssh-ed25519` keys, and catch lazy "please run this manually" hand-offs.
+> Inspect your startup context tax in 10 seconds with zero disk writes (`vesper xray --share --svg card.svg`), offload bloated `MEMORY.md` entries with 100% verbatim SHA-256 conservation and atomic undo (`vesper slim memory MEMORY.md --plan|--apply` + `vesper slim undo`), and bolt zero-dependency deterministic guardrails, **G8 Zero-ACE Declarative IR Runtime Enforcement**, and a **Token-Saving Prompt-to-Code Ratchet** onto Claude Code, Codex, Cursor, Antigravity, or any agent client (`--protocol generic` + `vesper activate --preset recommended` / `vesper harden` / `vesper audit`).
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v2.0.0
-vesper install-hooks --client claude-code --dry-run
-# Validate policy, activate the 13-command write shim preset with inline SHA drift gate, harden & audit:
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v2.1.0
+# 1. 10-second zero-write Context X-Ray receipt + share-safe dark SVG card:
+vesper xray . --share --svg context_card.svg
+# 2. 100% lossless memory slimming (plan-first, SHA-256 byte conservation, conflict-safe undo):
+vesper slim memory MEMORY.md --plan
+vesper slim memory MEMORY.md --apply
+vesper slim undo --latest
+# 3. Validate policy, activate 13-command write shims with inline SHA drift gate, harden & audit:
 vesper policy validate .vesper/protected_paths.json --json
 vesper activate --preset recommended --policy .vesper/protected_paths.json --mode interactive --json
 vesper harden --level immutable --json && vesper audit --json
-# Crystallize English/Chinese prompt rules or pure specs into Zero-ACE G8 runtime IR:
+# 4. Crystallize English/Chinese prompt rules or pure specs into Zero-ACE G8 runtime IR:
 vesper rules scan AGENTS.md --json
 vesper rules apply --spec specs/no_env.json --no-source --repo . --ledger .vesper/rule_ledger.json --receipt-out /tmp/r.json --json
 vesper rules promote --ledger .vesper/rule_ledger.json --rule-id RULE-FORBID-PATH-001 --gate-receipt /tmp/r.json --json
@@ -29,6 +34,30 @@ vesper rules promote --ledger .vesper/rule_ledger.json --rule-id RULE-FORBID-PAT
 </p>
 
 </details>
+
+---
+
+## 10-Second Context X-Ray & Lossless Memory Slimmer (`v2.1.0`)
+
+Before adding more guardrails or editing prompts blindly, inspect exactly what your agent loads on Turn 0 and shrink overgrown `MEMORY.md` files without losing a single byte:
+
+1. **Zero-Write Context X-Ray (`vesper xray`)**: Strictly read-only and offline (zero network stdlib imports, zero secret-file reads). Separates **exact disk bytes** (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.cursor/rules/*.mdc`, `GEMINI.md`, `SOUL.md`, `MEMORY.md`, symlink-deduplicated `SKILL.md` descriptions with `disable-model-invocation` classification, and key-only MCP server counts) from **heuristic token estimates**, **optional local Claude Code / Codex JSONL session counters** (`billed_tokens: "unavailable"` when absent), and **recoverable previews** (bloat score `0-100`, grade `A+` to `F`, duplicate rules, KV-cache breakers, unresolved local links). Pass `--share` to strip all paths, usernames, and repo names, and `--svg card.svg [--svg-aspect 16:9|4:5]` to render a standalone share-safe dark SVG card.
+2. **100% Lossless Memory Slimmer (`vesper slim`)**: Plan-first (`--plan` default, zero writes) offloader supporting both dated bulleted lists and `## Section` Markdown files. Automatically pins `<!-- vesper:pin -->`, `[PIN]`, and hard-constraint rules (`NEVER`, `MUST`, `CRITICAL`, `FORBIDDEN`, `DO NOT`, `REDLINE`, `SECRET`, and CJK hard-rule tokens) in resident context, appends non-pinned heavy entries verbatim into `memory/offloaded_*.md`, proves byte-for-byte SHA-256 conservation on disk before touching `MEMORY.md`, records a `0700`/`0600` transaction journal, and enforces conflict-safe `vesper slim undo --latest` (refusing overwrite if post-apply edits exist unless `--force`). When the G5 prompt-budget ratchet blocks a `MEMORY.md` edit, its deny contract now points directly to `vesper slim memory <target> --plan`.
+
+```sh
+# Diagnose startup bloat with zero writes and export a share-safe 16:9 SVG card
+vesper xray . --share --svg context_card.svg
+
+# Preview exact diff and non-resident offload list without touching disk
+vesper slim memory MEMORY.md --target-bytes 3500 --plan
+
+# Apply atomically (verifies cold-file SHA-256 conservation before updating MEMORY.md)
+vesper slim memory MEMORY.md --target-bytes 3500 --apply
+
+# Inspect journal or roll back cleanly to exact pre-apply bytes
+vesper slim status --json
+vesper slim undo --latest
+```
 
 ---
 
@@ -140,7 +169,7 @@ Both build (`requires = []`) and runtime (`dependencies = []`) are 100% stdlib-o
 
 ```sh
 # Option A: Install pinned release directly from GitHub with uv (zero third-party deps)
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v1.9.0
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v2.1.0
 
 # Option B: Clone locally and install offline with uv or pipx
 git clone https://github.com/vanceship/vesper-os.git
