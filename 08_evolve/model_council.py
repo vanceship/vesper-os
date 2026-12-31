@@ -326,10 +326,15 @@ def invoke_model_cli(
     child_env = {**(os.environ if env is None else env), **_CHILD_ENV_LOCK}
     t0 = time.monotonic()
     deadline = t0 + eff_timeout
-    proc = subprocess.Popen(
-        [str(x) for x in argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        cwd=str(cwd) if cwd is not None else None, env=child_env, shell=False, start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            [str(x) for x in argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=str(cwd) if cwd is not None else None, env=child_env, shell=False, start_new_session=True,
+        )
+    except OSError as exc:
+        return {"ok": False, "exit_code": 127 if isinstance(exc, FileNotFoundError) else 126,
+                "recursion_blocked": False, "timed_out": False, "output_truncated": False,
+                "stdout": "", "stderr": redact_text(str(exc))[0], "elapsed_ms": round((time.monotonic() - t0) * 1000, 2)}
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
     sel = selectors.DefaultSelector()
     out_buf, err_buf = bytearray(), bytearray()

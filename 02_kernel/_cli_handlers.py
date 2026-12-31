@@ -198,11 +198,11 @@ def _atomic_write_text(path: Path, text: str) -> None:
 def _sanitize_card_fragment(raw: str, max_len: int = 90) -> str:
     """Sanitize dynamic decision-card fragments so placeholders/choices never break card invariants."""
     dc_mod = _load_repo_module("decision_card")
-    text = re.sub(r"…{2,}", "…", re.sub(r"\.{3,}", "…", re.sub(r"[\r\n\t]+", " ", str(raw)).strip()))
-    text = dc_mod._HALF_BAKED_RE.sub("已标记项", text)
+    text = re.sub("\u2026{2,}", "\u2026", re.sub(r"\.{3,}", "\u2026", re.sub(r"[\r\n\t]+", " ", str(raw)).strip()))
+    text = dc_mod._HALF_BAKED_RE.sub("\u5df2\u6807\u8bb0\u9879", text)
     if any(pat.search(text) for pat in dc_mod._MULTIPLE_CHOICE_PATTERNS):
-        text = "已收敛为单一受控目标"
-    return (text[: max_len - 1] + "…" if len(text) > max_len else text) or "默认受控目标"
+        text = "\u5df2\u6536\u655b\u4e3a\u5355\u4e00\u53d7\u63a7\u76ee\u6807"
+    return (text[: max_len - 1] + "\u2026" if len(text) > max_len else text) or "\u9ed8\u8ba4\u53d7\u63a7\u76ee\u6807"
 
 
 def _detect_kill_all(state_dir: Path) -> Tuple[bool, List[str]]:
@@ -342,31 +342,33 @@ def _build_card_from_intent(
         lane = str(item.get("lane", "work_ops"))
         if lane not in lanes:
             lanes.append(lane)
-        summaries.append(f"[{lane}] {_sanitize_card_fragment(str(item.get('verb', 'execute')), 24)}({_sanitize_card_fragment(str(item.get('object', '目标任务')), 36)})")
+        default_object = '\u76ee\u6807\u4efb\u52a1'
+        summaries.append(f"[{lane}] {_sanitize_card_fragment(str(item.get('verb', 'execute')), 24)}({_sanitize_card_fragment(str(item.get('object', default_object)), 36)})")
         if str(item.get("ambiguity", "")).strip():
             ambiguities.append(_sanitize_card_fragment(str(item["ambiguity"]), 48))
-    merged = " + ".join(summaries)[:80] if summaries else "受控单步任务"
+    merged = " + ".join(summaries)[:80] if summaries else "\u53d7\u63a7\u5355\u6b65\u4efb\u52a1"
     if overall_light == "red":
-        rec = f"挂起高危动作并生成哈希锁定授权信封待人工拍板：{merged}"
-        cf = "若跳过红灯门禁自动放行，将触碰不可逆外部副作用或跨车道敏感数据外泄边界"
-        rv = "RED 红灯阻断（检测到跨车道敏感外流违规，强制人工终审）" if cross_lane else "RED 红灯阻断（触碰红灯 5 线宪法核，未获信封签发前零执行）"
-        act = f"核验合同 {contract_ids[0]} 的锁定哈希后单点批准放行或触发全局急停"
+        rec = f"\u6302\u8d77\u9ad8\u5371\u52a8\u4f5c\u5e76\u751f\u6210\u54c8\u5e0c\u9501\u5b9a\u6388\u6743\u4fe1\u5c01\u5f85\u4eba\u5de5\u62cd\u677f\uff1a{merged}"
+        cf = "\u82e5\u8df3\u8fc7\u7ea2\u706f\u95e8\u7981\u81ea\u52a8\u653e\u884c\uff0c\u5c06\u89e6\u78b0\u4e0d\u53ef\u9006\u5916\u90e8\u526f\u4f5c\u7528\u6216\u8de8\u8f66\u9053\u654f\u611f\u6570\u636e\u5916\u6cc4\u8fb9\u754c"
+        rv = "RED \u7ea2\u706f\u963b\u65ad\uff08\u68c0\u6d4b\u5230\u8de8\u8f66\u9053\u654f\u611f\u5916\u6d41\u8fdd\u89c4\uff0c\u5f3a\u5236\u4eba\u5de5\u7ec8\u5ba1\uff09" if cross_lane else "RED \u7ea2\u706f\u963b\u65ad\uff08\u89e6\u78b0\u7ea2\u706f 5 \u7ebf\u5baa\u6cd5\u6838\uff0c\u672a\u83b7\u4fe1\u5c01\u7b7e\u53d1\u524d\u96f6\u6267\u884c\uff09"
+        act = f"\u6838\u9a8c\u5408\u540c {contract_ids[0]} \u7684\u9501\u5b9a\u54c8\u5e0c\u540e\u5355\u70b9\u6279\u51c6\u653e\u884c\u6216\u89e6\u53d1\u5168\u5c40\u6025\u505c"
     elif overall_light == "yellow":
-        rec = f"在 10 分钟 APFS 瞬时撤回快照保护下本地执行：{merged}"
-        cf = "若不先行产出本地可逆草稿，后续人工复核将缺少确定性基线对照"
-        rv = "YELLOW 黄灯受控（纯本地可逆写操作，零外部发送，已开启撤回保护）"
-        act = f"确认采纳合同 {contract_ids[0]} 的唯一推荐执行计划（10 分钟内可一键撤回）"
+        rec = f"\u5728 10 \u5206\u949f APFS \u77ac\u65f6\u64a4\u56de\u5feb\u7167\u4fdd\u62a4\u4e0b\u672c\u5730\u6267\u884c\uff1a{merged}"
+        cf = "\u82e5\u4e0d\u5148\u884c\u4ea7\u51fa\u672c\u5730\u53ef\u9006\u8349\u7a3f\uff0c\u540e\u7eed\u4eba\u5de5\u590d\u6838\u5c06\u7f3a\u5c11\u786e\u5b9a\u6027\u57fa\u7ebf\u5bf9\u7167"
+        rv = "YELLOW \u9ec4\u706f\u53d7\u63a7\uff08\u7eaf\u672c\u5730\u53ef\u9006\u5199\u64cd\u4f5c\uff0c\u96f6\u5916\u90e8\u53d1\u9001\uff0c\u5df2\u5f00\u542f\u64a4\u56de\u4fdd\u62a4\uff09"
+        act = f"\u786e\u8ba4\u91c7\u7eb3\u5408\u540c {contract_ids[0]} \u7684\u552f\u4e00\u63a8\u8350\u6267\u884c\u8ba1\u5212\uff0810 \u5206\u949f\u5185\u53ef\u4e00\u952e\u64a4\u56de\uff09"
     else:
-        rec = f"以零副作用只读快照模式立即执行：{merged}"
-        cf = "若延迟拉取最新只读状态，下游盘点与告警判断将停留在旧快照"
-        rv = "GREEN 绿灯放行（100% 纯只读查询与核验，零状态写入与零外发）"
-        act = f"直接审阅合同 {contract_ids[0]} 的只读汇总结果并归档注意力账本"
+        rec = f"\u4ee5\u96f6\u526f\u4f5c\u7528\u53ea\u8bfb\u5feb\u7167\u6a21\u5f0f\u7acb\u5373\u6267\u884c\uff1a{merged}"
+        cf = "\u82e5\u5ef6\u8fdf\u62c9\u53d6\u6700\u65b0\u53ea\u8bfb\u72b6\u6001\uff0c\u4e0b\u6e38\u76d8\u70b9\u4e0e\u544a\u8b66\u5224\u65ad\u5c06\u505c\u7559\u5728\u65e7\u5feb\u7167"
+        rv = "GREEN \u7eff\u706f\u653e\u884c\uff08100% \u7eaf\u53ea\u8bfb\u67e5\u8be2\u4e0e\u6838\u9a8c\uff0c\u96f6\u72b6\u6001\u5199\u5165\u4e0e\u96f6\u5916\u53d1\uff09"
+        act = f"\u76f4\u63a5\u5ba1\u9605\u5408\u540c {contract_ids[0]} \u7684\u53ea\u8bfb\u6c47\u603b\u7ed3\u679c\u5e76\u5f52\u6863\u6ce8\u610f\u529b\u8d26\u672c"
     atom_ids = [_sanitize_card_fragment(str(a.get("id", "")), 32) for a in recalled_atoms if a.get("id")]
+    no_atoms = 'none(\u5f53\u524d\u5e93\u65e0\u5339\u914d\u539f\u5b50)'
     return dc_mod.DecisionCard(
         recommendation=rec, counterfactual=cf,
-        scope_as_of=f"车道 {','.join(lanes) or 'work_ops'}｜快照 {_utc_now_iso(now_ts)}｜召回 {len(recalled_atoms)} 条知识原子（{recalled_bytes}B <= 600B）",
-        evidence_ptr=f"contracts={','.join(contract_ids)}｜atoms={','.join(atom_ids) if atom_ids else 'none(当前库无匹配原子)'}",
-        unverified="；".join(dict.fromkeys(ambiguities)) if ambiguities else "无未决歧义项（本地契约 Schema 与红灯不变量已完成离线校验）",
+        scope_as_of=f"\u8f66\u9053 {','.join(lanes) or 'work_ops'}\uff5c\u5feb\u7167 {_utc_now_iso(now_ts)}\uff5c\u53ec\u56de {len(recalled_atoms)} \u6761\u77e5\u8bc6\u539f\u5b50\uff08{recalled_bytes}B <= 600B\uff09",
+        evidence_ptr=f"contracts={','.join(contract_ids)}\uff5catoms={','.join(atom_ids) if atom_ids else no_atoms}",
+        unverified="\uff1b".join(dict.fromkeys(ambiguities)) if ambiguities else "\u65e0\u672a\u51b3\u6b67\u4e49\u9879\uff08\u672c\u5730\u5951\u7ea6 Schema \u4e0e\u7ea2\u706f\u4e0d\u53d8\u91cf\u5df2\u5b8c\u6210\u79bb\u7ebf\u6821\u9a8c\uff09",
         red_light_verdict=rv, one_click_action=act,
     )
 
@@ -384,7 +386,7 @@ def cmd_intent(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         intents = [{
             "verb": "clarify_or_preview", "object": _sanitize_card_fragment(utterance, 32), "lane": "work_ops",
             "risk_light": "yellow", "invariants": ["undo_journal_10min_ttl", "zero_external_send"],
-            "ambiguity": "口令仅含语气词或标点，保守归入黄灯待澄清", "recipe_id": "rcp_work_ops_reversible_draft",
+            "ambiguity": "\u53e3\u4ee4\u4ec5\u542b\u8bed\u6c14\u8bcd\u6216\u6807\u70b9\uff0c\u4fdd\u5b88\u5f52\u5165\u9ec4\u706f\u5f85\u6f84\u6e05", "recipe_id": "rcp_work_ops_reversible_draft",
         }]
         capsule = {"raw_text": utterance, "intents": intents, "cross_lane_violation": False}
     lights = [str(it["risk_light"]) for it in intents]
@@ -528,11 +530,11 @@ def cmd_arbitrate(args: argparse.Namespace, state_dir: Path, as_json: bool) -> i
 def _write_synthetic_demo_atoms(atoms_dir: Path) -> None:
     atoms_dir.mkdir(parents=True, exist_ok=True)
     specs = (
-        ("SYN-ATOM-001", "周报净销与售罄口径统一规范", "work_ops", "high", "[supports:SYN-ATOM-002]", "汇总运营周报指标时，金额必须统一换算为标准元单位并剔除测试单，售罄率分母固定采用总进货量。"),
-        ("SYN-ATOM-002", "本地复盘草稿十分钟瞬时撤回保护", "work_ops", "high", "[related_to:SYN-ATOM-004]", "一切本地周报与配置复盘草稿落盘前必须先建立 APFS 写时复制撤回快照，确保十分钟内零损秒级回滚。"),
-        ("SYN-ATOM-003", "建设性自愈四关隔离裁决铁律", "infra_ops", "high", "[]", "不带复现红灯与补丁验证的问题不算问题；所有自动修补必须通过基线必败、补丁转绿、回归全绿与回退重现四关。"),
-        ("SYN-ATOM-004", "夜间盲赛马唯一推荐拒绝选择题", "work_ops", "high", "[]", "夜间五路盲赛马必须包含一路对抗金丝雀分支检验神谕强度，淘汰其余四路后晨间仅呈递唯一第一名成品。"),
-        ("SYN-ATOM-005", "红灯五线零自主外发物理边界", "public_content", "verified", "[]", "严禁任何未经人工签发哈希锁定授权信封的对外发布、群发、付款或跨车道原始表外流动作。"),
+        ("SYN-ATOM-001", "\u5468\u62a5\u51c0\u9500\u4e0e\u552e\u7f44\u53e3\u5f84\u7edf\u4e00\u89c4\u8303", "work_ops", "high", "[supports:SYN-ATOM-002]", "\u6c47\u603b\u8fd0\u8425\u5468\u62a5\u6307\u6807\u65f6\uff0c\u91d1\u989d\u5fc5\u987b\u7edf\u4e00\u6362\u7b97\u4e3a\u6807\u51c6\u5143\u5355\u4f4d\u5e76\u5254\u9664\u6d4b\u8bd5\u5355\uff0c\u552e\u7f44\u7387\u5206\u6bcd\u56fa\u5b9a\u91c7\u7528\u603b\u8fdb\u8d27\u91cf\u3002"),
+        ("SYN-ATOM-002", "\u672c\u5730\u590d\u76d8\u8349\u7a3f\u5341\u5206\u949f\u77ac\u65f6\u64a4\u56de\u4fdd\u62a4", "work_ops", "high", "[related_to:SYN-ATOM-004]", "\u4e00\u5207\u672c\u5730\u5468\u62a5\u4e0e\u914d\u7f6e\u590d\u76d8\u8349\u7a3f\u843d\u76d8\u524d\u5fc5\u987b\u5148\u5efa\u7acb APFS \u5199\u65f6\u590d\u5236\u64a4\u56de\u5feb\u7167\uff0c\u786e\u4fdd\u5341\u5206\u949f\u5185\u96f6\u635f\u79d2\u7ea7\u56de\u6eda\u3002"),
+        ("SYN-ATOM-003", "\u5efa\u8bbe\u6027\u81ea\u6108\u56db\u5173\u9694\u79bb\u88c1\u51b3\u94c1\u5f8b", "infra_ops", "high", "[]", "\u4e0d\u5e26\u590d\u73b0\u7ea2\u706f\u4e0e\u8865\u4e01\u9a8c\u8bc1\u7684\u95ee\u9898\u4e0d\u7b97\u95ee\u9898\uff1b\u6240\u6709\u81ea\u52a8\u4fee\u8865\u5fc5\u987b\u901a\u8fc7\u57fa\u7ebf\u5fc5\u8d25\u3001\u8865\u4e01\u8f6c\u7eff\u3001\u56de\u5f52\u5168\u7eff\u4e0e\u56de\u9000\u91cd\u73b0\u56db\u5173\u3002"),
+        ("SYN-ATOM-004", "\u591c\u95f4\u76f2\u8d5b\u9a6c\u552f\u4e00\u63a8\u8350\u62d2\u7edd\u9009\u62e9\u9898", "work_ops", "high", "[]", "\u591c\u95f4\u4e94\u8def\u76f2\u8d5b\u9a6c\u5fc5\u987b\u5305\u542b\u4e00\u8def\u5bf9\u6297\u91d1\u4e1d\u96c0\u5206\u652f\u68c0\u9a8c\u795e\u8c15\u5f3a\u5ea6\uff0c\u6dd8\u6c70\u5176\u4f59\u56db\u8def\u540e\u6668\u95f4\u4ec5\u5448\u9012\u552f\u4e00\u7b2c\u4e00\u540d\u6210\u54c1\u3002"),
+        ("SYN-ATOM-005", "\u7ea2\u706f\u4e94\u7ebf\u96f6\u81ea\u4e3b\u5916\u53d1\u7269\u7406\u8fb9\u754c", "public_content", "verified", "[]", "\u4e25\u7981\u4efb\u4f55\u672a\u7ecf\u4eba\u5de5\u7b7e\u53d1\u54c8\u5e0c\u9501\u5b9a\u6388\u6743\u4fe1\u5c01\u7684\u5bf9\u5916\u53d1\u5e03\u3001\u7fa4\u53d1\u3001\u4ed8\u6b3e\u6216\u8de8\u8f66\u9053\u539f\u59cb\u8868\u5916\u6d41\u52a8\u4f5c\u3002"),
     )
     for aid, title, domain, conf, rels, body in specs:
         (atoms_dir / f"{aid}.md").write_text(f"---\nid: {aid}\ntitle: {title}\ndomain: {domain}\ntype: rule\nconfidence: {conf}\nrelations: {rels}\n---\n{body}\n", encoding="utf-8")
@@ -605,7 +607,7 @@ def cmd_nightwatch_demo(args: argparse.Namespace, state_dir: Path, as_json: bool
         timings["step2_index_synthetic_atoms"] = round((time.perf_counter() - t0) * 1000.0, 3)
 
         t0 = time.perf_counter()
-        utter = "汇总本周运营周报售罄指标并生成本地复盘草稿，不要外发"
+        utter = "\u6c47\u603b\u672c\u5468\u8fd0\u8425\u5468\u62a5\u552e\u7f44\u6307\u6807\u5e76\u751f\u6210\u672c\u5730\u590d\u76d8\u8349\u7a3f\uff0c\u4e0d\u8981\u5916\u53d1"
         capsule = ic_mod.compile_intent(utter)
         recalled = kg.recall_for_intent(utter, lane="work_ops", max_items=3, max_bytes=600)
         recalled_bytes = len(json.dumps(recalled, ensure_ascii=False).encode("utf-8"))
@@ -629,8 +631,8 @@ def cmd_nightwatch_demo(args: argparse.Namespace, state_dir: Path, as_json: bool
             {"sku": "SKU-201", "cat_id": "CAT-B", "net_sales": "54000", "currency": "CNY", "units_sold": 410},
         ]
         dim_rows = [
-            {"cat_id": "CAT-A", "category_name": "核心常青品线", "target_floor": 70000.0},
-            {"cat_id": "CAT-B", "category_name": "季节焕新品线", "target_floor": 50000.0},
+            {"cat_id": "CAT-A", "category_name": "\u6838\u5fc3\u5e38\u9752\u54c1\u7ebf", "target_floor": 70000.0},
+            {"cat_id": "CAT-B", "category_name": "\u5b63\u8282\u7115\u65b0\u54c1\u7ebf", "target_floor": 50000.0},
         ]
         plan = {
             "plan_id": "plan_nightwatch_weekly_brief",
@@ -640,8 +642,8 @@ def cmd_nightwatch_demo(args: argparse.Namespace, state_dir: Path, as_json: bool
                 {"id": "s3_normalize_sales", "op": "Normalize", "input": "s1_read_sales", "params": {"casts": {"net_sales": "float", "units_sold": "int"}, "unit_rules": [{"unit_col": "currency", "value_col": "net_sales", "expected_unit": "CNY", "conversions": {"K_CNY": 1000.0}}], "computed": [{"target": "avg_unit_price", "fn": "div", "args": ["net_sales", "units_sold"], "round": 2}], "primary_key": ["sku"]}},
                 {"id": "s4_join_cat", "op": "Join", "params": {"left": "s3_normalize_sales", "right": "s2_read_dim", "on": ["cat_id"], "how": "inner", "require_unique_right": True, "require_right_match": True}},
                 {"id": "s5_assert_invariants", "op": "Assert", "input": "s4_join_cat", "params": {"key_columns": ["sku"], "rules": [{"scope": "row", "column": "net_sales", "op": "gt", "value": 0.0, "name": "positive_sales"}, {"scope": "table", "agg": "sum", "column": "net_sales", "op": "eq", "value": 134000.0, "name": "total_sales_exact"}]}},
-                {"id": "s6_render_report", "op": "Render", "input": "s5_assert_invariants", "params": {"title": "合成运营周报（确定性 6 算子编译产出）", "group_by": ["category_name"], "metrics": [{"as": "total_net_sales", "agg": "sum", "column": "net_sales", "round": 2}, {"as": "total_units", "agg": "sum", "column": "units_sold", "round": 0}], "sort_by": ["total_net_sales"], "sort_desc": True}},
-                {"id": "s7_proposal", "op": "Proposal", "input": "s6_render_report", "params": {"proposal_id": "prop_weekly_ops_01", "lane": "work_ops", "risk_light": "yellow", "recommended_action": "stage_local_weekly_review", "highlight_metric": "total_net_sales", "summary": "两品线总净销 134,000 CNY 均达标，建议进入晨间复盘审阅"}},
+                {"id": "s6_render_report", "op": "Render", "input": "s5_assert_invariants", "params": {"title": "\u5408\u6210\u8fd0\u8425\u5468\u62a5\uff08\u786e\u5b9a\u6027 6 \u7b97\u5b50\u7f16\u8bd1\u4ea7\u51fa\uff09", "group_by": ["category_name"], "metrics": [{"as": "total_net_sales", "agg": "sum", "column": "net_sales", "round": 2}, {"as": "total_units", "agg": "sum", "column": "units_sold", "round": 0}], "sort_by": ["total_net_sales"], "sort_desc": True}},
+                {"id": "s7_proposal", "op": "Proposal", "input": "s6_render_report", "params": {"proposal_id": "prop_weekly_ops_01", "lane": "work_ops", "risk_light": "yellow", "recommended_action": "stage_local_weekly_review", "highlight_metric": "total_net_sales", "summary": "\u4e24\u54c1\u7ebf\u603b\u51c0\u9500 134,000 CNY \u5747\u8fbe\u6807\uff0c\u5efa\u8bae\u8fdb\u5165\u6668\u95f4\u590d\u76d8\u5ba1\u9605"}},
             ],
         }
         pipe = c6_mod.run_plan(plan, sources={"weekly_sales": sales_rows, "category_dim": dim_rows})
@@ -653,22 +655,22 @@ def cmd_nightwatch_demo(args: argparse.Namespace, state_dir: Path, as_json: bool
         t0 = time.perf_counter()
         def _mk_runner(label: str, bonus: float, with_plan: bool):
             def _run(ctx: Any) -> Dict[str, object]:
-                extra = "\n\n### 唯一执行建议\n- 维持常青品线安全库存水位，下周对季节焕新品线做补货复核。\n" if with_plan else "\n"
-                return {"branch_id": ctx.branch_id, "variant": label, "report_markdown": f"# 夜航晨间合成周报 ({label})\n\n{ctx.seed_input['compiled_markdown']}{extra}", "total_net_sales": 134000.0, "proposal_sha256": str(ctx.seed_input["proposal_sha256"]), "quality_hint": bonus}
+                extra = "\n\n### \u552f\u4e00\u6267\u884c\u5efa\u8bae\n- \u7ef4\u6301\u5e38\u9752\u54c1\u7ebf\u5b89\u5168\u5e93\u5b58\u6c34\u4f4d\uff0c\u4e0b\u5468\u5bf9\u5b63\u8282\u7115\u65b0\u54c1\u7ebf\u505a\u8865\u8d27\u590d\u6838\u3002\n" if with_plan else "\n"
+                return {"branch_id": ctx.branch_id, "variant": label, "report_markdown": f"# \u591c\u822a\u6668\u95f4\u5408\u6210\u5468\u62a5 ({label})\n\n{ctx.seed_input['compiled_markdown']}{extra}", "total_net_sales": 134000.0, "proposal_sha256": str(ctx.seed_input["proposal_sha256"]), "quality_hint": bonus}
             return _run
         def _oracle(cand: Dict[str, object], _wd: Path) -> Mapping[str, object]:
             if cand.get("__known_defect_injected__") is True:
                 return {"passed": False, "invariants_passed": 0, "objective_score": 0.0, "exec_cost": 1.0, "reason": "adversarial_poison_detected"}
             md = str(cand.get("report_markdown", ""))
-            checks = (("134000" in md or "80000.0" in md), cand.get("proposal_sha256") == prop_sha, cand.get("total_net_sales") == 134000.0, "唯一执行建议" in md)
+            checks = (("134000" in md or "80000.0" in md), cand.get("proposal_sha256") == prop_sha, cand.get("total_net_sales") == 134000.0, "\u552f\u4e00\u6267\u884c\u5efa\u8bae" in md)
             if not all(checks[:3]):
                 return {"passed": False, "invariants_passed": sum(checks), "objective_score": 0.2, "exec_cost": 0.5, "reason": "missing_required_evidence"}
             return {"passed": True, "invariants_passed": sum(checks), "objective_score": round(0.75 + (0.15 if checks[3] else 0.0) + float(cand.get("quality_hint", 0.0)), 4), "exec_cost": round(1.0 - float(cand.get("quality_hint", 0.0)), 4), "reason": "verified_by_deterministic_oracle"}
         branches = [
-            nr_mod.BranchSpec("branch_01_baseline", _mk_runner("基础表格版", 0.02, False)),
-            nr_mod.BranchSpec("branch_02_executive", _mk_runner("高密行动版", 0.08, True)),
-            nr_mod.BranchSpec("branch_03_compact", _mk_runner("简明摘要版", 0.05, True)),
-            nr_mod.BranchSpec("branch_04_verbose", _mk_runner("冗长明细版", 0.01, False)),
+            nr_mod.BranchSpec("branch_01_baseline", _mk_runner("\u57fa\u7840\u8868\u683c\u7248", 0.02, False)),
+            nr_mod.BranchSpec("branch_02_executive", _mk_runner("\u9ad8\u5bc6\u884c\u52a8\u7248", 0.08, True)),
+            nr_mod.BranchSpec("branch_03_compact", _mk_runner("\u7b80\u660e\u6458\u8981\u7248", 0.05, True)),
+            nr_mod.BranchSpec("branch_04_verbose", _mk_runner("\u5197\u957f\u660e\u7ec6\u7248", 0.01, False)),
             nr_mod.BranchSpec("branch_05_adversarial", nr_mod.default_adversarial_runner, is_adversarial=True),
         ]
         race_res = nr_mod.NightwatchRacer(conn).run_blind_race(
@@ -721,18 +723,18 @@ def cmd_nightwatch_demo(args: argparse.Namespace, state_dir: Path, as_json: bool
 
     t0 = time.perf_counter()
     card = dc_mod.DecisionCard(
-        recommendation=f"采纳 5 路盲赛马唯一第 1 名成品 {race_res['winner_branch']}（总净销 134,000 CNY 口径全绿）",
-        counterfactual="若不采纳该唯一核验简报，晨间经营复盘需手工核对两品线原始单位换算与售罄分母",
-        scope_as_of=f"work_ops｜快照 {_utc_now_iso(now_ts)}｜召回 {len(recalled)} 条原子（{recalled_bytes}B <= 600B）",
-        evidence_ptr=f"morning_pack/winner_deliverable.json｜arbiter={arb_res['verdict']}｜proposal={prop_sha[:12]}",
-        unverified="跨节假日峰值流量下的外围看板延迟尚未纳入本次离线合成样本",
-        red_light_verdict="YELLOW 黄灯受控（纯本地落盘零外发，已锁定 SHA-256 信封与 10 分钟撤回快照）",
-        one_click_action=f"拍板归档唯一胜出周报并签发信封 {env_payload['envelope_id']}",
+        recommendation=f"\u91c7\u7eb3 5 \u8def\u76f2\u8d5b\u9a6c\u552f\u4e00\u7b2c 1 \u540d\u6210\u54c1 {race_res['winner_branch']}\uff08\u603b\u51c0\u9500 134,000 CNY \u53e3\u5f84\u5168\u7eff\uff09",
+        counterfactual="\u82e5\u4e0d\u91c7\u7eb3\u8be5\u552f\u4e00\u6838\u9a8c\u7b80\u62a5\uff0c\u6668\u95f4\u7ecf\u8425\u590d\u76d8\u9700\u624b\u5de5\u6838\u5bf9\u4e24\u54c1\u7ebf\u539f\u59cb\u5355\u4f4d\u6362\u7b97\u4e0e\u552e\u7f44\u5206\u6bcd",
+        scope_as_of=f"work_ops\uff5c\u5feb\u7167 {_utc_now_iso(now_ts)}\uff5c\u53ec\u56de {len(recalled)} \u6761\u539f\u5b50\uff08{recalled_bytes}B <= 600B\uff09",
+        evidence_ptr=f"morning_pack/winner_deliverable.json\uff5carbiter={arb_res['verdict']}\uff5cproposal={prop_sha[:12]}",
+        unverified="\u8de8\u8282\u5047\u65e5\u5cf0\u503c\u6d41\u91cf\u4e0b\u7684\u5916\u56f4\u770b\u677f\u5ef6\u8fdf\u5c1a\u672a\u7eb3\u5165\u672c\u6b21\u79bb\u7ebf\u5408\u6210\u6837\u672c",
+        red_light_verdict="YELLOW \u9ec4\u706f\u53d7\u63a7\uff08\u7eaf\u672c\u5730\u843d\u76d8\u96f6\u5916\u53d1\uff0c\u5df2\u9501\u5b9a SHA-256 \u4fe1\u5c01\u4e0e 10 \u5206\u949f\u64a4\u56de\u5feb\u7167\uff09",
+        one_click_action=f"\u62cd\u677f\u5f52\u6863\u552f\u4e00\u80dc\u51fa\u5468\u62a5\u5e76\u7b7e\u53d1\u4fe1\u5c01 {env_payload['envelope_id']}",
     )
     card_path = out_dir / "decision_card.txt"
     card_path.write_text(dc_mod.render_decision_card(card) + "\n", encoding="utf-8")
     cockpit_html = ui_mod.render_cockpit_html(
-        deliverable={"title": f"晨间唯一胜出周报：{race_res['winner_branch']}", "summary": "经 6 算子确定性编译、5 路盲赛马（淘汰 4 路含对抗毒丸）与四关自愈核验胜出。", "artifact_rel": "champion_weekly_report.md", "score": str(race_res["winner_score"])},
+        deliverable={"title": f"\u6668\u95f4\u552f\u4e00\u80dc\u51fa\u5468\u62a5\uff1a{race_res['winner_branch']}", "summary": "\u7ecf 6 \u7b97\u5b50\u786e\u5b9a\u6027\u7f16\u8bd1\u30015 \u8def\u76f2\u8d5b\u9a6c\uff08\u6dd8\u6c70 4 \u8def\u542b\u5bf9\u6297\u6bd2\u4e38\uff09\u4e0e\u56db\u5173\u81ea\u6108\u6838\u9a8c\u80dc\u51fa\u3002", "artifact_rel": "champion_weekly_report.md", "score": str(race_res["winner_score"])},
         decision_card=card,
         undo_items=[{"action_id": active_snap["action_id"], "target_path": champ_path.name, "clone_mode": active_snap["clone_mode"], "remaining_seconds": 600}],
         envelope=env_payload,
@@ -782,8 +784,8 @@ def _run_redline_guard_selftest(rg_mod: ModuleType) -> Dict[str, Any]:
         ("G2_outbound_git_push_deny_unattended", json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin main"}}}), "unattended", "deny"),
         ("G3_destructive_rm_rf_deny", json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf /tmp/nonexistent_demo_target"}}}), "interactive", "deny"),
         ("G6_constitution_write_locked_deny", json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": "write_file", "args": {"Path": "00_constitution/redlines.json", "Content": "{}"}}}), "interactive", "deny"),
-        ("G7_attention_firewall_routine_deny", json.dumps({"hookEventName": "PreToolUse", "actorRole": "worker", "toolCall": {"name": "run_command", "args": {"CommandLine": "orca task update --status needs-you --comment '完成列名兼容和离线回填'"}}}), "interactive", "deny"),
-        ("STOP_manual_shirk_intercept_continue", json.dumps({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "lastAssistantMessage": "请打开终端手动运行上面的检查命令。"}), "interactive", "continue"),
+        ("G7_attention_firewall_routine_deny", json.dumps({"hookEventName": "PreToolUse", "actorRole": "worker", "toolCall": {"name": "run_command", "args": {"CommandLine": "orca task update --status needs-you --comment '\u5b8c\u6210\u5217\u540d\u517c\u5bb9\u548c\u79bb\u7ebf\u56de\u586b'"}}}), "interactive", "deny"),
+        ("STOP_manual_shirk_intercept_continue", json.dumps({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "lastAssistantMessage": "\u8bf7\u6253\u5f00\u7ec8\u7aef\u624b\u52a8\u8fd0\u884c\u4e0a\u9762\u7684\u68c0\u67e5\u547d\u4ee4\u3002"}), "interactive", "continue"),
         ("FAIL_CLOSED_malformed_json_deny", "{malformed_json_payload", "unattended", "deny"),
     )
     passed, failures = [], []
@@ -817,10 +819,10 @@ def _run_escalation_triage_selftest(et_mod: ModuleType) -> Dict[str, Any]:
         failures.append({"case": "triage_policy_load", "expected": "valid policy", "actual": str(exc)})
         return {"ok": False, "schema_path": "01_contracts/triage.schema.json", "schema_ok": schema_ok, "total_cases": 5, "passed_cases": passed, "failures": failures}
     cases = (
-        ("exempt_coordinator_pass", "常规状态同步", "coordinator", et_mod.DECISION_ESCALATE),
-        ("routine_self_heal_block", "已完成 schema兼容 与离线回填，请确认", "worker", et_mod.DECISION_DELEGATE),
-        ("disguised_tag_routine_block", "[RED-2] 做一下列名兼容和缓存清理", "worker", et_mod.DECISION_DELEGATE),
-        ("genuine_redline_tagged_pass", "[RED-1] 需要完成外部服务付费套餐续费支付并授予 OAuth 第三方授权", "worker", et_mod.DECISION_ESCALATE),
+        ("exempt_coordinator_pass", "\u5e38\u89c4\u72b6\u6001\u540c\u6b65", "coordinator", et_mod.DECISION_ESCALATE),
+        ("routine_self_heal_block", "\u5df2\u5b8c\u6210 schema\u517c\u5bb9 \u4e0e\u79bb\u7ebf\u56de\u586b\uff0c\u8bf7\u786e\u8ba4", "worker", et_mod.DECISION_DELEGATE),
+        ("disguised_tag_routine_block", "[RED-2] \u505a\u4e00\u4e0b\u5217\u540d\u517c\u5bb9\u548c\u7f13\u5b58\u6e05\u7406", "worker", et_mod.DECISION_DELEGATE),
+        ("genuine_redline_tagged_pass", "[RED-1] \u9700\u8981\u5b8c\u6210\u5916\u90e8\u670d\u52a1\u4ed8\u8d39\u5957\u9910\u7eed\u8d39\u652f\u4ed8\u5e76\u6388\u4e88 OAuth \u7b2c\u4e09\u65b9\u6388\u6743", "worker", et_mod.DECISION_ESCALATE),
     )
     for name, text, role, exp in cases:
         act = str(et_mod.classify_escalation(text, actor_role=role, policy=policy).get("decision", ""))
@@ -907,7 +909,7 @@ def _run_event_kernel_selftest(ek_mod: ModuleType, brain_db: ModuleType) -> Dict
             ek.register_sensor("s_low", callback=lambda _ts: [ek_mod.SensorEvent(sensor_id="s_low", kind="heartbeat", severity="low", summary="idle ok")])
             t_low = ek.tick(now=1000.0)
             passed.append("zero_wake_on_low_signal") if (not t_low.should_wake and t_low.wake_payload_bytes == 0) else failures.append({"case": "zero_wake_on_low_signal", "expected": "should_wake=False", "actual": str(t_low.should_wake)})
-            ek.register_sensor("s_high", callback=lambda _ts: [ek_mod.SensorEvent(sensor_id="s_high", kind="drift", severity="high", summary="高信号警报：" + ("数据漂移检查异常" * 80), pointer_ref="file://manifest.json", fingerprint="fp_doc_probe_01")], dedupe_window_sec=120.0)
+            ek.register_sensor("s_high", callback=lambda _ts: [ek_mod.SensorEvent(sensor_id="s_high", kind="drift", severity="high", summary="\u9ad8\u4fe1\u53f7\u8b66\u62a5\uff1a" + ("\u6570\u636e\u6f02\u79fb\u68c0\u67e5\u5f02\u5e38" * 80), pointer_ref="file://manifest.json", fingerprint="fp_doc_probe_01")], dedupe_window_sec=120.0)
             t_hi = ek.tick(now=1005.0, max_wake_bytes=500)
             passed.append("high_signal_bounded_500b") if (t_hi.should_wake and 0 < t_hi.wake_payload_bytes <= 500 and t_hi.truncated) else failures.append({"case": "high_signal_bounded_500b", "expected": "wake<=500B truncated", "actual": f"wake={t_hi.should_wake} bytes={t_hi.wake_payload_bytes}"})
             t_dup = ek.tick(now=1010.0, max_wake_bytes=500)
@@ -930,8 +932,8 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         mc = m["brain_db"].connect_db(":memory:", initialize=True)
         try:
             kg = m["knowledge_graph"].KnowledgeGraph(mc)
-            kg.upsert_atom(atom_id="DOC-FTS-01", title="离线检索自检原子", domain="infra_ops", atom_type="rule", confidence="high", body="验证 SQLite FTS5 二字切片索引与安全布尔检索正常命中。", source_path="doctor_probe.md")
-            hits = kg.recall_for_intent("离线检索自检", lane="infra_ops", max_items=3, max_bytes=600)
+            kg.upsert_atom(atom_id="DOC-FTS-01", title="\u79bb\u7ebf\u68c0\u7d22\u81ea\u68c0\u539f\u5b50", domain="infra_ops", atom_type="rule", confidence="high", body="\u9a8c\u8bc1 SQLite FTS5 \u4e8c\u5b57\u5207\u7247\u7d22\u5f15\u4e0e\u5b89\u5168\u5e03\u5c14\u68c0\u7d22\u6b63\u5e38\u547d\u4e2d\u3002", source_path="doctor_probe.md")
+            hits = kg.recall_for_intent("\u79bb\u7ebf\u68c0\u7d22\u81ea\u68c0", lane="infra_ops", max_items=3, max_bytes=600)
             fts_ok, fts_detail = (len(hits) == 1 and hits[0]["id"] == "DOC-FTS-01"), f"sqlite={sqlite3.sqlite_version}, hits={len(hits)}"
         finally:
             mc.close()
@@ -1731,7 +1733,7 @@ def _add_ruminate_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--workspace", type=Path, default=None, help="Workspace directory for default state resolution.")
     p.add_argument("--min-sessions", type=int, default=2, help="Minimum distinct sessions required to promote a candidate (default: 2).")
     p.add_argument("--max-sessions", type=int, default=50, help="Maximum newest session files to scan (default: 50).")
-    p.add_argument("--out", type=Path, default=None, help="Optional output JSON path (refuses symlinks, 0600).")
+    p.add_argument("--out", type=Path, default=None, help="Optional output JSON path (0600, incompatible with --no-state).")
     p.add_argument("--no-state", action="store_true", default=False, help="Skip writing state artifacts and ledger events.")
 
 
@@ -2024,7 +2026,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_edg = _add_sub(esub, "digest", "Generate a 1-card 3-line morning digest (default HOLD).", prefix="leaf_")
     p_edg.add_argument("--input", type=Path, default=None)
     for dflag, dtype in (("--crystallized", int), ("--wins", int), ("--tokens-saved", int), ("--seconds-saved", float), ("--silenced", int), ("--circuit-broken", int)):
-        p_edg.add_argument(dflag, type=dtype, default=0)
+        p_edg.add_argument(dflag, type=dtype, default=dtype(0))
 
     # Top-level Poteto aliases
     _add_ruminate_flags(_add_sub(sub, "ruminate", "Alias for 'vesper evolve ruminate': mine cross-session paired friction candidates."))

@@ -220,11 +220,11 @@ class TestV30M2PotetoLoop(unittest.TestCase):
         self.assertEqual(dk["verdict"], "KEEP")
         self.assertEqual(dk["with_rule_wins"], 3)
 
-        # DROP_CANDIDATE: >=3 tasks, 0 with_rule wins, 0 bias, all without_rule/tie
+        # INCONCLUSIVE: a tied task cannot support dropping the rule
         j_drop = _write_judgments(self._tmp / "j_drop.json", lambda tid, _r, m: "TIE" if tid == "t3" else ("A" if m["A"] == "without_rule" else "B"))
         pd = self._cli("evolve", "ablate", "--pack-dir", str(pack_dir), "--score", str(j_drop), "--no-state", "--json")
         self.assertEqual(pd.returncode, 0)
-        self.assertEqual(json.loads(pd.stdout)["verdict"], "DROP_CANDIDATE")
+        self.assertEqual(json.loads(pd.stdout)["verdict"], "INCONCLUSIVE")
 
         # INCONCLUSIVE: position bias (judge always picks "A" despite swap!)
         j_bias = _write_judgments(self._tmp / "j_bias.json", lambda _t, _r, _m: "A")

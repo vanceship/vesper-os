@@ -51,6 +51,10 @@ _EXAM_LEAK_TOKENS: Tuple[str, ...] = (
     "ablate", "ablation", "with_rule", "without_rule",
     "treatment", "control_group", "candidate_rule", "baseline_arm",
 )
+_JUDGE_FRAME = (
+    "Compare Response_A and Response_B solely on correctness, clarity, and adherence to the task.\n"
+    "Output a single line: WINNER: A, WINNER: B, or WINNER: TIE."
+)
 _WINNER_LINE_RE = re.compile(r"^\s*WINNER\s*:\s*(A|B|TIE)\s*$", re.IGNORECASE)
 _FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
 _ITEM_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
@@ -243,8 +247,12 @@ def run_ruminate(
     if int(min_sessions) < 1 or int(max_sessions) < 1:
         raise PotetoError("--min-sessions and --max-sessions must be >= 1", exit_code=2)
     ws = Path(workspace).expanduser().resolve() if workspace is not None else Path.cwd().resolve()
+    if no_state and out_path is not None:
+        raise PotetoError("--no-state cannot be combined with --out")
     if out_path is not None:
         _refuse_symlink(out_path, "out")
+    if state_dir is not None:
+        _refuse_symlink(state_dir, "state-dir")
     files = _discover_session_files(sessions_dirs, int(max_sessions))
     cmod = _council_mod()
     malformed_lines = redaction_count = 0
@@ -286,7 +294,7 @@ def run_ruminate(
                             redaction_count += _record(sid, text.strip()[:400] or "repeated tool error", last_asst[:350], True)
                     elif role == "user":
                         consec_err = 0
-                        if text.strip() and _CORRECTION_RE.search(text):
+                        if last_asst and text.strip() and _CORRECTION_RE.search(text):
                             redaction_count += _record(sid, text.strip()[:500], last_asst[:400], False)
         except OSError:
             continue
@@ -346,9 +354,10 @@ def _load_ablation_tasks(
         for idx, item in enumerate(raw_list):
             if not isinstance(item, Mapping):
                 raise PotetoError(f"Task #{idx} must be a JSON object", exit_code=2)
-            tid, prompt = str(item.get("task_id", "")).strip(), str(item.get("prompt", "")).strip()
-            if not tid or not prompt:
-                raise PotetoError(f"Task #{idx} requires non-empty task_id and prompt", exit_code=2)
+            tid, prompt = item.get("task_id"), item.get("prompt")
+            if any(not isinstance(value, str) or not value.strip() for value in (tid, prompt)):
+                raise PotetoError(f"Task #{idx} requires non-empty task_id and prompt strings", exit_code=2)
+            tid, prompt = tid.strip(), prompt.strip()
             crit = item.get("criteria") if isinstance(item.get("criteria"), list) else []
             tasks.append({"task_id": tid, "prompt": prompt, "criteria": [str(c) for c in crit]})
     elif from_ruminate is not None:
@@ -366,7 +375,9 @@ def _load_ablation_tasks(
         if not isinstance(cands, list):
             raise PotetoError("Ruminate report missing 'candidates' list", exit_code=2)
         for idx, c in enumerate(cands):
-            ev = c.get("evidence") if isinstance(c, Mapping) else None
+            if not isinstance(c, Mapping):
+                raise PotetoError(f"Ruminate candidate #{idx} must be a JSON object", exit_code=2)
+            ev = c.get("evidence")
             first = ev[0] if isinstance(ev, list) and ev and isinstance(ev[0], Mapping) else {}
             tasks.append({
                 "task_id": f"replay-{idx+1:02d}",
@@ -388,9 +399,9 @@ def _load_ablation_tasks(
 
 def _assert_zero_exam_trace(blind_pack: Mapping[str, Any]) -> None:
     """Mechanically assert public judge framing contains zero experiment-revealing tokens."""
-    parts = [str(blind_pack.get("judge_instructions", ""))]
+    parts = [_JUDGE_FRAME, str(blind_pack.get("judge_instructions", ""))]
     for it in blind_pack.get("judge_items", []):
-        parts.extend((str(it.get("label_a", "")), str(it.get("label_b", "")), str(it.get("judge_prompt_template", ""))))
+        parts.extend((str(it.get("label_a", "")), str(it.get("label_b", ""))))
     blob = "\n".join(parts).lower()
     leaks = [tok for tok in _EXAM_LEAK_TOKENS if tok in blob]
     if leaks:
@@ -425,11 +436,7 @@ def _build_blind_pack(
             judge_items.append({
                 "task_id": tid, "round": rnd, "label_a": "Response_A", "label_b": "Response_B",
                 "task_prompt": tprompt, "criteria": criteria,
-                "judge_prompt_template": (
-                    f"Task: {tprompt}\n{crit_line}"
-                    "Compare Response_A and Response_B solely on correctness, clarity, and adherence to the task.\n"
-                    "Output a single line: WINNER: A, WINNER: B, or WINNER: TIE."
-                ),
+                "judge_prompt_template": f"Task: {tprompt}\n{crit_line}{_JUDGE_FRAME}",
             })
     blind_pack = {
         "schema_version": SCHEMA_VERSION, "created_at": cmod.utc_now_iso(), "task_count": len(tasks),
@@ -468,6 +475,15 @@ def _score_judgments(
     if not isinstance(ak_tasks, Mapping) or not ak_tasks or not isinstance(j_list, list):
         raise PotetoError("Malformed answer_key.json or judgments payload", exit_code=2)
 
+    key_min_tasks = ak.get("min_tasks", min_tasks)
+    if type(key_min_tasks) is not int or key_min_tasks < 1:
+        raise PotetoError("Invalid min_tasks in answer key", exit_code=2)
+    for tid, rounds in ak_tasks.items():
+        if not isinstance(rounds, Mapping) or rounds not in (
+            {"1": {"A": "with_rule", "B": "without_rule"}, "2": {"A": "without_rule", "B": "with_rule"}},
+            {"1": {"A": "without_rule", "B": "with_rule"}, "2": {"A": "with_rule", "B": "without_rule"}},
+        ):
+            raise PotetoError(f"Invalid answer key rounds for task_id={tid}", exit_code=2)
     seen: Dict[Tuple[str, int], str] = {}
     for idx, row in enumerate(j_list):
         if not isinstance(row, Mapping):
@@ -495,10 +511,10 @@ def _score_judgments(
         per_task.append({"task_id": tid, "round_1": w1, "round_2": w2, "outcome": outcome})
 
     total, w_wins, wo_wins, ties, biased = len(per_task), counts["WITH_RULE_WIN"], counts["WITHOUT_RULE_WIN"], counts["CONSISTENT_TIE"], counts["POSITION_BIASED"]
-    keep_floor = 1 if int(ak.get("min_tasks", min_tasks)) == 1 else 2
+    keep_floor = 1 if key_min_tasks == 1 else 2
     verdict = (
         "KEEP" if (w_wins > wo_wins and w_wins >= keep_floor)
-        else ("DROP_CANDIDATE" if (total >= 3 and w_wins == 0 and biased == 0 and (wo_wins + ties) == total) else "INCONCLUSIVE")
+        else ("DROP_CANDIDATE" if (total >= 3 and wo_wins == total) else "INCONCLUSIVE")
     )
     cmod = _council_mod()
     report: Dict[str, Any] = {
@@ -525,10 +541,9 @@ def _parse_ablate_winner(text: str) -> str:
                 return w
         except ValueError:
             pass
-    for line in raw.splitlines():
-        m = _WINNER_LINE_RE.match(line)
-        if m:
-            return m.group(1).upper()
+    winners = {m.group(1).upper() for line in raw.splitlines() if (m := _WINNER_LINE_RE.match(line))}
+    if len(winners) == 1:
+        return next(iter(winners))
     raise PotetoError("Unable to parse judge winner (expected WINNER: A|B|TIE)", exit_code=2)
 
 
@@ -615,8 +630,11 @@ def run_evolve_init(*, workspace: Optional[Union[str, Path]] = None, force: bool
     targets = ((ws / "PRINCIPLES.md", STARTER_PRINCIPLES), (ws / "GOALS.md", STARTER_GOALS))
     for path, _ in targets:
         _refuse_symlink(path, path.name)
-        if path.exists() and not force:
-            return {"ok": False, "schema_version": SCHEMA_VERSION, "error": f"Refusing overwrite without --force: {path}"}, 2
+        if path.exists():
+            if not path.is_file():
+                raise PotetoError(f"Initialization target is not a regular file: {path}", exit_code=2)
+            if not force:
+                return {"ok": False, "schema_version": SCHEMA_VERSION, "error": f"Refusing overwrite without --force: {path}"}, 2
     lmod = _ledger_mod()
     written = [str(lmod.atomic_write_bytes(p, c.encode("utf-8"), mode=0o644)) for p, c in targets]
     return {"ok": True, "schema_version": SCHEMA_VERSION, "workspace": str(ws), "written_files": written}, 0
