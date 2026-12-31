@@ -9,7 +9,6 @@ telemetry, and recoverable previews honestly.
 
 from __future__ import annotations
 
-import getpass
 import json
 import os
 from pathlib import Path
@@ -36,7 +35,6 @@ _SECRET_EXACT = frozenset({".env", "wg0.conf"})
 _SECRET_DIRS = frozenset({".ssh", ".aws"})
 
 _TOML_MCP_RE = re.compile(r"^\s*\[\s*mcp_servers\.([A-Za-z0-9_.-]+|\"[^\"]+\"|'[^']+')\s*\]\s*(?:#.*)?$")
-_ISO_DT_RE = re.compile(r"\b(?:20\d{2}-\d{2}-\d{2}|\d{2}:\d{2}(?::\d{2})?)\b")
 _DYN_DATE_RE = re.compile(
     r"(?:(?:^|[\s(*_-])(?:today|updated|last\s+updated|current\s+time|current\s+date)\s*:"
     r"|\$\(date\b|\{\{\s*(?:date|timestamp)\s*\}\}|\$\{DATE\})",
@@ -75,6 +73,9 @@ class _ScanBudget:
             self.partial = True
             self.add_gap(f"max_files limit reached ({self.max_files})")
             return False
+        return self.time_left()
+
+    def time_left(self) -> bool:
         if time.monotonic() >= self.deadline:
             self.partial = True
             self.add_gap(f"max_seconds budget reached ({self.max_seconds:.2f}s)")
@@ -111,12 +112,15 @@ def _safe_read_bytes(path: Path, max_bytes: int = _MAX_TEXT_BYTES) -> Optional[b
     if is_secret_path(path):
         return None
     try:
-        st = os.stat(path)
+        path = path.resolve(strict=True)
+        if is_secret_path(path):
+            return None
+        st = path.stat()
         if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
             return None
         with path.open("rb") as fh:
             data = fh.read(max_bytes + 1)
-    except OSError:
+    except (OSError, RuntimeError):
         return None
     if len(data) > max_bytes or b"\x00" in data[:4096]:
         return None
@@ -175,7 +179,7 @@ def _host_allowed(target_host: str, requested_host: str) -> bool:
 
 
 def _discover_startup_targets(
-    workspace: Path, home: Path, host_filter: str, workspace_only: bool
+    workspace: Path, home: Path, host_filter: str, workspace_only: bool, budget: _ScanBudget
 ) -> List[Tuple[Path, str, str, str, str]]:
     out: List[Tuple[Path, str, str, str, str]] = []
 
@@ -200,6 +204,8 @@ def _discover_startup_targets(
     if _host_allowed("cursor", host_filter) and (workspace / ".cursor" / "rules").is_dir():
         try:
             for e in sorted((workspace / ".cursor" / "rules").iterdir(), key=lambda x: x.name):
+                if not budget.time_left():
+                    break
                 if e.suffix.lower() == ".mdc" and e.is_file() and not is_secret_path(e):
                     out.append((e, "cursor", "rules", "workspace", "confirmed_host_autoload"))
         except OSError:
@@ -217,6 +223,8 @@ def _discover_startup_targets(
         if _host_allowed("claude-code", host_filter) and proj_root.is_dir():
             try:
                 for pdir in sorted(proj_root.iterdir(), key=lambda x: x.name):
+                    if not budget.time_left():
+                        break
                     mf = pdir / "memory" / "MEMORY.md"
                     if mf.is_file() and not is_secret_path(mf):
                         out.append((mf, "claude-code", "memory", "host", "confirmed_host_autoload"))
@@ -351,7 +359,7 @@ def _discover_mcp_servers(
 
 
 def _analyze_static_text(
-    file_records: Sequence[Tuple[Dict[str, Any], Path, str]],
+    file_records: Sequence[Tuple[Dict[str, Any], Path, str]], budget: _ScanBudget,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Detect exact duplicates, KV-cache breakers, and unresolved relative pointers."""
     clause_hits: Dict[str, List[Tuple[str, str, int, int]]] = {}
@@ -359,12 +367,16 @@ def _analyze_static_text(
     unresolved: List[Dict[str, Any]] = []
 
     for meta, fpath, text in file_records:
+        if not budget.time_left():
+            break
         label, scope = meta["rel_or_scope_label"], meta["scope"]
         lines = text.splitlines()
         prefix_cutoff = max(1, (max(1, len(lines)) + 1) // 2)
         in_fence, fence_ch, fence_len = False, "", 0
 
         for idx, line in enumerate(lines, start=1):
+            if not budget.time_left():
+                break
             fm = _FENCE_RE.match(line)
             if fm:
                 mk = fm.group(1)
@@ -379,8 +391,6 @@ def _analyze_static_text(
             in_top = idx <= prefix_cutoff
             if _DYN_DATE_RE.search(line):
                 breakers.append({"scope_label": label, "scope": scope, "line": idx, "pattern_kind": "dynamic_date_directive", "in_top_prefix": in_top})
-            elif _ISO_DT_RE.search(line):
-                breakers.append({"scope_label": label, "scope": scope, "line": idx, "pattern_kind": "iso_date_or_timestamp", "in_top_prefix": in_top})
             elif in_top and _VOLATILE_PREFIX_RE.search(line):
                 breakers.append({"scope_label": label, "scope": scope, "line": idx, "pattern_kind": "volatile_status_in_prefix", "in_top_prefix": True})
 
@@ -451,9 +461,9 @@ def _extract_usage_dict(obj: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
 
 def _text_block_bytes(val: Any) -> int:
     if isinstance(val, str):
-        return len(val.encode("utf-8"))
+        return len(val.encode("utf-8", errors="replace"))
     if isinstance(val, list):
-        return sum(len(b["text"].encode("utf-8")) for b in val if isinstance(b, Mapping) and isinstance(b.get("text"), str))
+        return sum(_text_block_bytes(b["text"]) for b in val if isinstance(b, Mapping) and isinstance(b.get("text"), str))
     return 0
 
 
@@ -503,10 +513,12 @@ def _scan_sessions(
             if not budget.can_continue():
                 break
             for fn in sorted(fns):
+                if not budget.time_left():
+                    break
                 if not fn.endswith(".jsonl"):
                     continue
                 fp = Path(dp) / fn
-                if is_secret_path(fp) or fp.is_symlink():
+                if fp.is_symlink() or is_secret_path(fp) or is_secret_path(Path(os.path.realpath(fp))):
                     continue
                 try:
                     st = os.lstat(fp)
@@ -526,22 +538,27 @@ def _scan_sessions(
         try:
             with jf.open("r", encoding="utf-8", errors="replace") as fh:
                 for raw_line in fh:
+                    if not budget.time_left():
+                        break
                     if not raw_line.strip():
                         continue
                     try:
                         obj = json.loads(raw_line)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         continue
                     if not isinstance(obj, Mapping):
                         continue
-                    had_data = True
                     usage = _extract_usage_dict(obj)
                     if usage is not None:
-                        inp = max(0, int(usage.get("input_tokens") or 0))
-                        crd_raw = usage.get("cache_read_input_tokens")
-                        crd = max(0, int(crd_raw if crd_raw is not None else (usage.get("cached_input_tokens") or 0)))
-                        ccr = max(0, int(usage.get("cache_creation_input_tokens") or 0))
-                        outp = max(0, int(usage.get("output_tokens") or 0))
+                        values = (
+                            usage.get("input_tokens"),
+                            usage.get("cache_read_input_tokens", usage.get("cached_input_tokens")),
+                            usage.get("cache_creation_input_tokens"),
+                            usage.get("output_tokens"),
+                        )
+                        inp, crd, ccr, outp = (
+                            v if type(v) is int and 0 <= v <= 2**63 - 1 else 0 for v in values
+                        )
                         if inp or crd or ccr or outp:
                             f_turns += 1
                             turns += 1
@@ -552,6 +569,7 @@ def _scan_sessions(
                             if f_turns >= 2 and ccr >= 1000 and crd <= int(ccr * 0.1):
                                 busts += 1
                     tb, is_err = _inspect_tool_event(obj)
+                    had_data = had_data or f_turns > 0 or tb > 0 or is_err
                     if tb >= _GIANT_TOOL_BYTES:
                         g_cnt += 1
                         g_bytes += tb
@@ -638,18 +656,19 @@ def _build_recoverable_preview(ds: Mapping[str, Any], st: Mapping[str, Any]) -> 
     dmi_cands = sum(1 for s in ds["skills"] if not s["disable_model_invocation"] and int(s["bytes"]) > 0)
     act_skill_b = sum(int(s["bytes"]) for s in ds["skills"] if not s["disable_model_invocation"])
     rec_b = excess_mem + dup_b + int(act_skill_b * 0.5)
-    headroom = round(min(45.0, (rec_b / max(1, exact_b + act_skill_b)) * 35.0), 1) if rec_b else 0.0
+    recoverable_pct_points = round(est_tok * min(1.0, rec_b / max(1, exact_b + act_skill_b)) / 2000.0, 2)
 
     return {
         "score": score, "grade": _compute_grade(score), "deductions": deductions,
         "turn0_window_200k_pct": round((est_tok + mcp_tok) / 200000.0 * 100.0, 2),
         "eligible_memory_files": elig_mem, "eligible_duplicate_bytes": dup_b,
         "cache_bust_count": len(breakers), "manual_dmi_candidates_count": dmi_cands,
-        "est_5h_turn_headroom_gain_pct": headroom, "headroom_estimate_basis": "heuristic_estimate",
+        "est_5h_turn_headroom_gain_pct": None, "headroom_estimate_basis": "no_quota_or_turn_baseline",
+        "turn0_window_recoverable_pct_points": recoverable_pct_points,
     }
 
 
-def _anonymize_report(report: Mapping[str, Any], workspace: Path, home: Path) -> Dict[str, Any]:
+def _anonymize_report(report: Mapping[str, Any]) -> Dict[str, Any]:
     """Produce a strictly share-safe copy with zero absolute paths, usernames, or repo names."""
     data = json.loads(json.dumps(report))
     data["share_safe"] = True
@@ -686,26 +705,7 @@ def _anonymize_report(report: Mapping[str, Any], workspace: Path, home: Path) ->
     for mf in data["recoverable_preview"]["eligible_memory_files"]:
         mf["label"] = label_map.get(mf["label"], f"{mf['scope']}_memory")
 
-    tokens = sorted(
-        {t.strip() for t in (str(workspace), str(workspace.resolve()), str(home), str(home.resolve()),
-                             workspace.name, getpass.getuser(), os.environ.get("USER", ""), os.environ.get("LOGNAME", ""))
-         if len(t.strip()) >= 2},
-        key=len, reverse=True,
-    )
-
-    def _scrub(obj: Any) -> Any:
-        if isinstance(obj, str):
-            for tok in tokens:
-                if tok in obj:
-                    obj = obj.replace(tok, "<redacted>")
-            return obj
-        if isinstance(obj, list):
-            return [_scrub(x) for x in obj]
-        if isinstance(obj, dict):
-            return {k: _scrub(v) for k, v in obj.items()}
-        return obj
-
-    return _scrub(data)
+    return data
 
 
 def render_svg_card(share_report: Mapping[str, Any], aspect: str = "16:9") -> str:
@@ -754,7 +754,7 @@ def render_svg_card(share_report: Mapping[str, Any], aspect: str = "16:9") -> st
         f"Turn-0 Share (200k window): {rp['turn0_window_200k_pct']:.2f}%",
         f"Slim-Eligible Memory (>4000 B): {len(rp['eligible_memory_files'])}",
         f"Manual DMI Candidates: {rp['manual_dmi_candidates_count']}",
-        f"Est. 5h Headroom Gain: +{rp['est_5h_turn_headroom_gain_pct']:.1f}% (heuristic)",
+        f"Turn-0 Recoverable: ~{rp['turn0_window_recoverable_pct_points']:.2f} pp (estimate)",
     ]
 
     panels = (
@@ -838,7 +838,7 @@ def format_terminal_receipt(report: Mapping[str, Any]) -> str:
     lines.extend([
         sep,
         _r("LEDGER 3 - RECOVERABLE PREVIEW & NEXT STEPS"),
-        _r(f"  Turn-0 200k window: {rp['turn0_window_200k_pct']:.2f}% | Est 5h headroom: +{rp['est_5h_turn_headroom_gain_pct']:.1f}% (heuristic)"),
+        _r(f"  Turn-0 200k window: {rp['turn0_window_200k_pct']:.2f}% | ~{rp['turn0_window_recoverable_pct_points']:.2f} pp recoverable (est)"),
         _r(f"  Slim-eligible memory (>4000 B): {len(rp['eligible_memory_files'])} | Manual DMI candidates: {rp['manual_dmi_candidates_count']}"),
         _r(f"  Next: vesper slim memory {next_mem} --plan"),
         _r("  Share: vesper xray --share --svg context_card.svg"),
@@ -869,7 +869,7 @@ def run_xray(
     seen_real: Set[str] = set()
     exact_bytes = est_tokens = 0
 
-    for fpath, fhost, cat, scope, load_ev in _discover_startup_targets(workspace, home, host, workspace_only):
+    for fpath, fhost, cat, scope, load_ev in _discover_startup_targets(workspace, home, host, workspace_only, budget):
         if not budget.can_continue():
             break
         try:
@@ -904,7 +904,7 @@ def run_xray(
     sk_b = sum(int(s["bytes"]) for s in skills)
     sk_tok = sum(int(s["est_tokens"]) for s in skills)
     mcp_info = _discover_mcp_servers(workspace, home, host, workspace_only, budget)
-    dup_info, breakers, unresolved = _analyze_static_text(text_records)
+    dup_info, breakers, unresolved = _analyze_static_text(text_records, budget)
 
     total_est = est_tokens + sk_tok
     disk_static = {
@@ -922,11 +922,11 @@ def run_xray(
         "files_scanned": budget.files_scanned, "partial": budget.partial, "coverage_gaps": list(budget.coverage_gaps),
         "disk_static": disk_static, "session_telemetry": sess, "recoverable_preview": rec,
     }
-    anon = _anonymize_report(raw_report, workspace, home) if (share or svg_out is not None) else None
+    anon = _anonymize_report(raw_report) if (share or svg_out is not None) else None
     out: Dict[str, Any] = anon if share and anon is not None else raw_report
     if svg_out is not None:
         assert anon is not None
         written = write_svg_atomic(Path(svg_out), render_svg_card(anon, aspect=svg_aspect))
-        out["svg_written"] = Path(written).name if share else written
+        out["svg_written"] = True if share else written
         out["svg_aspect"] = svg_aspect
     return out

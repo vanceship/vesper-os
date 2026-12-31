@@ -259,7 +259,8 @@ class TestV21ContextXray(unittest.TestCase):
         self.assertIn(rp["grade"], ("A+", "A", "B", "C", "D", "F"))
         self.assertEqual(len(rp["eligible_memory_files"]), 1)
         self.assertEqual(rp["manual_dmi_candidates_count"], 1)
-        self.assertEqual(rp["headroom_estimate_basis"], "heuristic_estimate")
+        self.assertEqual(rp["headroom_estimate_basis"], "no_quota_or_turn_baseline")
+        self.assertIsNone(rp["est_5h_turn_headroom_gain_pct"])
 
         # Valid 16:9 SVG XML and strictly anonymized even though share=False!
         svg_text = svg_16_9.read_text(encoding="utf-8")

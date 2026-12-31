@@ -3500,6 +3500,8 @@ def cmd_slim(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         getattr(args, "leaf_state_dir", None)
         or getattr(args, "sub_state_dir", None)
         or getattr(args, "root_state_dir", None)
+        or os.environ.get("VESPER_STATE_DIR", "").strip()
+        or Path.cwd() / ".vesper"
     )
     action = args.slim_action
     if action == "memory":
@@ -4270,7 +4272,7 @@ def build_parser() -> argparse.ArgumentParser:
     _attach_global_flags(p_smem, prefix="leaf_")
     p_smem.add_argument("target_file", type=Path, help="Target Markdown memory file (e.g. MEMORY.md).")
     p_smem.add_argument("--target-bytes", type=int, default=3500, help="Target resident UTF-8 byte ceiling (default: 3500).")
-    p_smem.add_argument("--out-dir", type=Path, default=None, help="Optional destination directory for cold offloaded Markdown files (default: <target_dir>/memory).")
+    p_smem.add_argument("--out-dir", type=Path, default=None, help="Archive directory inside the source directory (default: <target_dir>/memory).")
     p_smem.add_argument("--min-entry-bytes", type=int, default=140, help="Minimum entry byte size eligible for offloading (default: 140).")
     smem_mode = p_smem.add_mutually_exclusive_group()
     smem_mode.add_argument("--plan", action="store_true", default=False, help="Preview offload plan and diff without modifying disk (default).")
@@ -4296,11 +4298,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args = parser.parse_args(raw_args)
     except _ArgumentError as exc:
         option_args = raw_args[:raw_args.index("--")] if "--" in raw_args else raw_args
+        message = "Invalid X-Ray arguments in share mode" if {"xray", "--share"}.issubset(option_args) else str(exc)
         if "--json" in option_args:
-            _emit_output({"ok": False, "error": str(exc), "error_type": "ArgumentError"}, as_json=True)
+            _emit_output({"ok": False, "error": message, "error_type": "ArgumentError"}, as_json=True)
             return 2
         exc.parser.print_usage(sys.stderr)
-        exc.parser.exit(2, f"{exc.parser.prog}: error: {exc}\n")
+        exc.parser.exit(2, f"{exc.parser.prog}: error: {message}\n")
 
     as_json = bool(
         getattr(args, "root_as_json", False)
@@ -4355,13 +4358,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not parent.is_dir():
                 raise NotADirectoryError(f"State path is not a directory: {parent}")
         return handler(args, state_dir=state_dir, as_json=as_json)
-    except (OSError, sqlite3.Error, ValueError, OverflowError, RuntimeError) as exc:
-        error = {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
-        _emit_output(error, as_json=as_json or args.subcmd in _ALWAYS_JSON_SUBCMDS, plain_text=f"error: {exc}")
-        return 1
-    except Exception as exc:  # module-specific errors (e.g. JitCrystallizerError, TournamentArenaError, KeyError)
-        error = {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
-        _emit_output(error, as_json=as_json or args.subcmd in _ALWAYS_JSON_SUBCMDS, plain_text=f"error: {exc}")
+    except Exception as exc:
+        # Other handlers also report module-specific errors through this facade.
+        message = "X-Ray failed in share mode" if args.subcmd == "xray" and args.share else str(exc)
+        error = {"ok": False, "error": message, "error_type": type(exc).__name__}
+        _emit_output(error, as_json=as_json or args.subcmd in _ALWAYS_JSON_SUBCMDS, plain_text=f"error: {message}")
         return 1
 
 

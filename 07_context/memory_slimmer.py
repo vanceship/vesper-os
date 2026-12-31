@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""VesperOS 100% Lossless Memory Offloader + Atomic Undo (`07_context/memory_slimmer.py`).
-
-Pure Python 3.9+ stdlib, strictly offline (zero network stdlib imports).
-Parses bulleted and sectioned Markdown memory files, protects pinned and hard-rule entries,
-offloads heavy non-pinned entries verbatim with SHA-256 byte-conservation verification,
-maintains a `0700`/`0600` multi-file transaction journal, and enforces conflict-safe undo.
-"""
+"""Verbatim Markdown offloading with a SHA-256 recovery journal."""
 
 from __future__ import annotations
 
@@ -36,12 +30,13 @@ _POINTER_RE = re.compile(
 )
 _DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 _BULLET_START_RE = re.compile(r"^[-*]\s+")
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _H2_START_RE = re.compile(r"^##\s+(.+)$")
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 
 
 def _utc_now_iso() -> str:
-    return datetime.fromtimestamp(time.time(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -91,7 +86,8 @@ def _make_entry(raw: str, start_line: int, heading: str, heading_pinned: Optiona
     }
 
 
-def _split_top_bullets(lines: Sequence[str], start_line: int, heading: str, heading_pinned: Optional[str]) -> List[Dict[str, Any]]:
+def _split_top_bullets(lines: Sequence[str], fenced: Sequence[bool], start_line: int,
+                       heading: str, heading_pinned: Optional[str]) -> List[Dict[str, Any]]:
     segments: List[Dict[str, Any]] = []
     buf: List[str] = []
     buf_start = start_line
@@ -106,12 +102,12 @@ def _split_top_bullets(lines: Sequence[str], start_line: int, heading: str, head
         buf = []
 
     for idx, line in enumerate(lines):
-        if _BULLET_START_RE.match(line):
+        if not fenced[idx] and _BULLET_START_RE.match(line):
             _flush(in_bullet)
             in_bullet, buf_start = True, start_line + idx
             buf.append(line)
         elif in_bullet:
-            if line.startswith((" ", "\t")) or (line.strip() == "" and idx + 1 < len(lines) and lines[idx + 1].startswith((" ", "\t"))):
+            if (fenced[idx] and idx and fenced[idx - 1]) or line.startswith((" ", "\t")) or (line.strip() == "" and idx + 1 < len(lines) and lines[idx + 1].startswith((" ", "\t"))):
                 buf.append(line)
             else:
                 _flush(True)
@@ -126,33 +122,37 @@ def _split_top_bullets(lines: Sequence[str], start_line: int, heading: str, head
 def parse_memory_segments(text: str) -> List[Dict[str, Any]]:
     """Parse Markdown memory file into lossless segments (`"".join(raw_text) == text`)."""
     lines = text.splitlines(keepends=True)
-    h2_indices = [i for i, ln in enumerate(lines) if _H2_START_RE.match(ln)]
-    if not h2_indices:
-        return _split_top_bullets(lines, 1, "", None)
+    fence = ""
+    fenced: List[bool] = []
+    for line in lines:
+        marker = _FENCE_RE.match(line.rstrip("\r\n"))
+        fenced.append(bool(fence or marker))
+        if marker:
+            run, tail = marker.groups()
+            if not fence:
+                fence = run
+            elif run[0] == fence[0] and len(run) >= len(fence) and not tail.strip():
+                fence = ""
 
-    segments: List[Dict[str, Any]] = []
-    if h2_indices[0] > 0:
-        segments.extend(_split_top_bullets(lines[: h2_indices[0]], 1, "", None))
-
-    for pos, h_idx in enumerate(h2_indices):
-        end_idx = h2_indices[pos + 1] if pos + 1 < len(h2_indices) else len(lines)
-        sec_lines = lines[h_idx:end_idx]
-        m = _H2_START_RE.match(sec_lines[0])
-        title = m.group(1).strip() if m else "section"
-        h_pin = _pin_reason(sec_lines[0])
-        if sum(1 for ln in sec_lines[1:] if _BULLET_START_RE.match(ln)) >= 2:
-            segments.append({"kind": "fixed", "raw_text": sec_lines[0], "bytes": len(sec_lines[0].encode("utf-8"))})
-            segments.extend(_split_top_bullets(sec_lines[1:], h_idx + 2, title, h_pin))
+    headings = [i for i, ln in enumerate(lines) if not fenced[i] and _H2_START_RE.match(ln)]
+    first = headings[0] if headings else len(lines)
+    segments = _split_top_bullets(lines[:first], fenced[:first], 1, "", None)
+    for h_idx, end_idx in zip(headings, headings[1:] + [len(lines)]):
+        heading = lines[h_idx]
+        title = heading.strip()[2:].strip()
+        h_pin = _pin_reason(heading)
+        body, flags = lines[h_idx + 1:end_idx], fenced[h_idx + 1:end_idx]
+        if sum(1 for line, flag in zip(body, flags) if not flag and _BULLET_START_RE.match(line)) >= 2:
+            segments.append({"kind": "fixed", "raw_text": heading, "bytes": len(heading.encode("utf-8"))})
+            segments.extend(_split_top_bullets(body, flags, h_idx + 2, title, h_pin))
         else:
-            segments.append(_make_entry("".join(sec_lines), h_idx + 1, title, h_pin))
+            segments.append(_make_entry("".join(lines[h_idx:end_idx]), h_idx + 1, title, h_pin))
     return segments
 
 
 def _resolve_journal_dir(state_dir: Optional[Path], target_file: Optional[Path] = None) -> Path:
-    if state_dir is not None:
-        return Path(state_dir).expanduser().resolve() / "slim_journal"
-    base = target_file.parent if target_file is not None else Path.cwd().resolve()
-    return base / ".vesper" / "slim_journal"
+    default = (target_file.parent if target_file is not None else Path.cwd().resolve()) / ".vesper"
+    return (Path(state_dir).expanduser().resolve() if state_dir is not None else default) / "slim_journal"
 
 
 def _ensure_secure_dir(path: Path) -> None:
@@ -186,29 +186,20 @@ def _atomic_write_bytes(dest: Path, data: bytes, mode: Optional[int] = None) -> 
 
 
 def _resolve_out_dir(target_file: Path, out_dir: Optional[Path]) -> Path:
-    target_root = target_file.parent.resolve()
-    cand = (target_root / "memory") if out_dir is None else Path(out_dir).expanduser()
-    if os.path.islink(cand):
-        raise ValueError(f"Refusing symlink destination directory: {cand}")
+    root = target_file.parent
+    cand = root / ("memory" if out_dir is None else Path(out_dir).expanduser())
     resolved = cand.resolve()
-    if out_dir is None:
-        try:
-            resolved.relative_to(target_root)
-        except ValueError as exc:
-            raise ValueError(f"Destination directory escapes target root: {cand}") from exc
+    if resolved == root or not resolved.is_relative_to(root):
+        raise ValueError(f"Destination directory escapes target root: {cand}")
+    if resolved != cand or cand.is_symlink():
+        raise ValueError(f"Refusing non-canonical destination directory: {cand}")
     return resolved
 
 
-def _rel_link_path(dest_file: Path, target_parent: Path) -> str:
-    try:
-        return dest_file.relative_to(target_parent).as_posix()
-    except ValueError:
-        return os.path.relpath(str(dest_file), str(target_parent)).replace(os.sep, "/")
-
-
 def _dest_filename_for_entry(seg: Mapping[str, Any]) -> str:
-    d = str(seg.get("date") or "")
-    return f"offloaded_{d[:7]}.md" if len(d) >= 7 else f"offloaded_{_safe_slug(str(seg.get('heading') or seg.get('label') or 'archive'))}.md"
+    date = seg["date"]
+    name = date[:7] if date else _safe_slug(seg["heading"] or seg["label"])
+    return f"offloaded_{name}.md"
 
 
 def _build_plan_internal(
@@ -216,14 +207,10 @@ def _build_plan_internal(
     out_dir: Optional[Path] = None, min_entry_bytes: int = DEFAULT_MIN_ENTRY_BYTES,
 ) -> Dict[str, Any]:
     raw_target = Path(target_file).expanduser()
-    if os.path.islink(raw_target):
-        raise ValueError(f"Refusing symlink target file: {raw_target}")
+    st = raw_target.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Target must be a regular non-symlink file: {raw_target}")
     resolved_target = raw_target.resolve()
-    if not resolved_target.is_file():
-        raise FileNotFoundError(f"Target memory file not found: {resolved_target}")
-    st = os.lstat(resolved_target)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"Target must be a regular non-symlink file: {resolved_target}")
 
     orig_bytes = resolved_target.read_bytes()
     orig_sha = _sha256_bytes(orig_bytes)
@@ -258,9 +245,9 @@ def _build_plan_internal(
             raw_b = seg["raw_text"].encode("utf-8")
             blk_sha = _sha256_bytes(raw_b)
             dest_file = resolved_out_dir / _dest_filename_for_entry(seg)
-            rel_link = _rel_link_path(dest_file, resolved_target.parent)
+            rel_link = dest_file.relative_to(resolved_target.parent).as_posix()
             tag = seg["date"] or (seg["heading"] or "note")
-            nl = "\n" if seg["raw_text"].endswith("\n") else ""
+            nl = "\r\n" if raw_b.endswith(b"\r\n") else "\n" if raw_b.endswith(b"\n") else ""
             idx_line = f"- {tag} {seg['label']} -> [{rel_link}]({rel_link}) (sha256:{blk_sha[:12]}){nl}"
             idx_b = len(idx_line.encode("utf-8"))
             if idx_b >= len(raw_b):
@@ -338,6 +325,9 @@ def apply_memory_slim(
     source_path = Path(p["source_path"])
     if os.path.islink(source_path) or _sha256_file(source_path) != p["source_sha256"]:
         raise RuntimeError("Source file changed or became symlink before apply")
+    for dest in map(Path, p["destination_files"]):
+        if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+            raise ValueError(f"Refusing non-regular archive file: {dest}")
 
     tx_id = p["tx_id"]
     journal_dir = _resolve_journal_dir(state_dir, source_path)
@@ -351,19 +341,15 @@ def apply_memory_slim(
 
     src_bak = backup_dir / "source.bak"
     _atomic_write_bytes(src_bak, p["orig_bytes_raw"], mode=0o600)
-
     dest_records: List[Dict[str, Any]] = []
     dest_payloads: Dict[str, bytes] = {}
     for d_idx, dest_str in enumerate(sorted(by_dest.keys()), start=1):
         dest_path = Path(dest_str)
-        if os.path.islink(dest_path):
-            raise ValueError(f"Refusing symlink destination file: {dest_path}")
         existed = dest_path.exists()
         pre_bytes = dest_path.read_bytes() if existed else b""
         bak_path = (backup_dir / f"dest_{d_idx}.bak") if existed else None
         if bak_path is not None:
             _atomic_write_bytes(bak_path, pre_bytes, mode=0o600)
-
         chunks: List[str] = []
         if existed:
             pre_txt = pre_bytes.decode("utf-8")
@@ -380,33 +366,29 @@ def apply_memory_slim(
         dest_records.append({
             "path": dest_str, "existed": existed,
             "pre_sha256": _sha256_bytes(pre_bytes) if existed else None,
-            "post_sha256": None, "backup_path": str(bak_path) if bak_path else None,
+            "post_sha256": _sha256_bytes(dest_payloads[dest_str]), "backup_path": str(bak_path) if bak_path else None,
         })
 
     manifest_path = journal_dir / f"{tx_id}.json"
     manifest: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION, "tx_id": tx_id, "status": "applying", "created_at": _utc_now_iso(),
-        "source": {"path": str(source_path), "pre_sha256": p["source_sha256"], "post_sha256": None, "backup_path": str(src_bak)},
+        "source": {"path": str(source_path), "pre_sha256": p["source_sha256"], "backup_path": str(src_bak),
+                   "post_sha256": _sha256_bytes(p["new_bytes_raw"])},
         "destinations": dest_records, "before_bytes": p["before_bytes"], "after_bytes": p["projected_after_bytes"],
         "saved_bytes": p["saved_bytes"], "offload_count": p["offload_count"], "pinned_kept_count": p["pinned_kept_count"],
         "moved_blocks": _non_resident_summary(p["moves"]),
     }
     _write_manifest(manifest_path, manifest)
-
     written: List[Dict[str, Any]] = []
     try:
         for drec in dest_records:
             _atomic_write_bytes(Path(drec["path"]), dest_payloads[drec["path"]])
             written.append(drec)
-        disk_cache: Dict[str, bytes] = {}
         for drec in dest_records:
             raw_disk = Path(drec["path"]).read_bytes()
-            disk_cache[drec["path"]] = raw_disk
+            if raw_disk != dest_payloads[drec["path"]]:
+                raise RuntimeError(f"Byte conservation verification failed for {drec['path']}")
             drec["post_sha256"] = _sha256_bytes(raw_disk)
-        for mv in p["moves"]:
-            exp = mv["raw_text"].encode("utf-8")
-            if _sha256_bytes(exp) != mv["sha256"] or exp not in disk_cache[mv["dest_file"]]:
-                raise RuntimeError(f"Byte conservation verification failed for {mv['dest_file']}")
     except Exception:
         for drec in reversed(written):
             dp = Path(drec["path"])
@@ -421,13 +403,15 @@ def apply_memory_slim(
         _write_manifest(manifest_path, manifest)
         raise
 
+    if source_path.is_symlink() or _sha256_file(source_path) != p["source_sha256"]:
+        raise RuntimeError("Source file changed before replacement")
     _atomic_write_bytes(source_path, p["new_bytes_raw"])
-    post_src_sha = _sha256_file(source_path)
-    manifest["source"]["post_sha256"] = post_src_sha
+    post_src_sha = manifest["source"]["post_sha256"]
+    if _sha256_file(source_path) != post_src_sha:
+        raise RuntimeError("Slimmed source SHA-256 verification failed")
     manifest["status"] = "applied"
     manifest["conservation_verified"] = True
     _write_manifest(manifest_path, manifest)
-
     return {
         "ok": True, "mode": "apply", "schema_version": SCHEMA_VERSION, "tx_id": tx_id,
         "journal_dir": str(journal_dir), "source_path": str(source_path),
@@ -452,7 +436,7 @@ def _load_manifests(journal_dir: Path) -> List[Tuple[Path, Dict[str, Any]]]:
             continue
         if isinstance(data, dict) and isinstance(data.get("tx_id"), str):
             out.append((p, data))
-    out.sort(key=lambda item: (str(item[1].get("created_at") or ""), item[1]["tx_id"]))
+    out.sort(key=lambda item: (str(item[1].get("created_at") or "").rstrip("Z"), item[1]["tx_id"]))
     return out
 
 
@@ -465,50 +449,57 @@ def undo_memory_slim(
     manifests = _load_manifests(journal_dir)
     if not manifests:
         return {"ok": False, "reason": "NO_TRANSACTIONS_FOUND", "journal_dir": str(journal_dir)}
-
+    active = {"applied", "applying", "undoing"}
     chosen = next((pair for pair in manifests if pair[1]["tx_id"] == tx_id), None) if tx_id else next(
-        (pair for pair in reversed(manifests) if pair[1].get("status") == "applied"), None
+        (pair for pair in reversed(manifests) if pair[1].get("status") in active), None
     )
     if chosen is None:
         return {"ok": False, "reason": "TRANSACTION_NOT_FOUND", "tx_id": tx_id, "journal_dir": str(journal_dir)}
 
     manifest_path, manifest = chosen
-    if manifest.get("status") != "applied":
-        return {"ok": False, "reason": f"TRANSACTION_NOT_APPLIED:{manifest.get('status')}", "tx_id": manifest["tx_id"]}
+    status = manifest.get("status")
+    if status not in active:
+        return {"ok": False, "reason": f"TRANSACTION_NOT_APPLIED:{status}", "tx_id": manifest["tx_id"]}
 
-    conflicts: List[str] = []
     src_info = manifest["source"]
-    src_path = Path(src_info["path"])
-    if not src_path.is_file() or os.path.islink(src_path) or _sha256_file(src_path) != src_info["post_sha256"]:
-        conflicts.append(str(src_path))
-    for drec in manifest["destinations"]:
-        dp = Path(drec["path"])
-        if not dp.is_file() or os.path.islink(dp) or _sha256_file(dp) != drec["post_sha256"]:
-            conflicts.append(str(dp))
-    if conflicts and not force:
-        return {"ok": False, "reason": "CONFLICT_POST_EDIT", "tx_id": manifest["tx_id"], "conflicted_paths": conflicts}
+    conflicts, unsafe, originals = [], [], []
+    for record in [src_info, *manifest["destinations"]]:
+        path = Path(record["path"])
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            unsafe.append(str(path))
+            continue
+        current = _sha256_file(path) if path.is_file() else None
+        before, after = record["pre_sha256"], record["post_sha256"]
+        if current != after and (status == "applied" or current != before):
+            conflicts.append(str(path))
+        originals.append((path, record, current))
+    if unsafe or (conflicts and not force):
+        return {"ok": False, "reason": "CONFLICT_POST_EDIT", "tx_id": manifest["tx_id"],
+                "conflicted_paths": unsafe + conflicts}
 
-    orig_src = Path(src_info["backup_path"]).read_bytes()
-    if _sha256_bytes(orig_src) != src_info["pre_sha256"]:
-        raise RuntimeError("Source backup SHA-256 integrity mismatch")
-    _atomic_write_bytes(src_path, orig_src)
-    if _sha256_file(src_path) != src_info["pre_sha256"]:
-        raise RuntimeError("Restored source SHA-256 verification failed")
+    # Validate every required backup before changing the journal or any target.
+    recovery = []
+    for path, record, current in originals:
+        before = record["pre_sha256"]
+        data = Path(record["backup_path"]).read_bytes() if before is not None else None
+        if data is not None and _sha256_bytes(data) != before:
+            raise RuntimeError(f"Undo backup SHA-256 mismatch: {path}")
+        recovery.append((path, current != before, data, before))
 
-    restored, unlinked = [str(src_path)], []
-    for drec in manifest["destinations"]:
-        dp = Path(drec["path"])
-        if drec["existed"]:
-            orig_d = Path(drec["backup_path"]).read_bytes()
-            if _sha256_bytes(orig_d) != drec["pre_sha256"]:
-                raise RuntimeError(f"Destination backup SHA-256 mismatch: {dp}")
-            _atomic_write_bytes(dp, orig_d)
-            if _sha256_file(dp) != drec["pre_sha256"]:
-                raise RuntimeError(f"Restored destination SHA-256 verification failed: {dp}")
-            restored.append(str(dp))
-        elif dp.exists() and not os.path.islink(dp):
-            dp.unlink()
-            unlinked.append(str(dp))
+    manifest["status"] = "undoing"
+    _write_manifest(manifest_path, manifest)
+    restored, unlinked = [], []
+    for path, changed, data, before in reversed(recovery):
+        if not changed:
+            continue
+        if data is None:
+            path.unlink(missing_ok=True)
+            unlinked.append(str(path))
+        else:
+            _atomic_write_bytes(path, data)
+            if _sha256_file(path) != before:
+                raise RuntimeError(f"Restored SHA-256 verification failed: {path}")
+            restored.append(str(path))
 
     manifest["status"] = "undone"
     manifest["undone_at"] = _utc_now_iso()

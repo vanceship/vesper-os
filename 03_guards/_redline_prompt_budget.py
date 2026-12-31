@@ -2067,7 +2067,10 @@ def _build_denial(
         or file_verdict in _MEMORY_SLIM_DENY_VERDICTS
         or closure_verdict in _MEMORY_SLIM_DENY_VERDICTS
     ):
-        contract["suggested_command"] = f"vesper slim memory {target_display} --plan"
+        from shlex import quote
+
+        arg = "./" + target_display if target_display.startswith("-") else target_display
+        contract["suggested_command"] = f"vesper slim memory {quote(arg)} --plan"
     prefix = f"[G5:{code}]"
     if is_breaker:
         msg = (
