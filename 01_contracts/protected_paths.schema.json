@@ -116,6 +116,11 @@
         "minLength": 1
       },
       "description": "Optional additional scratch directory roots eligible for interactive recursive-delete confirmation when no -f/--force flag is used and targets pass symlink, mountinfo, and st_dev checks."
+    },
+    "fold_heavy_commands": {
+      "type": "boolean",
+      "default": false,
+      "description": "Optional strict boolean enabling Claude Code PreToolUse Bash rewrite of simple heavy test commands (pytest/cargo test/npm test/go test) through vesper exec output paging."
     }
   }
 }

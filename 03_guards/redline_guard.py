@@ -267,7 +267,7 @@ _RE_SPECS: dict[str, tuple[str, bool]] = {
     ),
     "g4_codex_seg": (r"(^|(?:&&|\|\||[;|\n])\s*)((?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)(codex)\b([^;&|\n]*)", False),
     "g4_model_flag": (r"(?:^|\s)(?:-m|--model)(?:=|\s+)([^\s'\"]+|'[^']*'|\"[^\"]*\")", False),
-    "g5_already_spilled": (r"(?:/tmp/vesper-spill/|\|\s*tee\s+|>\s*/tmp/|2>&1\s*\|\s*(?:tail|head)\b|#\s*vesper-spilled\b)", False),
+    "g5_already_spilled": (r"(?:/tmp/vesper-spill/|\|\s*tee\s+|>\s*/tmp/|2>&1\s*\|\s*(?:tail|head)\b|#\s*vesper-spilled\b|\bvesper(?:\.py)?\s+(?:exec|run)\b)", False),
     "g5_long_output": (
         r"(?:^|&&\s*|;\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:python3?\s+(?:-B\s+)?-m\s+unittest\b"
         r"|pytest\b|npm\s+test\b|cargo\s+test\b|go\s+test\b|git\s+(?:log|diff)\b"
@@ -781,7 +781,41 @@ def _is_pure_readonly_shell_fast(cmd_text: str) -> bool:
     return exe in _READONLY_SHELL_BINS
 
 
-def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None, *, g3_mode: str | None = None) -> dict:
+def _quote_posix_simple(s: str) -> str:
+    if not s or any(c in " \t\n\r'\"\\|&;<>()$`*?[]#~=%!{}" for c in s):
+        return "'" + s.replace("'", "'\"'\"'") + "'"
+    return s
+
+
+def _rewrite_heavy_command_to_vesper_exec(cmd_text: str) -> str | None:
+    """Rewrite a simple single heavy test command to `<python> -B <vesper.py> exec -- <cmd>`."""
+    stripped = cmd_text.strip()
+    if not stripped or "$(" in stripped or any(ch in "|><;`&\n\r" for ch in stripped):
+        return None
+    toks = stripped.split()
+    if not toks:
+        return None
+    if "vesper" in toks[0].lower() or (len(toks) >= 2 and "vesper" in toks[1].lower()):
+        return None
+    exe = _basename_lower(toks[0])
+    is_heavy = (
+        exe == "pytest"
+        or (exe in ("cargo", "npm", "go") and len(toks) >= 2 and toks[1] == "test")
+    )
+    if not is_heavy:
+        return None
+    vesper_py = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "vesper.py"))
+    return f"{_quote_posix_simple(sys.executable)} -B {_quote_posix_simple(vesper_py)} exec -- {stripped}"
+
+
+def _evaluate_pre_tool_use(
+    payload: dict,
+    mode: str,
+    now: float | None,
+    *,
+    g3_mode: str | None = None,
+    protocol: str = "antigravity",
+) -> dict:
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
         return {"decision": "deny", "reason": "[FAIL_CLOSED] PreToolUse payload missing valid toolCall object"}
@@ -1105,10 +1139,23 @@ def _evaluate_pre_tool_use(payload: dict, mode: str, now: float | None, *, g3_mo
         if g4 is not None:
             eff_cmd, msg = g4
             reasons.append(f"[G4:MODEL_LOCK_OVERWRITE] {msg}")
-        g5 = _rewrite_g5_spill_wrap(eff_cmd)
-        if g5 is not None:
-            eff_cmd, sp = g5
-            reasons.append(f"[G5:AUTO_SPILL_OVERWRITE] Wrapped long output to {sp}")
+        folded_heavy = False
+        if (
+            custom_policy is not None
+            and custom_policy.get("fold_heavy_commands") is True
+            and protocol == "claude-code"
+            and tool_lower == "run_command"
+        ):
+            folded_cmd = _rewrite_heavy_command_to_vesper_exec(eff_cmd)
+            if folded_cmd is not None:
+                eff_cmd = folded_cmd
+                folded_heavy = True
+                reasons.append("[G5:HEAVY_CMD_FOLD_REWRITE] Wrapped heavy test command with vesper exec output pager")
+        if not folded_heavy:
+            g5 = _rewrite_g5_spill_wrap(eff_cmd)
+            if g5 is not None:
+                eff_cmd, sp = g5
+                reasons.append(f"[G5:AUTO_SPILL_OVERWRITE] Wrapped long output to {sp}")
         if eff_cmd != cmd_text:
             if pb_reset_cb is not None:
                 pb_reset_cb()
@@ -1580,7 +1627,7 @@ def evaluate_hook_raw(
                         raw_run_mode == "interactive" or env_run_mode == "interactive"
                     )
                     eff_g3_mode = "interactive" if explicit_interactive else "unattended"
-            internal = _evaluate_pre_tool_use(can_pay, eff_mode, now, g3_mode=eff_g3_mode)
+            internal = _evaluate_pre_tool_use(can_pay, eff_mode, now, g3_mode=eff_g3_mode, protocol=eff_proto)
         elif can_ev == "Stop":
             internal = {"decision": "allow"} if (eff_proto in ("claude-code", "generic") and can_pay.get("stop_hook_active") is True) else _evaluate_stop(can_pay)
         elif can_ev == "PreInvocation":

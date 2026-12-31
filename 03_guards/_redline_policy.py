@@ -38,6 +38,7 @@ CUSTOM_POLICY_ALLOWED_KEYS: frozenset[str] = frozenset(
         "prompt_bounce_limit",
         "prompt_bounce_state_path",
         "scratch_roots",
+        "fold_heavy_commands",
     }
 )
 
@@ -473,6 +474,10 @@ def _read_and_validate_policy_file(
         if not isinstance(pbsp, str) or not pbsp.strip() or "\x00" in pbsp:
             return None, None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'prompt_bounce_state_path' must be a non-empty string."
 
+    if "fold_heavy_commands" in data:
+        if not isinstance(data["fold_heavy_commands"], bool):
+            return None, None, "[G6:PROTECTED_PATHS_POLICY_INVALID] Policy field 'fold_heavy_commands' must be a strict boolean."
+
     return data, raw_bytes, None
 
 
@@ -590,6 +595,7 @@ def load_custom_protected_policy(
     prompt_closure_files_explicit = False
     closure_scan_roots: list[str] = []
     allow_flat_rewrite_flags: list[bool] = []
+    fold_heavy_commands_flags: list[bool] = []
     rule_ledger_path: Optional[str] = None
     prompt_bounce_limit: Optional[int] = None
     prompt_bounce_state_path: Optional[str] = None
@@ -649,6 +655,9 @@ def load_custom_protected_policy(
 
         if "allow_flat_rewrite" in data:
             allow_flat_rewrite_flags.append(bool(data["allow_flat_rewrite"]))
+
+        if "fold_heavy_commands" in data:
+            fold_heavy_commands_flags.append(bool(data["fold_heavy_commands"]))
 
         if "rule_ledger_path" in data:
             if rule_ledger_path is None:
@@ -892,6 +901,7 @@ def load_custom_protected_policy(
         "effective_bounce_state_path": effective_bounce_state_path,
         "bounce_state_is_explicit": bounce_state_is_explicit,
         "has_prompt_budget_policy": has_prompt_budget_policy,
+        "fold_heavy_commands": any(fold_heavy_commands_flags),
     }, None
 
 
