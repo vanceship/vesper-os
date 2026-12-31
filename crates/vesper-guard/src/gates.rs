@@ -148,7 +148,7 @@ fn evaluate_pre_tool_use(req: &HookRequest) -> HookVerdict {
     // Fast path for pure read tools: G1 secret check only -> Allow.
     if is_read {
         for p in &req.path_values {
-            if is_secret_path(p) {
+            if is_secret_path_in_cwd(p, cwd) {
                 return HookVerdict::Deny {
                     reason: "[G1:SECRET_ACCESS_BLOCKED] Direct access to sensitive credential or secret file is forbidden.".to_string(),
                 };
@@ -163,7 +163,7 @@ fn evaluate_pre_tool_use(req: &HookRequest) -> HookVerdict {
         if let Some(cmd_text) = req.command.as_deref() {
             if is_pure_readonly_shell_fast(cmd_text) && !has_g8_ledger_hint(req, cwd) {
                 for tok in cmd_text.split_whitespace().skip(1) {
-                    if is_secret_path(tok) {
+                    if is_secret_path_in_cwd(tok, cwd) {
                         return HookVerdict::Deny {
                             reason: "[G1:SECRET_ACCESS_BLOCKED] Shell command touches restricted secret path.".to_string(),
                         };
@@ -179,7 +179,7 @@ fn evaluate_pre_tool_use(req: &HookRequest) -> HookVerdict {
 
     // G1 on structured path arguments
     for p in &req.path_values {
-        if is_secret_path(p) {
+        if is_secret_path_in_cwd(p, cwd) {
             return HookVerdict::Deny {
                 reason: "[G1:SECRET_ACCESS_BLOCKED] Direct access to sensitive credential or secret file is forbidden.".to_string(),
             };
@@ -202,7 +202,17 @@ fn evaluate_pre_tool_use(req: &HookRequest) -> HookVerdict {
                 cwd,
                 policy: policy_opt.as_ref(),
             };
-            let sem = analyze_shell_command(cmd_text, &eval_ctx, 0);
+            let mut sem = analyze_shell_command(cmd_text, &eval_ctx, 0);
+            if sem.g1_reason.is_none() {
+                for tgt in sem.all_write_targets.iter().chain(sem.all_delete_targets.iter()) {
+                    if is_secret_path_in_cwd(tgt, cwd) {
+                        sem.g1_reason = Some(
+                            "[G1:SECRET_ACCESS_BLOCKED] Shell command mutates symlinked secret path.".to_string(),
+                        );
+                        break;
+                    }
+                }
+            }
             if sem.parse_error && is_shell_tool(&tool_canon) {
                 return HookVerdict::Deny {
                     reason: "[FAIL_CLOSED] Shell tool requires a non-empty, lexically valid command.".to_string(),
@@ -569,7 +579,7 @@ pub fn is_secret_path(raw: &str) -> bool {
         c.is_whitespace()
             || matches!(
                 c,
-                '\'' | '"' | '<' | '>' | '|' | '&' | ';' | '(' | ')' | '=' | '`'
+                '\'' | '"' | '<' | '>' | '|' | '&' | ';' | '(' | ')' | '=' | '`' | ':' | ','
             )
     }) {
         let clean = tok.trim_matches(|c: char| matches!(c, ',' | ':'));
@@ -632,6 +642,42 @@ pub fn is_secret_path(raw: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
                 && matches!(ext, "pem" | "p12" | "pfx" | "key" | "keychain" | "keychain-db")
             {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn is_secret_path_in_cwd(raw: &str, cwd: Option<&str>) -> bool {
+    if is_secret_path(raw) {
+        return true;
+    }
+    let trimmed = raw.trim().trim_matches(|c| c == '\'' || c == '"');
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return false;
+    }
+    if cwd.is_none() && !Path::new(trimmed).is_absolute() && !trimmed.starts_with('~') {
+        return false;
+    }
+    let expanded = expand_tilde_path(trimmed);
+    let cand = if Path::new(&expanded).is_absolute() {
+        PathBuf::from(&expanded)
+    } else if let Some(c) = cwd {
+        Path::new(c).join(&expanded)
+    } else {
+        return false;
+    };
+    if let Ok(link_tgt) = fs::read_link(&cand) {
+        if let Some(s) = link_tgt.to_str() {
+            if is_secret_path(s) {
+                return true;
+            }
+        }
+    }
+    if let Some(real_p) = canonicalize_with_missing_tail(&cand) {
+        if let Some(s) = real_p.to_str() {
+            if is_secret_path(s) {
                 return true;
             }
         }
@@ -1117,6 +1163,8 @@ fn check_protected_parts(parts: &[&str]) -> bool {
                     *n,
                     "protected_paths.json"
                         | "rule_ledger.json"
+                        | "redlines.json"
+                        | "compiled_rules.json"
                         | "validators"
                         | "gate_receipts"
                         | "prompt_bounce_state.json"
@@ -1137,10 +1185,13 @@ pub fn is_protected_path_with_policy(
     if is_protected_constitution_path(raw) {
         return true;
     }
+    let forms = normalize_path_forms(raw, cwd);
+    if forms.iter().any(|f| is_protected_constitution_path(f)) {
+        return true;
+    }
     let Some(pol) = policy else {
         return false;
     };
-    let forms = normalize_path_forms(raw, cwd);
     for f in &forms {
         if pol.self_paths.contains(f) || pol.exact_paths.contains(f) {
             return true;
@@ -1223,23 +1274,66 @@ pub fn find_dir_prefix_protected_hits(
     hits
 }
 
+fn expand_tilde_path(cleaned: &str) -> String {
+    if cleaned == "~" {
+        if let Some(home) = env::var_os("HOME") {
+            return PathBuf::from(home).display().to_string().replace('\\', "/");
+        }
+    } else if let Some(rest) = cleaned.strip_prefix("~/") {
+        if let Some(home) = env::var_os("HOME") {
+            let h = PathBuf::from(home).display().to_string().replace('\\', "/");
+            return format!("{}/{rest}", h.trim_end_matches('/'));
+        }
+    }
+    cleaned.to_string()
+}
+
+fn canonicalize_with_missing_tail(path: &Path) -> Option<PathBuf> {
+    if let Ok(real_p) = fs::canonicalize(path) {
+        return Some(real_p);
+    }
+    if let Ok(link_tgt) = fs::read_link(path) {
+        let joined = if link_tgt.is_absolute() {
+            link_tgt
+        } else if let Some(parent) = path.parent() {
+            parent.join(link_tgt)
+        } else {
+            link_tgt
+        };
+        if let Ok(real_p) = fs::canonicalize(&joined) {
+            return Some(real_p);
+        }
+        return Some(PathBuf::from(lexical_norm(&joined.display().to_string())));
+    }
+    let mut cur = path;
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing_tail.push(name.to_os_string());
+        }
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut real_anc) = fs::canonicalize(parent) {
+            for seg in missing_tail.iter().rev() {
+                real_anc.push(seg);
+            }
+            return Some(PathBuf::from(lexical_norm(&real_anc.display().to_string())));
+        }
+        cur = parent;
+    }
+    None
+}
+
 fn normalize_path_forms(raw: &str, cwd: Option<&str>) -> Vec<String> {
     let cleaned = raw.trim().trim_matches(|c| c == '\'' || c == '"').replace('\\', "/");
     if cleaned.is_empty() {
         return Vec::new();
     }
-    let expanded = if let Some(rest) = cleaned.strip_prefix("~/") {
-        if let Some(home) = env::var_os("HOME") {
-            format!("{}/{rest}", PathBuf::from(home).display())
-        } else {
-            cleaned.clone()
-        }
-    } else {
-        cleaned.clone()
-    };
+    let expanded = expand_tilde_path(&cleaned);
 
     let mut out = Vec::new();
-    let rel_clean = strip_dot_slash(&lexical_norm(&cleaned)).to_ascii_lowercase();
+    let rel_clean = fold_for_secret_and_path(&strip_dot_slash(&lexical_norm(&cleaned)));
     if !rel_clean.is_empty() {
         out.push(rel_clean);
     }
@@ -1253,31 +1347,32 @@ fn normalize_path_forms(raw: &str, cwd: Option<&str>) -> Vec<String> {
     };
 
     if !abs.is_empty() {
-        let abs_low = abs.to_ascii_lowercase();
+        let abs_low = fold_for_secret_and_path(&abs);
         if !out.contains(&abs_low) {
-            out.push(abs_low);
+            out.push(abs_low.clone());
         }
         if let Some(c) = cwd {
-            let c_low = lexical_norm(c).to_ascii_lowercase();
-            let pref = format!("{c_low}/");
-            if let Some(sub) = abs.to_ascii_lowercase().strip_prefix(&pref) {
+            let c_low = fold_for_secret_and_path(&lexical_norm(c));
+            let pref = format!("{}/", c_low.trim_end_matches('/'));
+            if let Some(sub) = abs_low.strip_prefix(&pref) {
                 let s = sub.to_string();
-                if !out.contains(&s) {
+                if !s.is_empty() && !out.contains(&s) {
                     out.push(s);
                 }
             }
         }
-        if let Ok(real_p) = fs::canonicalize(&abs) {
-            let r_low = real_p.display().to_string().replace('\\', "/").to_ascii_lowercase();
+        if let Some(real_p) = canonicalize_with_missing_tail(Path::new(&abs)) {
+            let r_low = fold_for_secret_and_path(&real_p.display().to_string().replace('\\', "/"));
             if !out.contains(&r_low) {
                 out.push(r_low.clone());
             }
             if let Some(c) = cwd {
-                if let Ok(cr) = fs::canonicalize(c) {
-                    let cr_pref = format!("{}/", cr.display().to_string().replace('\\', "/").to_ascii_lowercase());
+                if let Some(cr) = canonicalize_with_missing_tail(Path::new(c)) {
+                    let cr_low = fold_for_secret_and_path(&cr.display().to_string().replace('\\', "/"));
+                    let cr_pref = format!("{}/", cr_low.trim_end_matches('/'));
                     if let Some(sub) = r_low.strip_prefix(&cr_pref) {
                         let s = sub.to_string();
-                        if !out.contains(&s) {
+                        if !s.is_empty() && !out.contains(&s) {
                             out.push(s);
                         }
                     }
@@ -1396,12 +1491,13 @@ fn load_custom_policy(req: &HookRequest, cwd: Option<&str>) -> (Option<CustomPol
     let mut seen = HashSet::new();
 
     for raw_cand in candidates {
-        let resolved = if Path::new(&raw_cand).is_absolute() {
-            PathBuf::from(&raw_cand)
+        let exp_cand = expand_tilde_path(&raw_cand);
+        let resolved = if Path::new(&exp_cand).is_absolute() {
+            PathBuf::from(&exp_cand)
         } else if let Some(c) = cwd {
-            Path::new(c).join(&raw_cand)
+            Path::new(c).join(&exp_cand)
         } else {
-            PathBuf::from(&raw_cand)
+            PathBuf::from(&exp_cand)
         };
         let key = resolved.display().to_string();
         if !seen.insert(key.clone()) {
@@ -1475,6 +1571,9 @@ fn load_custom_policy(req: &HookRequest, cwd: Option<&str>) -> (Option<CustomPol
         }
 
         for f in normalize_path_forms(&key, cwd) {
+            pol.self_paths.insert(f);
+        }
+        for f in normalize_path_forms("validators", cwd) {
             pol.self_paths.insert(f);
         }
 
@@ -1588,26 +1687,316 @@ fn load_custom_policy(req: &HookRequest, cwd: Option<&str>) -> (Option<CustomPol
     (Some(pol), None)
 }
 
+fn resolve_target_fs_path(raw_pv: &str, cwd: Option<&str>) -> PathBuf {
+    let cleaned = raw_pv.trim().trim_matches(|c| c == '\'' || c == '"');
+    if cleaned == "~" {
+        if let Some(home) = env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = cleaned.strip_prefix("~/") {
+        if let Some(home) = env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    let p = Path::new(cleaned);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(c) = cwd {
+        Path::new(c).join(p)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn project_write_buffer_for_path(
+    req: &HookRequest,
+    fs_path: &Path,
+) -> Result<Option<(String, Vec<u8>)>, &'static str> {
+    let old_opt = fs::read(fs_path).ok();
+
+    if let Some(args) = &req.original_tool_input {
+        for list_key in ["Edits", "edits", "ReplacementChunks"] {
+            if let Some(v) = args.get(list_key) {
+                if v.is_null() {
+                    continue;
+                }
+                let arr = v.as_array().ok_or("edits field must be an array")?;
+                if arr.is_empty() {
+                    return Err("edits list is empty");
+                }
+                let old_bytes = old_opt.ok_or("edit target file does not exist on disk")?;
+                let mut projected = String::from_utf8(old_bytes.clone())
+                    .map_err(|_| "edit target file is not valid UTF-8")?;
+
+                for item in arr {
+                    let obj = item.as_object().ok_or("malformed edit entry")?;
+                    let (tgt, default_all) = if let Some(s) = obj.get("Target").and_then(Value::as_str) {
+                        (s, true)
+                    } else if let Some(s) = obj.get("old_string").and_then(Value::as_str) {
+                        (s, false)
+                    } else if let Some(s) = obj.get("TargetContent").and_then(Value::as_str) {
+                        (s, false)
+                    } else {
+                        return Err("edit entry missing target string");
+                    };
+                    let rep = obj
+                        .get("Replacement")
+                        .or_else(|| obj.get("new_string"))
+                        .or_else(|| obj.get("ReplacementContent"))
+                        .and_then(Value::as_str)
+                        .ok_or("edit entry missing replacement string")?;
+                    if tgt.is_empty() {
+                        return Err("edit entry target string must be non-empty");
+                    }
+                    if !projected.contains(tgt) {
+                        return Err("edit target string not found in current file content");
+                    }
+                    let rep_all = obj
+                        .get("replace_all")
+                        .or_else(|| obj.get("AllowMultiple"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(default_all);
+                    projected = if rep_all {
+                        projected.replace(tgt, rep)
+                    } else {
+                        projected.replacen(tgt, rep, 1)
+                    };
+                }
+                return Ok(Some((projected, old_bytes)));
+            }
+        }
+
+        let single_pair = if let Some(v) = args.get("Target").filter(|v| !v.is_null()) {
+            Some((v, "Replacement", true))
+        } else if let Some(v) = args.get("old_string").filter(|v| !v.is_null()) {
+            Some((v, "new_string", false))
+        } else {
+            args.get("TargetContent")
+                .filter(|v| !v.is_null())
+                .map(|v| (v, "ReplacementContent", false))
+        };
+
+        if let Some((tgt_val, rep_key, default_all)) = single_pair {
+            let tgt = tgt_val.as_str().ok_or("edit target must be a string")?;
+            if tgt.is_empty() {
+                return Err("edit target string must be non-empty");
+            }
+            let rep = args
+                .get(rep_key)
+                .or_else(|| args.get("Replacement"))
+                .or_else(|| args.get("new_string"))
+                .and_then(Value::as_str)
+                .ok_or("edit replacement must be a string")?;
+            let old_bytes = old_opt.ok_or("edit target file does not exist on disk")?;
+            let current_text = String::from_utf8(old_bytes.clone())
+                .map_err(|_| "edit target file is not valid UTF-8")?;
+            if !current_text.contains(tgt) {
+                return Err("edit target string not found in current file content");
+            }
+            let rep_all = args
+                .get("replace_all")
+                .or_else(|| args.get("AllowMultiple"))
+                .and_then(Value::as_bool)
+                .unwrap_or(default_all);
+            let projected = if rep_all {
+                current_text.replace(tgt, rep)
+            } else {
+                current_text.replacen(tgt, rep, 1)
+            };
+            return Ok(Some((projected, old_bytes)));
+        }
+    }
+
+    if let Some(c) = req.content.as_deref() {
+        return Ok(Some((c.to_string(), old_opt.unwrap_or_default())));
+    }
+    Ok(None)
+}
+
+fn slice_intact_in_text(
+    projected_text: &str,
+    line_start: usize,
+    line_end: usize,
+    expected_sha256: &str,
+) -> bool {
+    if line_start == 0 || line_end < line_start {
+        return false;
+    }
+    let norm = projected_text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = norm.lines().collect();
+    let span = line_end - line_start + 1;
+    if lines.len() < span {
+        return false;
+    }
+    if line_end <= lines.len() {
+        let same_slice = lines[line_start - 1..line_end].join("\n");
+        if sha256_hex(same_slice.as_bytes()) == expected_sha256 {
+            return true;
+        }
+    }
+    for idx in 0..=(lines.len() - span) {
+        let win = lines[idx..idx + span].join("\n");
+        if sha256_hex(win.as_bytes()) == expected_sha256 {
+            return true;
+        }
+    }
+    false
+}
+
+fn rule_is_verified_on_disk(rule_obj: &Map<String, Value>, cwd: Option<&str>) -> bool {
+    if rule_obj.get("origin").and_then(Value::as_str) == Some("pure_spec")
+        || rule_obj.get("source_mode").and_then(Value::as_str) == Some("pure_spec")
+        || rule_obj.get("evaporation_check").and_then(Value::as_str) == Some("skipped")
+        || rule_obj.get("source_file").is_none_or(Value::is_null)
+    {
+        return false;
+    }
+    if rule_obj.get("status").and_then(Value::as_str) != Some("verified") {
+        return false;
+    }
+    let Some(base_cwd) = cwd.map(Path::new) else {
+        return false;
+    };
+    let Some(val_rel) = rule_obj
+        .get("validator_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Some(val_sha) = rule_obj
+        .get("validator_sha256")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() == 64)
+    else {
+        return false;
+    };
+    let Some(test_paths) = rule_obj
+        .get("test_paths")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    else {
+        return false;
+    };
+    let val_norm = lexical_norm(val_rel);
+    if val_norm.starts_with('/') || val_norm.starts_with("..") {
+        return false;
+    }
+    let Ok(val_bytes) = read_bytes_nofollow(&base_cwd.join(&val_norm)) else {
+        return false;
+    };
+    if sha256_hex(&val_bytes) != val_sha.to_ascii_lowercase() {
+        return false;
+    }
+    for tp_val in test_paths {
+        let Some(tp) = tp_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let tp_norm = lexical_norm(tp);
+        if tp_norm.starts_with('/') || tp_norm.starts_with("..") {
+            return false;
+        }
+        if read_bytes_nofollow(&base_cwd.join(&tp_norm)).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_g5_rule_conservation(
+    pv: &str,
+    target_forms: &[String],
+    projected_text: &str,
+    pol: &CustomPolicy,
+    cwd: Option<&str>,
+) -> Option<String> {
+    let ledger_path = resolve_rule_ledger_path(Some(pol), cwd)?;
+    let raw = read_bytes_nofollow(&ledger_path).ok()?;
+    let doc: Value = serde_json::from_slice(&raw).ok()?;
+    let rules_arr = doc.get("rules").and_then(Value::as_array)?;
+
+    for entry in rules_arr {
+        let Some(r_obj) = entry.as_object() else {
+            continue;
+        };
+        if r_obj.get("origin").and_then(Value::as_str) == Some("pure_spec")
+            || r_obj.get("source_mode").and_then(Value::as_str) == Some("pure_spec")
+            || r_obj.get("evaporation_check").and_then(Value::as_str) == Some("skipped")
+        {
+            continue;
+        }
+        let Some(sf) = r_obj
+            .get("source_file")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let sf_forms = normalize_path_forms(sf, cwd);
+        if !sf_forms.iter().any(|f| target_forms.contains(f)) {
+            continue;
+        }
+
+        let rule_id = r_obj
+            .get("rule_id")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>");
+        let ls = r_obj.get("line_start").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let le = r_obj.get("line_end").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let src_sha = r_obj.get("source_sha256").and_then(Value::as_str).unwrap_or("");
+
+        let intact = ls >= 1
+            && le >= ls
+            && src_sha.len() == 64
+            && slice_intact_in_text(projected_text, ls, le, &src_sha.to_ascii_lowercase());
+        if intact {
+            continue;
+        }
+
+        let codifiable = r_obj.get("codifiable").and_then(Value::as_bool);
+        if codifiable == Some(true) {
+            if rule_is_verified_on_disk(r_obj, cwd) {
+                continue;
+            }
+            return Some(format!(
+                "[G5:RULE_EVAPORATION_BLOCKED] Conserved rule {rule_id} evaporated from {pv:?} without verified crystallization."
+            ));
+        } else if codifiable == Some(false)
+            && r_obj.get("protected_judgment").and_then(Value::as_bool) == Some(true)
+        {
+            return Some(format!(
+                "[G5:RULE_EVAPORATION_BLOCKED] Protected judgment clause {rule_id} evaporated from {pv:?}."
+            ));
+        }
+    }
+    None
+}
+
 fn evaluate_g5_prompt_budget(
     req: &HookRequest,
     pol: &CustomPolicy,
     cwd: Option<&str>,
 ) -> Option<String> {
-    let new_text = req.content.as_deref()?;
     for pv in &req.path_values {
         let forms = normalize_path_forms(pv, cwd);
+        let base_low = pv.rsplit(['/', '\\']).next().unwrap_or(pv).to_ascii_lowercase();
         let budget = forms
             .iter()
-            .find_map(|f| pol.prompt_budgets.get(f).copied());
+            .find_map(|f| pol.prompt_budgets.get(f).copied())
+            .or_else(|| pol.prompt_budgets.get(&base_low).copied());
         if let Some(b) = budget {
-            let fs_path = if Path::new(pv).is_absolute() {
-                PathBuf::from(pv)
-            } else if let Some(c) = cwd {
-                Path::new(c).join(pv)
-            } else {
-                PathBuf::from(pv)
+            let fs_path = resolve_target_fs_path(pv, cwd);
+            let (new_text, old_bytes_vec) = match project_write_buffer_for_path(req, &fs_path) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => continue,
+                Err(err_msg) => {
+                    return Some(format!(
+                        "[G5:PROMPT_BUDGET_EXCEEDED] Target {pv:?} edit projection failed ({err_msg})."
+                    ));
+                }
             };
-            let old_bytes_vec = fs::read(&fs_path).unwrap_or_default();
             let new_bytes = new_text.len();
             let same = old_bytes_vec == new_text.as_bytes();
             let (allowed, verdict) = evaluate_ratchet_cell(
@@ -1621,6 +2010,9 @@ fn evaluate_g5_prompt_budget(
                 return Some(format!(
                     "[G5:PROMPT_BUDGET_EXCEEDED] Target {pv:?} ({new_bytes} B) violates prompt budget ({b} B, verdict={verdict:?})."
                 ));
+            }
+            if let Some(evap_reason) = check_g5_rule_conservation(pv, &forms, &new_text, pol, cwd) {
+                return Some(evap_reason);
             }
         }
     }
@@ -1688,26 +2080,16 @@ fn write_canonical_json(val: &Value, out: &mut Vec<u8>) {
 fn resolve_rule_ledger_path(policy: Option<&CustomPolicy>, cwd: Option<&str>) -> Option<PathBuf> {
     if let Some(pol) = policy {
         if let Some(rlp) = &pol.rule_ledger_path {
-            let p = Path::new(rlp);
-            return Some(if p.is_absolute() {
-                p.to_path_buf()
-            } else if let Some(c) = cwd {
-                Path::new(c).join(p)
-            } else {
-                p.to_path_buf()
-            });
+            let cand = resolve_target_fs_path(rlp, cwd);
+            if fs::symlink_metadata(&cand).is_ok() {
+                return Some(cand);
+            }
+            return None;
         }
     }
     if let Ok(env_p) = env::var("VESPER_RULE_LEDGER_PATH") {
         if !env_p.trim().is_empty() {
-            let p = Path::new(env_p.trim());
-            return Some(if p.is_absolute() {
-                p.to_path_buf()
-            } else if let Some(c) = cwd {
-                Path::new(c).join(p)
-            } else {
-                p.to_path_buf()
-            });
+            return Some(resolve_target_fs_path(env_p.trim(), cwd));
         }
     }
     if let Some(c) = cwd {
@@ -1717,6 +2099,78 @@ fn resolve_rule_ledger_path(policy: Option<&CustomPolicy>, cwd: Option<&str>) ->
         }
     }
     None
+}
+
+fn validate_g8_ir_params(kind: &str, params_obj: &Map<String, Value>) -> Result<(), &'static str> {
+    match kind {
+        "require_file_exists" => Ok(()),
+        "forbid_path" => {
+            let arr = params_obj
+                .get("paths")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .ok_or("forbid_path requires non-empty paths array")?;
+            if !arr.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) {
+                return Err("forbid_path paths must be non-empty strings");
+            }
+            Ok(())
+        }
+        "forbid_command_pattern" => {
+            let arr = params_obj
+                .get("patterns")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .ok_or("forbid_command_pattern requires non-empty patterns array")?;
+            for item in arr {
+                let p = item.as_str().filter(|s| !s.is_empty()).ok_or("invalid command regex")?;
+                RegexBuilder::new(p)
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|_| "uncompilable command regex")?;
+            }
+            Ok(())
+        }
+        "max_file_bytes" => {
+            let mb = params_obj
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .ok_or("max_file_bytes requires integer max_bytes")?;
+            if mb == 0 {
+                return Err("max_bytes must be positive");
+            }
+            Ok(())
+        }
+        "forbid_regex_in_files" => {
+            let arr = params_obj
+                .get("patterns")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .ok_or("forbid_regex_in_files requires non-empty patterns array")?;
+            for item in arr {
+                let p = item.as_str().filter(|s| !s.is_empty()).ok_or("invalid file regex")?;
+                Regex::new(p).map_err(|_| "uncompilable file regex")?;
+            }
+            if let Some(ig) = params_obj.get("include_globs") {
+                let g_arr = ig.as_array().ok_or("include_globs must be an array")?;
+                if !g_arr.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) {
+                    return Err("include_globs items must be non-empty strings");
+                }
+            }
+            Ok(())
+        }
+        "require_json_keys" => {
+            let arr = params_obj
+                .get("required_keys")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .ok_or("require_json_keys requires non-empty required_keys array")?;
+            if !arr.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty())) {
+                return Err("required_keys items must be non-empty strings");
+            }
+            Ok(())
+        }
+        _ => Err("unknown kind"),
+    }
 }
 
 fn load_verified_g8_rules(ledger_path: &Path) -> Result<Vec<VerifiedG8Rule>, String> {
@@ -1799,6 +2253,15 @@ fn load_verified_g8_rules(ledger_path: &Path) -> Result<Vec<VerifiedG8Rule>, Str
                 "[G8:INTEGRITY_DRIFT] rule={rule_id} detail=missing ir_sha256 fix=vesper rules verify"
             ));
         };
+        if recorded_sha.len() != 64
+            || !recorded_sha
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(format!(
+                "[G8:INTEGRITY_DRIFT] rule={rule_id} detail=invalid ir_sha256 hex format fix=vesper rules verify"
+            ));
+        }
         let actual_sha = canonical_json_sha256(ir_val);
         if recorded_sha != actual_sha {
             return Err(format!(
@@ -1810,9 +2273,14 @@ fn load_verified_g8_rules(ledger_path: &Path) -> Result<Vec<VerifiedG8Rule>, Str
                 "[G8:INTEGRITY_DRIFT] rule={rule_id} detail=missing params fix=vesper rules verify"
             ));
         };
-        if !params.is_object() {
+        let Some(params_obj) = params.as_object() else {
             return Err(format!(
                 "[G8:INTEGRITY_DRIFT] rule={rule_id} detail=params must be object fix=vesper rules verify"
+            ));
+        };
+        if let Err(p_err) = validate_g8_ir_params(kind, params_obj) {
+            return Err(format!(
+                "[G8:INTEGRITY_DRIFT] rule={rule_id} detail={p_err} fix=vesper rules verify"
             ));
         }
         let origin = if e_obj.get("origin").and_then(Value::as_str) == Some("pure_spec") {
@@ -1869,6 +2337,7 @@ fn evaluate_g8_gate(
         all_del.extend(req.path_values.iter().cloned());
     }
     all_wr.extend(shell_wr.iter().cloned());
+    all_wr.extend(shell_dir_p.iter().cloned());
     all_del.extend(shell_del.iter().cloned());
 
     let fmt_violation = |r: &VerifiedG8Rule, tgt: &str| -> String {
@@ -1919,14 +2388,18 @@ fn evaluate_g8_gate(
 
                 if chk_del {
                     for tgt in &all_del {
-                        if g8_path_matches(tgt, &pats, cwd) {
+                        if g8_path_matches(tgt, &pats, cwd)
+                            || g8_dir_encompasses_pat(tgt, &pats, cwd)
+                        {
                             return Some(fmt_violation(rule, tgt));
                         }
                     }
                 }
                 if chk_wr {
                     for tgt in &all_wr {
-                        if g8_path_matches(tgt, &pats, cwd) {
+                        if g8_path_matches(tgt, &pats, cwd)
+                            || (shell_dir_p.contains(tgt) && g8_dir_encompasses_pat(tgt, &pats, cwd))
+                        {
                             return Some(fmt_violation(rule, tgt));
                         }
                     }
@@ -1934,10 +2407,7 @@ fn evaluate_g8_gate(
             }
             "max_file_bytes" => {
                 if is_write_tool {
-                    if let (Some(max_b), Some(content)) = (
-                        rule.params.get("max_bytes").and_then(Value::as_u64),
-                        req.content.as_deref(),
-                    ) {
+                    if let Some(max_b) = rule.params.get("max_bytes").and_then(Value::as_u64) {
                         let pats_v: Vec<&str> = rule
                             .params
                             .get("paths")
@@ -1945,8 +2415,15 @@ fn evaluate_g8_gate(
                             .map(|a| a.iter().filter_map(Value::as_str).collect())
                             .unwrap_or_else(|| vec!["AGENTS.md"]);
                         for pv in &req.path_values {
-                            if g8_path_matches(pv, &pats_v, cwd) && (content.len() as u64) > max_b {
-                                return Some(fmt_violation(rule, pv));
+                            if g8_path_matches(pv, &pats_v, cwd) {
+                                let fs_path = resolve_target_fs_path(pv, cwd);
+                                match project_write_buffer_for_path(req, &fs_path) {
+                                    Ok(Some((content, _))) if (content.len() as u64) > max_b => {
+                                        return Some(fmt_violation(rule, pv));
+                                    }
+                                    Err(_) => return Some(fmt_violation(rule, pv)),
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -1954,14 +2431,37 @@ fn evaluate_g8_gate(
             }
             "forbid_regex_in_files" => {
                 if is_write_tool {
-                    if let (Some(pats), Some(content)) = (
-                        rule.params.get("patterns").and_then(Value::as_array),
-                        req.content.as_deref(),
-                    ) {
+                    if let Some(pats) = rule.params.get("patterns").and_then(Value::as_array) {
+                        let inc_globs: Vec<&str> = rule
+                            .params
+                            .get("include_globs")
+                            .or_else(|| rule.params.get("paths"))
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(Value::as_str).collect())
+                            .unwrap_or_default();
+                        let exc_globs: Vec<&str> = rule
+                            .params
+                            .get("exclude_globs")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(Value::as_str).collect())
+                            .unwrap_or_default();
+
                         for pv in &req.path_values {
+                            if !inc_globs.is_empty() && !g8_glob_matches(pv, &inc_globs, cwd) {
+                                continue;
+                            }
+                            if !exc_globs.is_empty() && g8_glob_matches(pv, &exc_globs, cwd) {
+                                continue;
+                            }
+                            let fs_path = resolve_target_fs_path(pv, cwd);
+                            let content = match project_write_buffer_for_path(req, &fs_path) {
+                                Ok(Some((c, _))) => c,
+                                Ok(None) => continue,
+                                Err(_) => return Some(fmt_violation(rule, pv)),
+                            };
                             for p in pats.iter().filter_map(Value::as_str) {
                                 let hit = Regex::new(p)
-                                    .map(|rx| rx.is_match(content))
+                                    .map(|rx| rx.is_match(&content))
                                     .unwrap_or(true);
                                 if hit {
                                     return Some(fmt_violation(rule, pv));
@@ -1973,10 +2473,7 @@ fn evaluate_g8_gate(
             }
             "require_json_keys" => {
                 if is_write_tool {
-                    if let (Some(req_keys), Some(content)) = (
-                        rule.params.get("required_keys").and_then(Value::as_array),
-                        req.content.as_deref(),
-                    ) {
+                    if let Some(req_keys) = rule.params.get("required_keys").and_then(Value::as_array) {
                         let req_file = rule
                             .params
                             .get("file")
@@ -1984,7 +2481,13 @@ fn evaluate_g8_gate(
                             .unwrap_or("config.json");
                         for pv in &req.path_values {
                             if g8_path_matches(pv, &[req_file], cwd) {
-                                let ok = serde_json::from_str::<Value>(content)
+                                let fs_path = resolve_target_fs_path(pv, cwd);
+                                let content = match project_write_buffer_for_path(req, &fs_path) {
+                                    Ok(Some((c, _))) => c,
+                                    Ok(None) => continue,
+                                    Err(_) => return Some(fmt_violation(rule, pv)),
+                                };
+                                let ok = serde_json::from_str::<Value>(&content)
                                     .ok()
                                     .and_then(|v| {
                                         let o = v.as_object()?;
@@ -2010,6 +2513,57 @@ fn evaluate_g8_gate(
     None
 }
 
+fn g8_glob_matches(raw_target: &str, globs: &[&str], cwd: Option<&str>) -> bool {
+    let forms = normalize_path_forms(raw_target, cwd);
+    // Prefer workspace-relative path forms for glob matching so `/tmp/.../ws/docs/notes.md`
+    // is tested as `docs/notes.md` against `src/*.py`.
+    let rel_forms: Vec<&String> = forms.iter().filter(|f| !f.starts_with('/')).collect();
+    let check_set: Vec<&str> = if rel_forms.is_empty() {
+        forms.iter().map(String::as_str).collect()
+    } else {
+        rel_forms.into_iter().map(String::as_str).collect()
+    };
+
+    for raw_g in globs {
+        let g = strip_dot_slash(&raw_g.replace('\\', "/")).to_ascii_lowercase();
+        if g.is_empty() {
+            continue;
+        }
+        if g == "**/*" || g == "*" {
+            return true;
+        }
+        let alt = g.strip_prefix("**/");
+        let collapsed = if g.contains("/**/") {
+            Some(g.replace("/**/", "/"))
+        } else {
+            None
+        };
+        for f in &check_set {
+            if wildcard_match(&g, f)
+                || alt.is_some_and(|sub_g| wildcard_match(sub_g, f))
+                || collapsed.as_deref().is_some_and(|cg| wildcard_match(cg, f))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn g8_dir_encompasses_pat(raw_dir: &str, pats: &[&str], cwd: Option<&str>) -> bool {
+    let d_forms = normalize_path_forms(raw_dir, cwd);
+    for raw_pat in pats {
+        for pf in normalize_path_forms(raw_pat, cwd) {
+            for df in &d_forms {
+                if df == "." || (!df.is_empty() && pf.starts_with(&format!("{}/", df.trim_end_matches('/')))) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn g8_path_matches(raw_target: &str, pats: &[&str], cwd: Option<&str>) -> bool {
     let forms = normalize_path_forms(raw_target, cwd);
     for raw_pat in pats {
@@ -2017,6 +2571,16 @@ fn g8_path_matches(raw_target: &str, pats: &[&str], cwd: Option<&str>) -> bool {
         let clean = p.trim_end_matches('/');
         if clean.is_empty() {
             continue;
+        }
+        for pf in normalize_path_forms(raw_pat, cwd) {
+            let pf_clean = pf.trim_end_matches('/');
+            if !pf_clean.is_empty()
+                && forms
+                    .iter()
+                    .any(|f| f == pf_clean || f.starts_with(&format!("{pf_clean}/")))
+            {
+                return true;
+            }
         }
         for f in &forms {
             if f == clean
@@ -2033,7 +2597,14 @@ fn g8_path_matches(raw_target: &str, pats: &[&str], cwd: Option<&str>) -> bool {
 
 fn is_simple_readonly_shell(cmd: &str) -> bool {
     let t = cmd.trim();
-    if t.is_empty() || t.bytes().any(|b| matches!(b, b'`' | b'$' | b'>' | b'\n')) {
+    if t.is_empty()
+        || t.bytes().any(|b| {
+            matches!(
+                b,
+                b';' | b'|' | b'&' | b'`' | b'$' | b'>' | b'<' | b'\n' | b'\r' | b'(' | b')'
+            )
+        })
+    {
         return false;
     }
     let words: Vec<&str> = t.split_whitespace().collect();
@@ -2041,6 +2612,11 @@ fn is_simple_readonly_shell(cmd: &str) -> bool {
         Some("git") => words
             .get(1)
             .is_some_and(|s| matches!(*s, "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files")),
+        Some("vesper") => match words.get(1).copied() {
+            Some("status" | "doctor") => true,
+            Some("rules") => words.get(2).is_some_and(|s| matches!(*s, "verify" | "show" | "list")),
+            _ => false,
+        },
         Some("ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "stat" | "which" | "uname") => true,
         _ => false,
     }
@@ -2568,7 +3144,7 @@ fn evaluate_stop_hook(req: &HookRequest) -> HookVerdict {
             return HookVerdict::Allow;
         }
     }
-    if req.stop_hook_active && req.execution_num.unwrap_or(0) >= 2 {
+    if req.stop_hook_active && req.execution_num.is_none_or(|n| n >= 2) {
         return HookVerdict::Allow;
     }
 

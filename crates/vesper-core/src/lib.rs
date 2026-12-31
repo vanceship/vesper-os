@@ -20,7 +20,7 @@ pub enum CoreError {
     #[error("invalid SHA-256 digest: {0}")]
     InvalidDigest(String),
 
-    #[error("CAS SHA-256 integrity mismatch: expected {expected}, got {actual}")]
+    #[error("[VESPER INTEGRITY ERROR] CAS SHA-256 integrity mismatch: expected {expected}, got {actual}")]
     IntegrityMismatch { expected: String, actual: String },
 
     #[error("I/O error: {0}")]

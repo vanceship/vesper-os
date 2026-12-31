@@ -1710,7 +1710,7 @@ def _compute_python_card_report(sdir: Path) -> Dict[str, Any]:
                     gross_raw += int(row[3])
                     gross_folded += int(row[4])
                     readbacks += int(row[5])
-                for (dg,) in conn.execute("SELECT blob_sha256 FROM pages LIMIT 512").fetchall():
+                for (dg,) in conn.execute("SELECT blob_sha256 FROM pages ORDER BY created_ms DESC LIMIT 512").fetchall():
                     if isinstance(dg, str) and len(dg) == 64:
                         bp = sdir / "blobs" / "sha256" / dg[:2] / dg
                         if bp.is_file() and not bp.is_symlink() and hashlib.sha256(bp.read_bytes()).hexdigest() == dg:
@@ -1726,7 +1726,11 @@ def _compute_python_card_report(sdir: Path) -> Dict[str, Any]:
                     rec_tok += int(srow[3])
                     pen_tok += int(srow[4])
                 try:
-                    hazards += int(conn.execute("SELECT COUNT(*) FROM events_index WHERE kind LIKE 'guard.%'").fetchone()[0])
+                    hazards += int(conn.execute(
+                        "SELECT (SELECT COUNT(*) FROM events_index "
+                        "WHERE kind LIKE 'guard.%' AND kind <> 'guard.allow') + "
+                        "(SELECT COUNT(*) FROM hook_metrics WHERE decision IN ('deny', 'ask', 'block'))"
+                    ).fetchone()[0])
                     retries += int(conn.execute("SELECT COUNT(*) FROM events_index WHERE kind = 'retry.circuit_breaker'").fetchone()[0])
                     for (lus,) in conn.execute("SELECT latency_us FROM hook_metrics ORDER BY ts_ms DESC LIMIT 256").fetchall():
                         if isinstance(lus, int) and lus >= 0:
@@ -1790,7 +1794,7 @@ def _compute_python_card_report(sdir: Path) -> Dict[str, Any]:
                     enz_pages += 1
                 gross_raw += max(0, rb)
                 gross_folded += max(0, fb)
-                unc_tok += int(round(max(0, rb - fb) / 4.0))
+                unc_tok += (max(0, rb - fb) + 2) // 4
                 mp, lp = sdir / "pages" / f"{pid}.json", sdir / "pages" / f"{pid}.log"
                 if pid and mp.is_file() and lp.is_file() and not mp.is_symlink() and not lp.is_symlink():
                     try:
@@ -1801,7 +1805,9 @@ def _compute_python_card_report(sdir: Path) -> Dict[str, Any]:
                         pass
             elif k == "page_read":
                 readbacks += 1
-                rec_tok += max(1, int(round(int(pl.get("returned_bytes") or 256) / 4.0)))
+                spent_b = int(pl.get("returned_bytes") or 0)
+                if spent_b > 0:
+                    rec_tok += max(1, (spent_b + 2) // 4)
             elif k == "guard_block":
                 hazards += 1
             elif k == "retry_trip":
@@ -1813,9 +1819,9 @@ def _compute_python_card_report(sdir: Path) -> Dict[str, Any]:
     cache_adj = savings["gross_raw_saved_tokens"] - savings["cache_adjusted_saved_tokens"]
     gross_saved_b = max(0, gross_raw - gross_folded)
     ver_clamped = min(verified, total_pages)
-    cov_pct = round((ver_clamped / float(total_pages)) * 100.0, 1) if total_pages > 0 else 0.0
+    cov_pct = ((2 * ver_clamped * 1000 + total_pages) // (2 * total_pages)) / 10.0 if total_pages > 0 else 0.0
     latencies_us.sort()
-    med_ms = round(latencies_us[len(latencies_us) // 2] / 1000.0, 2) if latencies_us else None
+    med_ms = ((latencies_us[len(latencies_us) // 2] + 5) // 10) / 100.0 if latencies_us else None
     hint = (
         "No recorded events in ledger yet. Run 'vesper exec -- <cmd>' or 'vesper up' to start measuring."
         if not has_events

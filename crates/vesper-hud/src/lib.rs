@@ -261,6 +261,7 @@ fn scan_transcripts_and_turn0(
         .checked_sub(Duration::from_secs(u64::from(window_days.max(1)) * 86_400))
         .unwrap_or(UNIX_EPOCH);
 
+    let cutoff_ms = cutoff.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
     let mut candidates: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     for r in &roots {
         collect_recent_jsonl_files(r, cutoff, 0, &mut candidates);
@@ -311,6 +312,9 @@ fn scan_transcripts_and_turn0(
             };
 
             let ev_ts_ms = extract_event_ts_ms(obj);
+            if ev_ts_ms.is_some_and(|ts| ts < cutoff_ms) {
+                continue;
+            }
             let (in_tok, cache_tok) = extract_usage_tokens(obj);
             observed_input_tokens = observed_input_tokens.saturating_add(in_tok);
             observed_cache_read_tokens = observed_cache_read_tokens.saturating_add(cache_tok);
@@ -377,7 +381,7 @@ fn scan_transcripts_and_turn0(
                     );
                     let within_60s = match (&last_fail, ev_ts_ms) {
                         (Some((prev_sig, Some(prev_ts), _)), Some(cur_ts)) => {
-                            prev_sig == &sig && (cur_ts - *prev_ts).abs() <= 60_000
+                            prev_sig == &sig && cur_ts.abs_diff(*prev_ts) <= 60_000
                         }
                         (Some((prev_sig, None, prev_turn)), None) => {
                             prev_sig == &sig && turn_idx.saturating_sub(*prev_turn) <= 2
@@ -652,39 +656,70 @@ fn extract_event_ts_ms(obj: &serde_json::Map<String, Value>) -> Option<i64> {
         });
     }
     if let Some(iso) = obj.get("timestamp").and_then(Value::as_str) {
-        return parse_iso8601_approx_ms(iso);
+        return parse_iso8601_ms(iso);
     }
     None
 }
 
-fn parse_iso8601_approx_ms(iso: &str) -> Option<i64> {
-    // Minimal `YYYY-MM-DDTHH:MM:SS(.sss)?Z` parser for 60s delta comparison within a session.
-    if iso.len() < 19 {
-        return None;
-    }
-    let b = iso.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
-        return None;
-    }
-    let year: i64 = iso[0..4].parse().ok()?;
-    let month: i64 = iso[5..7].parse().ok()?;
-    let day: i64 = iso[8..10].parse().ok()?;
-    let hour: i64 = iso[11..13].parse().ok()?;
-    let min: i64 = iso[14..16].parse().ok()?;
-    let sec: i64 = iso[17..19].parse().ok()?;
-    let mut ms_frac = 0i64;
-    if iso.as_bytes().get(19) == Some(&b'.') {
-        let digits: String = iso[20..].chars().take_while(|c| c.is_ascii_digit()).take(3).collect();
-        if !digits.is_empty() {
-            let mut val: i64 = digits.parse().unwrap_or(0);
-            for _ in digits.len()..3 {
-                val *= 10;
-            }
-            ms_frac = val;
+fn parse_iso8601_ms(iso: &str) -> Option<i64> {
+    fn number(s: &str) -> Option<i64> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
+        s.parse().ok()
     }
-    let days_approx = year * 365 + month * 31 + day;
-    Some((((days_approx * 24 + hour) * 60 + min) * 60 + sec) * 1000 + ms_frac)
+    fn leap_year(year: i64) -> bool {
+        year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    }
+    fn leap_years_through(year: i64) -> i64 {
+        year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400)
+    }
+
+    let b = iso.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b' ')
+        || b[13] != b':' || b[16] != b':'
+    {
+        return None;
+    }
+    let year = number(iso.get(0..4)?)?;
+    let month = number(iso.get(5..7)?)? as usize;
+    let day = number(iso.get(8..10)?)?;
+    let hour = number(iso.get(11..13)?)?;
+    let min = number(iso.get(14..16)?)?;
+    let sec = number(iso.get(17..19)?)?;
+
+    let mut months = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if leap_year(year) {
+        months[1] = 29;
+    }
+    let month_index = month.checked_sub(1)?;
+    if !(1..=*months.get(month_index)?).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+
+    let mut zone = iso.get(19..)?;
+    let mut millis = 0;
+    if let Some(fraction) = zone.strip_prefix('.') {
+        let len = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        let precision = len.min(3);
+        millis = number(fraction.get(..precision)?)? * 10_i64.pow((3 - precision) as u32);
+        zone = fraction.get(len..)?;
+    }
+    let offset = match zone.as_bytes() {
+        b"" | b"Z" => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let hours = number(zone.get(1..3)?)?;
+            let minutes = number(zone.get(4..6)?)?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            (hours * 60 + minutes) * if *sign == b'-' { -60 } else { 60 }
+        }
+        _ => return None,
+    };
+    let days = (year - 1970) * 365 + leap_years_through(year - 1) - leap_years_through(1969)
+        + months[..month_index].iter().sum::<i64>() + day - 1;
+    Some((((days * 24 + hour) * 60 + min) * 60 + sec - offset) * 1000 + millis)
 }
 
 fn extract_tool_commands(
@@ -889,31 +924,11 @@ pub fn scrub_display_command(cmd: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let mut s = redact_secrets_in_text(&collapsed);
-
-    // Scrub `--token <val>`, `--password <val>`, `Bearer <val>`
-    let toks: Vec<&str> = s.split(' ').collect();
-    let mut rebuilt: Vec<String> = Vec::with_capacity(toks.len());
-    let mut skip_next = false;
-    for (idx, t) in toks.iter().enumerate() {
-        if skip_next {
-            rebuilt.push("<REDACTED>".to_string());
-            skip_next = false;
-            continue;
-        }
-        let tl = t.to_ascii_lowercase();
-        if matches!(
-            tl.as_str(),
-            "--token" | "--api-key" | "--password" | "--secret" | "bearer"
-        ) && idx + 1 < toks.len()
-        {
-            rebuilt.push((*t).to_string());
-            skip_next = true;
-            continue;
-        }
-        rebuilt.push(scrub_personal_path_token(t));
-    }
-    s = rebuilt.join(" ");
+    let s = redact_secrets_in_text(&collapsed)
+        .split_whitespace()
+        .map(scrub_personal_path_token)
+        .collect::<Vec<_>>()
+        .join(" ");
 
     // Pure-ASCII clamp (`<= 108` chars)
     let ascii_only: String = s
@@ -1613,8 +1628,10 @@ pub fn load_card_report(state_dir: &Path, version: &str) -> CardReport {
                 }
                 "page_read" => {
                     readback_count += 1;
-                    let spent_b = pl.and_then(|p| p.get("returned_bytes")).and_then(Value::as_u64).unwrap_or(256);
-                    recall_tok = recall_tok.saturating_add(((spent_b as f64) / 4.0).round().max(1.0) as i64);
+                    let spent_b = pl.and_then(|p| p.get("returned_bytes")).and_then(Value::as_u64).unwrap_or(0);
+                    if spent_b > 0 {
+                        recall_tok = recall_tok.saturating_add(((spent_b as f64) / 4.0).round().max(1.0) as i64);
+                    }
                 }
                 "guard_block" => hazards_blocked += 1,
                 "retry_trip" => retry_loops_broken += 1,

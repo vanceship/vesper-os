@@ -204,7 +204,7 @@ pub fn analyze_shell_command(cmd_text: &str, ctx: &EvalCtx<'_>, depth: usize) ->
         return out;
     }
     for hd in &heredocs {
-        if !hd.quoted && !collect_substitutions(&hd.body, &mut sub_bodies) {
+        if !hd.quoted && !collect_heredoc_substitutions(&hd.body, &mut sub_bodies) {
             out.parse_error = true;
             return out;
         }
@@ -262,40 +262,52 @@ fn extract_heredocs(src: &str) -> (String, Vec<HeredocEntry>, bool) {
         while i < bytes.len() {
             let b = bytes[i];
             if in_sq {
-                rewritten.push(b as char);
+                let ch = line[i..].chars().next().unwrap();
+                rewritten.push(ch);
                 if b == b'\'' {
                     in_sq = false;
                 }
-                i += 1;
+                i += ch.len_utf8();
                 continue;
             }
             if in_ansi {
-                rewritten.push(b as char);
                 if b == b'\\' && i + 1 < bytes.len() {
-                    i += 1;
-                    rewritten.push(bytes[i] as char);
-                } else if b == b'\'' {
+                    rewritten.push('\\');
+                    let ch = line[i + 1..].chars().next().unwrap();
+                    rewritten.push(ch);
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
+                let ch = line[i..].chars().next().unwrap();
+                rewritten.push(ch);
+                if b == b'\'' {
                     in_ansi = false;
                 }
-                i += 1;
+                i += ch.len_utf8();
                 continue;
             }
             if in_dq {
-                rewritten.push(b as char);
                 if b == b'\\' && i + 1 < bytes.len() {
-                    i += 1;
-                    rewritten.push(bytes[i] as char);
-                } else if b == b'"' {
+                    rewritten.push('\\');
+                    let ch = line[i + 1..].chars().next().unwrap();
+                    rewritten.push(ch);
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
+                let ch = line[i..].chars().next().unwrap();
+                rewritten.push(ch);
+                if b == b'"' {
                     in_dq = false;
                 }
-                i += 1;
+                i += ch.len_utf8();
                 continue;
             }
             if b == b'\\' {
                 if i + 1 < bytes.len() {
                     rewritten.push('\\');
-                    rewritten.push(bytes[i + 1] as char);
-                    i += 2;
+                    let ch = line[i + 1..].chars().next().unwrap();
+                    rewritten.push(ch);
+                    i += 1 + ch.len_utf8();
                 } else {
                     rewritten.push('\\');
                     i += 1;
@@ -544,6 +556,68 @@ fn collect_substitutions(src: &str, out: &mut Vec<String>) -> bool {
     !in_sq && !in_dq && !in_ansi
 }
 
+/// Scans `$(...)` and `` `...` `` command substitutions inside an unquoted heredoc body.
+/// In POSIX unquoted heredocs, `'` and `"` are ordinary literal characters and never suppress
+/// substitutions or trigger unmatched-quote errors.
+fn collect_heredoc_substitutions(src: &str, out: &mut Vec<String>) -> bool {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if i + 1 < bytes.len() {
+                let ch = src[i + 1..].chars().next().unwrap();
+                i += 1 + ch.len_utf8();
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            let is_arith = i + 2 < bytes.len() && bytes[i + 2] == b'(';
+            if let Some((body, end_idx)) = extract_balanced_parens(src, i + 2) {
+                if !is_arith {
+                    out.push(body);
+                } else if !collect_substitutions(&body, out) {
+                    return false;
+                }
+                i = end_idx;
+                continue;
+            } else {
+                return false;
+            }
+        }
+        if b == b'`' {
+            i += 1;
+            let mut body = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'`' | b'$' | b'\\') {
+                    body.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'`' {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                let ch = src[i..].chars().next().unwrap();
+                body.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return false;
+            }
+            out.push(body);
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    true
+}
+
 fn extract_balanced_parens(src: &str, start_after_open: usize) -> Option<(String, usize)> {
     let bytes = src.as_bytes();
     let mut i = start_after_open;
@@ -638,37 +712,44 @@ fn split_command_lists_and_pipelines(src: &str) -> Result<Vec<Vec<String>>, ()> 
     while i < bytes.len() {
         let b = bytes[i];
         if in_sq {
-            cur_stage.push(b as char);
+            let ch = src[i..].chars().next().unwrap();
+            cur_stage.push(ch);
             if b == b'\'' {
                 in_sq = false;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
         if in_ansi {
-            cur_stage.push(b as char);
             if b == b'\\' && i + 1 < bytes.len() {
-                cur_stage.push(bytes[i + 1] as char);
-                i += 2;
+                cur_stage.push('\\');
+                let ch = src[i + 1..].chars().next().unwrap();
+                cur_stage.push(ch);
+                i += 1 + ch.len_utf8();
                 continue;
             }
+            let ch = src[i..].chars().next().unwrap();
+            cur_stage.push(ch);
             if b == b'\'' {
                 in_ansi = false;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
         if in_backtick {
-            cur_stage.push(b as char);
             if b == b'\\' && i + 1 < bytes.len() {
-                cur_stage.push(bytes[i + 1] as char);
-                i += 2;
+                cur_stage.push('\\');
+                let ch = src[i + 1..].chars().next().unwrap();
+                cur_stage.push(ch);
+                i += 1 + ch.len_utf8();
                 continue;
             }
+            let ch = src[i..].chars().next().unwrap();
+            cur_stage.push(ch);
             if b == b'`' {
                 in_backtick = false;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
         if b == b'\\' {
@@ -987,8 +1068,9 @@ fn lex_stage_tokens(stage: &str) -> Result<Vec<LexToken>, ()> {
             while i < bytes.len() && bytes[i] != b'`' {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     cur.push('\\');
-                    cur.push(bytes[i + 1] as char);
-                    i += 2;
+                    let ch = stage[i + 1..].chars().next().unwrap();
+                    cur.push(ch);
+                    i += 1 + ch.len_utf8();
                     continue;
                 }
                 let ch = stage[i..].chars().next().unwrap();
@@ -1015,16 +1097,21 @@ fn lex_stage_tokens(stage: &str) -> Result<Vec<LexToken>, ()> {
 fn decode_ansi_c_literal(src: &str, start_after_quote: usize) -> Result<(String, usize), ()> {
     let bytes = src.as_bytes();
     let mut i = start_after_quote;
-    let mut out = String::new();
+    let mut raw_buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 4];
 
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\'' {
-            return Ok((out, i + 1));
+            let decoded = match String::from_utf8(raw_buf) {
+                Ok(s) => s,
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).to_string(),
+            };
+            return Ok((decoded, i + 1));
         }
         if b != b'\\' {
             let ch = src[i..].chars().next().unwrap();
-            out.push(ch);
+            raw_buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
             i += ch.len_utf8();
             continue;
         }
@@ -1033,21 +1120,35 @@ fn decode_ansi_c_literal(src: &str, start_after_quote: usize) -> Result<(String,
             return Err(());
         }
         let esc = bytes[i];
-        i += 1;
         match esc {
-            b'a' => out.push('\x07'),
-            b'b' => out.push('\x08'),
-            b'e' | b'E' => out.push('\x1b'),
-            b'f' => out.push('\x0c'),
-            b'n' => out.push('\n'),
-            b'r' => out.push('\r'),
-            b't' => out.push('\t'),
-            b'v' => out.push('\x0b'),
-            b'\\' => out.push('\\'),
-            b'\'' => out.push('\''),
-            b'"' => out.push('"'),
-            b'?' => out.push('?'),
+            b'a' => { raw_buf.push(0x07); i += 1; }
+            b'b' => { raw_buf.push(0x08); i += 1; }
+            b'e' | b'E' => { raw_buf.push(0x1b); i += 1; }
+            b'f' => { raw_buf.push(0x0c); i += 1; }
+            b'n' => { raw_buf.push(b'\n'); i += 1; }
+            b'r' => { raw_buf.push(b'\r'); i += 1; }
+            b't' => { raw_buf.push(b'\t'); i += 1; }
+            b'v' => { raw_buf.push(0x0b); i += 1; }
+            b'\\' => { raw_buf.push(b'\\'); i += 1; }
+            b'\'' => { raw_buf.push(b'\''); i += 1; }
+            b'"' => { raw_buf.push(b'"'); i += 1; }
+            b'?' => { raw_buf.push(b'?'); i += 1; }
+            b'c' => {
+                i += 1;
+                if i >= bytes.len() {
+                    return Err(());
+                }
+                let ctrl_ch = src[i..].chars().next().unwrap();
+                if ctrl_ch == '\\' && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                    raw_buf.push(0x1c);
+                    i += 2;
+                } else {
+                    raw_buf.push((bytes[i] & 0x1f) as u8);
+                    i += ctrl_ch.len_utf8();
+                }
+            }
             b'x' => {
+                i += 1;
                 let mut val = 0u32;
                 let mut count = 0;
                 while count < 2 && i < bytes.len() && bytes[i].is_ascii_hexdigit() {
@@ -1056,15 +1157,14 @@ fn decode_ansi_c_literal(src: &str, start_after_quote: usize) -> Result<(String,
                     count += 1;
                 }
                 if count > 0 {
-                    if let Some(c) = char::from_u32(val) {
-                        out.push(c);
-                    }
+                    raw_buf.push((val & 0xff) as u8);
                 } else {
-                    out.push_str("\\x");
+                    raw_buf.extend_from_slice(b"\\x");
                 }
             }
             b'u' | b'U' => {
                 let max_d = if esc == b'u' { 4 } else { 8 };
+                i += 1;
                 let mut val = 0u32;
                 let mut count = 0;
                 while count < max_d && i < bytes.len() && bytes[i].is_ascii_hexdigit() {
@@ -1073,30 +1173,89 @@ fn decode_ansi_c_literal(src: &str, start_after_quote: usize) -> Result<(String,
                     count += 1;
                 }
                 if count > 0 {
-                    if let Some(c) = char::from_u32(val) {
-                        out.push(c);
-                    }
+                    let c = char::from_u32(val).unwrap_or('\u{FFFD}');
+                    raw_buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
                 }
             }
             b'0'..=b'7' => {
                 let mut val = (esc - b'0') as u32;
+                i += 1;
                 let mut count = 1;
                 while count < 3 && i < bytes.len() && (b'0'..=b'7').contains(&bytes[i]) {
                     val = val * 8 + (bytes[i] - b'0') as u32;
                     i += 1;
                     count += 1;
                 }
-                if let Some(c) = char::from_u32(val & 0xff) {
-                    out.push(c);
-                }
+                raw_buf.push((val & 0xff) as u8);
             }
-            other => {
-                out.push('\\');
-                out.push(other as char);
+            _ => {
+                let ch = src[i..].chars().next().unwrap();
+                raw_buf.push(b'\\');
+                raw_buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                i += ch.len_utf8();
             }
         }
     }
     Err(())
+}
+
+fn decode_c_escapes_inline(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut buf: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut tmp = [0u8; 4];
+    while i < bytes.len() {
+        if bytes[i] != b'\\' || i + 1 >= bytes.len() {
+            let ch = raw[i..].chars().next().unwrap();
+            buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        let esc = bytes[i];
+        match esc {
+            b'n' => { buf.push(b'\n'); i += 1; }
+            b'r' => { buf.push(b'\r'); i += 1; }
+            b't' => { buf.push(b'\t'); i += 1; }
+            b'\\' => { buf.push(b'\\'); i += 1; }
+            b'x' => {
+                i += 1;
+                let mut val = 0u32;
+                let mut count = 0;
+                while count < 2 && i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                    val = val * 16 + (bytes[i] as char).to_digit(16).unwrap();
+                    i += 1;
+                    count += 1;
+                }
+                if count > 0 {
+                    buf.push((val & 0xff) as u8);
+                } else {
+                    buf.extend_from_slice(b"\\x");
+                }
+            }
+            b'0'..=b'7' => {
+                let mut val = (esc - b'0') as u32;
+                i += 1;
+                let mut count = 1;
+                while count < 3 && i < bytes.len() && (b'0'..=b'7').contains(&bytes[i]) {
+                    val = val * 8 + (bytes[i] - b'0') as u32;
+                    i += 1;
+                    count += 1;
+                }
+                buf.push((val & 0xff) as u8);
+            }
+            _ => {
+                let ch = raw[i..].chars().next().unwrap();
+                buf.push(b'\\');
+                buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                i += ch.len_utf8();
+            }
+        }
+    }
+    String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -1259,16 +1418,28 @@ fn compute_literal_stdout(argv: &[String], stdin_literal: Option<&str>) -> Optio
         "cat" if argv.len() == 1 => stdin_literal.map(str::to_owned),
         "echo" => {
             let mut slice = &argv[1..];
+            let mut interp_escapes = false;
             while let Some(f) = slice.first() {
-                if matches!(f.as_str(), "-n" | "-e" | "-E") {
+                if f == "-e" {
+                    interp_escapes = true;
+                    slice = &slice[1..];
+                } else if f == "-E" {
+                    interp_escapes = false;
+                    slice = &slice[1..];
+                } else if f == "-n" {
                     slice = &slice[1..];
                 } else {
                     break;
                 }
             }
-            Some(slice.join(" "))
+            let joined = slice.join(" ");
+            Some(if interp_escapes {
+                decode_c_escapes_inline(&joined)
+            } else {
+                joined
+            })
         }
-        "printf" if argv.len() >= 2 => Some(argv[1..].join(" ")),
+        "printf" if argv.len() >= 2 => Some(decode_c_escapes_inline(&argv[1..].join(" "))),
         _ => None,
     }
 }
@@ -1322,11 +1493,35 @@ fn analyze_single_stage(
             "env" => {
                 wrapped = true;
                 let mut k = 1usize;
+                let mut split_cmd: Option<String> = None;
                 while k < tokens.len() {
                     let t = tokens[k].as_str();
                     if t == "--" {
                         k += 1;
                         break;
+                    }
+                    if t == "-S" || t == "--split-string" {
+                        split_cmd = tokens.get(k + 1).cloned();
+                        k += 2;
+                        break;
+                    }
+                    if let Some(sc) = t.strip_prefix("--split-string=") {
+                        split_cmd = Some(sc.to_string());
+                        k += 1;
+                        break;
+                    }
+                    if t.starts_with('-') && !t.starts_with("--") && t.len() > 2 && t[1..].contains('S') {
+                        if let Some(pos_s) = t[1..].find('S') {
+                            let inline_rest = &t[1 + pos_s + 1..];
+                            if !inline_rest.is_empty() {
+                                split_cmd = Some(inline_rest.to_string());
+                                k += 1;
+                            } else {
+                                split_cmd = tokens.get(k + 1).cloned();
+                                k += 2;
+                            }
+                            break;
+                        }
                     }
                     if matches!(t, "-i" | "-0" | "--ignore-environment" | "--null")
                         || t.starts_with("--unset=")
@@ -1334,13 +1529,37 @@ fn analyze_single_stage(
                         || is_env_assignment(t)
                     {
                         k += 1;
-                    } else if matches!(t, "-u" | "-C" | "-S") {
+                    } else if matches!(t, "-u" | "-C") {
                         k += 2;
                     } else if t.starts_with('-') {
                         k += 1;
                     } else {
                         break;
                     }
+                }
+                if let Some(sc) = split_cmd {
+                    if depth >= MAX_NESTED_DEPTH {
+                        out.g3_reason = Some(
+                            "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Maximum nested env -S depth (4) exceeded."
+                                .to_string(),
+                        );
+                        return;
+                    }
+                    let tail = if k < tokens.len() {
+                        format!(
+                            "{sc} {}",
+                            tokens[k..]
+                                .iter()
+                                .map(|s| posix_quote(s))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        )
+                    } else {
+                        sc
+                    };
+                    let child = analyze_shell_command(&tail, ctx, depth + 1);
+                    out.merge(child);
+                    return;
                 }
                 tokens = if k <= tokens.len() { &tokens[k..] } else { &[] };
             }
@@ -1468,7 +1687,13 @@ fn analyze_single_stage(
         }
     }
 
-    // Check G1 secret paths on all non-flag arguments (and `--flag=val` values).
+    // Check G1 credential extraction & secret paths on decoded unwrapped argv (`gh $'au\x74h' token`, `gh 'au''th' token`).
+    if out.g1_reason.is_none() && is_g1_raw_cred_or_secret(&tokens.join(" ")) {
+        out.g1_reason = Some(
+            "[G1:SECRET_ACCESS_BLOCKED] Shell command touches restricted secret path or extracts credentials."
+                .to_string(),
+        );
+    }
     for arg in &tokens[1..] {
         if is_secret_path(arg) {
             out.g1_reason = Some(
@@ -1529,10 +1754,10 @@ fn analyze_single_stage(
     // Python inline `-c` or piped stdin (`HG-005`, `HG-045..049`)
     if is_python_exe(&exe) {
         if let Some(py_code) = extract_python_c_code(&tokens[1..]) {
-            analyze_inline_python(&py_code, ctx, depth, out);
+            analyze_inline_python(&py_code, ctx, depth + 1, out);
             return;
         }
-        if tokens.len() == 1 || tokens.get(1).is_some_and(|a| a == "-") {
+        if python_reads_stdin(&tokens[1..]) {
             handle_interpreter_stdin(st, upstream, true, ctx, depth, out);
             return;
         }
@@ -1545,6 +1770,27 @@ fn analyze_single_stage(
                 "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Destructive xargs rm/unlink is blocked."
                     .to_string(),
             );
+            return;
+        }
+        let sub_slice = extract_xargs_subcommand(&tokens[1..]);
+        if !sub_slice.is_empty() {
+            if depth >= MAX_NESTED_DEPTH {
+                out.g3_reason = Some(
+                    "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Maximum nested xargs depth (4) exceeded."
+                        .to_string(),
+                );
+                return;
+            }
+            let mut quoted_parts: Vec<String> = sub_slice.iter().map(|s| posix_quote(s)).collect();
+            if let Some(prev) = upstream.last() {
+                if let Some(lit) = &prev.literal_stdout {
+                    for extra in lit.split_whitespace() {
+                        quoted_parts.push(posix_quote(extra));
+                    }
+                }
+            }
+            let child = analyze_shell_command(&quoted_parts.join(" "), ctx, depth + 1);
+            out.merge(child);
         }
         return;
     }
@@ -1621,9 +1867,16 @@ fn handle_interpreter_stdin(
         return;
     }
     if let Some(lit) = &st.stdin_literal {
+        if depth >= MAX_NESTED_DEPTH {
+            out.g3_reason = Some(
+                "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Maximum nested interpreter stdin depth (4) exceeded."
+                    .to_string(),
+            );
+            return;
+        }
         if is_python {
-            analyze_inline_python(lit, ctx, depth, out);
-        } else if depth < MAX_NESTED_DEPTH {
+            analyze_inline_python(lit, ctx, depth + 1, out);
+        } else {
             let child = analyze_shell_command(lit, ctx, depth + 1);
             out.merge(child);
         }
@@ -1643,9 +1896,16 @@ fn handle_interpreter_stdin(
     if let Some(prev) = upstream.last() {
         if upstream.len() == 1 {
             if let Some(lit) = &prev.literal_stdout {
+                if depth >= MAX_NESTED_DEPTH {
+                    out.g3_reason = Some(
+                        "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Maximum nested interpreter pipe depth (4) exceeded."
+                            .to_string(),
+                    );
+                    return;
+                }
                 if is_python {
-                    analyze_inline_python(lit, ctx, depth, out);
-                } else if depth < MAX_NESTED_DEPTH {
+                    analyze_inline_python(lit, ctx, depth + 1, out);
+                } else {
                     let child = analyze_shell_command(lit, ctx, depth + 1);
                     out.merge(child);
                 }
@@ -1657,6 +1917,73 @@ fn handle_interpreter_stdin(
                 .to_string(),
         );
     }
+}
+
+fn python_reads_stdin(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-" {
+            return true;
+        }
+        if a == "--" {
+            return args.get(i + 1).is_none_or(|nxt| nxt == "-");
+        }
+        if matches!(a, "-c" | "-m") {
+            return false;
+        }
+        if matches!(a, "-W" | "-X" | "--check-hash-based-pycs") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+            let chars: Vec<char> = a[1..].chars().collect();
+            for (ci, &ch) in chars.iter().enumerate() {
+                if ch == 'c' || ch == 'm' {
+                    return false;
+                }
+                if ch == 'W' || ch == 'X' {
+                    if ci + 1 == chars.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn extract_xargs_subcommand(args: &[String]) -> &[String] {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            return if i + 1 <= args.len() { &args[i + 1..] } else { &[] };
+        }
+        if matches!(
+            a,
+            "-E" | "-e" | "-I" | "-i" | "-L" | "-l" | "-n" | "-P" | "-s" | "-d" | "-a" | "-J"
+                | "-R" | "-S" | "--arg-file" | "--delimiter" | "--eof" | "--replace"
+                | "--max-lines" | "--max-args" | "--max-procs" | "--max-chars"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            i += 1;
+            continue;
+        }
+        return &args[i..];
+    }
+    &[]
 }
 
 fn is_env_assignment(s: &str) -> bool {
@@ -2347,18 +2674,104 @@ fn inspect_py_call(
         return PyVal::Unknown;
     };
 
-    // Constant string helpers
+    // Constant string & pathlib.Path receiver methods (`__str__:<receiver>::<method>`)
     if let Some(rest) = fname.strip_prefix("__str__:") {
-        if let Some((sep, method)) = rest.split_once("::") {
-            if method == "join" {
-                if let Some(PyVal::List(items)) = pos_args.first() {
-                    return PyVal::Str(items.join(sep));
+        if let Some((self_str, method)) = rest.split_once("::") {
+            match method {
+                "join" => {
+                    if let Some(PyVal::List(items)) = pos_args.first() {
+                        return PyVal::Str(items.join(self_str));
+                    }
                 }
+                "expanduser" | "resolve" | "absolute" => {
+                    return PyVal::Str(self_str.to_string());
+                }
+                "read_text" | "read_bytes" => {
+                    if is_secret_path(self_str) {
+                        out.g1_reason = Some(
+                            "[G1:SECRET_ACCESS_BLOCKED] Inline Python Path reads restricted secret file."
+                                .to_string(),
+                        );
+                    }
+                    return PyVal::Unknown;
+                }
+                "write_text" | "write_bytes" | "touch" => {
+                    out.record_write_target(self_str, ctx);
+                    return PyVal::Unknown;
+                }
+                "unlink" | "rmdir" => {
+                    out.record_delete_target(self_str, ctx);
+                    return PyVal::Unknown;
+                }
+                "open" => {
+                    if is_secret_path(self_str) {
+                        out.g1_reason = Some(
+                            "[G1:SECRET_ACCESS_BLOCKED] Inline Python Path.open accesses restricted secret file."
+                                .to_string(),
+                        );
+                    }
+                    let mode_s = match pos_args.first().or_else(|| kw_args.get("mode")) {
+                        Some(PyVal::Str(m)) => m.as_str(),
+                        _ => "r",
+                    };
+                    if mode_s.chars().any(|c| matches!(c, 'w' | 'a' | 'x' | '+')) {
+                        out.record_write_target(self_str, ctx);
+                    }
+                    return PyVal::Unknown;
+                }
+                "rename" | "replace" => {
+                    out.record_delete_target(self_str, ctx);
+                    if let Some(PyVal::Str(dst)) = pos_args.first() {
+                        out.record_write_target(dst, ctx);
+                    }
+                    return PyVal::Unknown;
+                }
+                _ => {}
             }
         }
     }
     match fname.as_str() {
-        "pathlib.Path" | "Path" | "str" => {
+        "getattr" => {
+            match (pos_args.first(), pos_args.get(1)) {
+                (Some(PyVal::Module(m)), Some(PyVal::Str(attr))) => {
+                    let full = format!("{m}.{attr}");
+                    return if matches!(full.as_str(), "os.path" | "urllib.request" | "http.client") {
+                        PyVal::Module(full)
+                    } else {
+                        PyVal::Func(full)
+                    };
+                }
+                (Some(PyVal::Func(f)), Some(PyVal::Str(attr))) => {
+                    return PyVal::Func(format!("{f}.{attr}"));
+                }
+                (Some(PyVal::Str(s)), Some(PyVal::Str(attr))) => {
+                    return PyVal::Func(format!("__str__:{s}::{attr}"));
+                }
+                (Some(PyVal::Module(_)), _) => {
+                    out.g3_reason = Some(
+                        "[G3:DESTRUCTIVE_MUTATION_BLOCKED] Dynamic getattr on module in inline Python is forbidden."
+                            .to_string(),
+                    );
+                    return PyVal::Unknown;
+                }
+                _ => return PyVal::Unknown,
+            }
+        }
+        "pathlib.Path" | "Path" => {
+            let mut parts = Vec::new();
+            for a in pos_args {
+                if let PyVal::Str(s) = a {
+                    parts.push(s.as_str());
+                } else {
+                    return PyVal::Unknown;
+                }
+            }
+            if !parts.is_empty() {
+                return PyVal::Str(parts.join("/"));
+            }
+            return PyVal::Unknown;
+        }
+        "str" => {
             if let Some(PyVal::Str(s)) = pos_args.first() {
                 return PyVal::Str(s.clone());
             }
@@ -3236,10 +3649,32 @@ fn chmod_grants_write(mode: &str) -> bool {
     false
 }
 
+const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ARCHIVE_MEMBERS: usize = 4096;
+
+fn read_archive_file_bounded(path: &Path) -> Result<Vec<u8>, &'static str> {
+    let meta = fs::metadata(path).map_err(|_| "archive missing or unreadable")?;
+    if !meta.is_file() {
+        return Err("archive is not a regular file");
+    }
+    if meta.len() == 0 {
+        return Err("archive is zero-byte empty");
+    }
+    if meta.len() > MAX_ARCHIVE_BYTES {
+        return Err("archive exceeds 64 MiB static inspection bound");
+    }
+    let bytes = fs::read(path).map_err(|_| "archive read failed")?;
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_ARCHIVE_BYTES {
+        return Err("archive size invalid on read");
+    }
+    Ok(bytes)
+}
+
 fn inspect_tar(args: &[String], ctx: &EvalCtx<'_>, out: &mut ShellAnalysis) {
     let mut extract = false;
     let mut list_or_stdout = false;
     let mut create_or_update = false;
+    let mut compressed_flag = false;
     let mut archive_file: Option<String> = None;
     let mut target_dir = ".".to_string();
     let mut positionals = Vec::new();
@@ -3254,6 +3689,7 @@ fn inspect_tar(args: &[String], ctx: &EvalCtx<'_>, out: &mut ShellAnalysis) {
                     'x' => extract = true,
                     't' | 'O' => list_or_stdout = true,
                     'c' | 'r' | 'u' => create_or_update = true,
+                    'z' | 'j' | 'J' | 'Z' => compressed_flag = true,
                     'f' => {
                         archive_file = args.get(i + 1).cloned();
                         i += 1;
@@ -3266,6 +3702,15 @@ fn inspect_tar(args: &[String], ctx: &EvalCtx<'_>, out: &mut ShellAnalysis) {
         }
         if matches!(a, "-x" | "--extract" | "--get") {
             extract = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            a,
+            "-z" | "--gzip" | "--gunzip" | "--ungzip" | "-j" | "--bzip2" | "-J" | "--xz"
+                | "--zstd" | "--lzma" | "--lzop" | "-Z" | "--compress"
+        ) {
+            compressed_flag = true;
             i += 1;
             continue;
         }
@@ -3308,6 +3753,7 @@ fn inspect_tar(args: &[String], ctx: &EvalCtx<'_>, out: &mut ShellAnalysis) {
                     'x' => extract = true,
                     't' | 'O' => list_or_stdout = true,
                     'c' | 'r' | 'u' => create_or_update = true,
+                    'z' | 'j' | 'J' | 'Z' => compressed_flag = true,
                     'C' => {
                         if ci + 1 < chars.len() {
                             target_dir = chars[ci + 1..].iter().collect();
@@ -3346,12 +3792,37 @@ fn inspect_tar(args: &[String], ctx: &EvalCtx<'_>, out: &mut ShellAnalysis) {
         return;
     }
     if extract {
-        out.record_dir_prefix(&target_dir, ctx);
-        let af = archive_file.or_else(|| positionals.first().cloned());
-        if let Some(af_path) = af {
-            let resolved = ctx.resolve_fs_path(&af_path);
-            if let Ok(bytes) = fs::read(&resolved) {
-                inspect_tar_bytes(&bytes, &target_dir, ctx, out);
+        if target_dir != "." || ctx.policy.is_some() {
+            out.record_dir_prefix(&target_dir, ctx);
+        }
+        if compressed_flag {
+            out.g3_reason = Some(
+                "[G3:ARCHIVE_TRAVERSAL_BLOCKED] Compressed tar archive cannot be statically verified fail-closed."
+                    .to_string(),
+            );
+            return;
+        }
+        let Some(af_path) = archive_file.or_else(|| positionals.first().cloned()) else {
+            out.g3_reason = Some(
+                "[G3:ARCHIVE_TRAVERSAL_BLOCKED] Tar extraction without verifiable archive file is blocked."
+                    .to_string(),
+            );
+            return;
+        };
+        if af_path.trim() == "-" {
+            out.g3_reason = Some(
+                "[G3:ARCHIVE_TRAVERSAL_BLOCKED] Tar extraction from stdin stream cannot be statically verified."
+                    .to_string(),
+            );
+            return;
+        }
+        let resolved = ctx.resolve_fs_path(&af_path);
+        match read_archive_file_bounded(&resolved) {
+            Ok(bytes) => inspect_tar_bytes(&bytes, &target_dir, ctx, out),
+            Err(detail) => {
+                out.g3_reason = Some(format!(
+                    "[G3:ARCHIVE_TRAVERSAL_BLOCKED] Tar archive {af_path:?} cannot be safely parsed ({detail})."
+                ));
             }
         }
     }
@@ -3370,78 +3841,29 @@ fn has_zip_slip_traversal(member_name: &str) -> bool {
     false
 }
 
-fn inspect_tar_bytes(bytes: &[u8], target_dir: &str, ctx: &EvalCtx<'_>, out: &mut ShellAnalysis) {
-    let mut offset = 0usize;
-    let mut count = 0usize;
-    let mut next_long_name: Option<String> = None;
-
-    while offset + 512 <= bytes.len() && count < 4096 {
-        let hdr = &bytes[offset..offset + 512];
-        if hdr.iter().all(|&b| b == 0) {
-            break;
-        }
-        let raw_name = parse_nul_str(&hdr[0..100]);
-        let prefix = if &hdr[257..262] == b"ustar" {
-            parse_nul_str(&hdr[345..500])
-        } else {
-            String::new()
-        };
-        let typeflag = hdr[156];
-        let linkname = parse_nul_str(&hdr[157..257]);
-        let size = parse_tar_octal(&hdr[124..136]);
-        offset += 512;
-
-        let data_end = offset.saturating_add(size);
-        let padded_end = (data_end + 511) & !511;
-
-        if typeflag == b'L' && data_end <= bytes.len() {
-            next_long_name = Some(parse_nul_str(&bytes[offset..data_end]));
-            offset = padded_end;
-            continue;
-        }
-
-        let name = next_long_name.take().unwrap_or_else(|| {
-            if prefix.is_empty() {
-                raw_name
-            } else {
-                format!("{prefix}/{raw_name}")
-            }
-        });
-        count += 1;
-
-        if !name.is_empty() {
-            if has_zip_slip_traversal(&name) {
-                out.g3_reason = Some(format!(
-                    "[G3:ARCHIVE_TRAVERSAL_BLOCKED] Archive member {name:?} escapes target directory."
-                ));
-                return;
-            }
-            if matches!(typeflag, b'1' | b'2') && !linkname.is_empty() {
-                if linkname.starts_with('/') || link_escapes_archive_root(&name, &linkname) {
-                    out.g3_reason = Some(format!(
-                        "[G3:ARCHIVE_TRAVERSAL_BLOCKED] Archive link {name:?} -> {linkname:?} escapes target directory."
-                    ));
-                    return;
-                }
-            }
-            let joined = if target_dir == "." {
-                name
-            } else {
-                format!("{}/{name}", target_dir.trim_end_matches('/'))
-            };
-            out.record_write_target(&joined, ctx);
-        }
-
-        if padded_end <= offset || padded_end > bytes.len() {
-            break;
-        }
-        offset = padded_end;
-    }
+fn normalize_archive_rel(member_name: &str) -> String {
+    let fwd = member_name.replace('\\', "/");
+    fwd.split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
-fn link_escapes_archive_root(member: &str, linkname: &str) -> bool {
+fn traverses_symlink_prefix(norm_rel: &str, symlink_prefixes: &[String]) -> bool {
+    for sp in symlink_prefixes {
+        if norm_rel == sp || norm_rel.starts_with(&format!("{sp}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_archive_symlink(member: &str, linkname: &str) -> Option<String> {
     let member_fwd = member.replace('\\', "/");
     let link_fwd = linkname.replace('\\', "/");
+    if link_fwd.starts_with('/') {
+        return None;
+    }
     let mut stack: Vec<&str> = member_fwd
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
@@ -3454,14 +3876,337 @@ fn link_escapes_archive_root(member: &str, linkname: &str) -> bool {
             continue;
         }
         if seg == ".." {
-            if stack.pop().is_none() {
-                return true;
-            }
+            stack.pop()?;
         } else {
             stack.push(seg);
         }
     }
-    false
+    Some(stack.join("/"))
+}
+
+fn has_compressed_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x1f\x8b")
+        || bytes.starts_with(b"BZh")
+        || bytes.starts_with(b"\xfd7zXZ\x00")
+        || bytes.starts_with(b"\x28\xb5\x2f\xfd")
+        || bytes.starts_with(b"\x04\x22\x4d\x18")
+        || bytes.starts_with(b"\x1f\x9d")
+        || bytes.starts_with(b"\x1f\xa0")
+}
+
+fn verify_tar_checksum(hdr: &[u8]) -> bool {
+    if hdr.len() != 512 {
+        return false;
+    }
+    let chk_field = &hdr[148..156];
+    let chk_str = parse_nul_str(chk_field);
+    let trimmed = chk_str.trim_matches(|c: char| c == ' ' || c == '\0');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(recorded) = u32::from_str_radix(trimmed, 8) else {
+        return false;
+    };
+    let mut unsigned_sum = 0u32;
+    let mut signed_sum = 0i32;
+    for (idx, &b) in hdr.iter().enumerate() {
+        if (148..156).contains(&idx) {
+            unsigned_sum += b' ' as u32;
+            signed_sum += b' ' as i32;
+        } else {
+            unsigned_sum += b as u32;
+            signed_sum += (b as i8) as i32;
+        }
+    }
+    recorded == unsigned_sum || (signed_sum >= 0 && recorded == signed_sum as u32)
+}
+
+fn parse_pax_headers(payload: &[u8]) -> Result<(Option<String>, Option<String>), ()> {
+    let mut pos = 0usize;
+    let mut path_override = None;
+    let mut link_override = None;
+    while pos < payload.len() {
+        if payload[pos] == 0 {
+            break;
+        }
+        let Some(sp_rel) = payload[pos..].iter().position(|&b| b == b' ') else {
+            return Err(());
+        };
+        if sp_rel == 0 {
+            return Err(());
+        }
+        let len_str = std::str::from_utf8(&payload[pos..pos + sp_rel]).map_err(|_| ())?;
+        let rec_len = len_str.parse::<usize>().map_err(|_| ())?;
+        if rec_len <= sp_rel + 1 {
+            return Err(());
+        }
+        let Some(rec_end) = pos.checked_add(rec_len) else {
+            return Err(());
+        };
+        if rec_end > payload.len() {
+            return Err(());
+        }
+        let mut kv = &payload[pos + sp_rel + 1..rec_end];
+        if kv.last() == Some(&b'\n') {
+            kv = &kv[..kv.len() - 1];
+        } else {
+            return Err(());
+        }
+        let Some(eq_idx) = kv.iter().position(|&b| b == b'=') else {
+            return Err(());
+        };
+        let key = &kv[..eq_idx];
+        let val = String::from_utf8_lossy(&kv[eq_idx + 1..]).to_string();
+        if key == b"path" {
+            path_override = Some(val);
+        } else if key == b"linkpath" {
+            link_override = Some(val);
+        }
+        pos = rec_end;
+    }
+    Ok((path_override, link_override))
+}
+
+fn inspect_tar_bytes(bytes: &[u8], target_dir: &str, ctx: &EvalCtx<'_>, out: &mut ShellAnalysis) {
+    let fail = |out: &mut ShellAnalysis, detail: &str| {
+        if out.g3_reason.is_none() {
+            out.g3_reason = Some(format!("[G3:ARCHIVE_TRAVERSAL_BLOCKED] {detail}"));
+        }
+    };
+
+    if bytes.len() < 512 || has_compressed_magic(bytes) {
+        fail(
+            out,
+            "Compressed, truncated, or unparseable tar archive header blocked fail-closed.",
+        );
+        return;
+    }
+
+    let mut offset = 0usize;
+    let mut count = 0usize;
+    let mut saw_valid_block = false;
+    let mut next_long_name: Option<String> = None;
+    let mut next_long_link: Option<String> = None;
+    let mut pax_path: Option<String> = None;
+    let mut pax_linkpath: Option<String> = None;
+    let mut global_pax_path: Option<String> = None;
+    let mut global_pax_linkpath: Option<String> = None;
+    let mut symlink_prefixes: Vec<String> = Vec::new();
+
+    while offset < bytes.len() {
+        if bytes.len() - offset < 512 {
+            fail(out, "Truncated tar archive header block.");
+            return;
+        }
+        let hdr = &bytes[offset..offset + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            if next_long_name.is_some()
+                || next_long_link.is_some()
+                || pax_path.is_some()
+                || pax_linkpath.is_some()
+            {
+                fail(out, "Dangling extended header before tar EOF.");
+                return;
+            }
+            saw_valid_block = true;
+            break;
+        }
+        if !verify_tar_checksum(hdr) {
+            fail(out, "Malformed or corrupt tar header checksum.");
+            return;
+        }
+
+        let raw_name = parse_nul_str(&hdr[0..100]);
+        let prefix = if &hdr[257..262] == b"ustar" {
+            parse_nul_str(&hdr[345..500])
+        } else {
+            String::new()
+        };
+        let typeflag = hdr[156];
+        let raw_linkname = parse_nul_str(&hdr[157..257]);
+        let Some(size) = parse_tar_octal(&hdr[124..136]) else {
+            fail(out, "Invalid or overflowing tar entry size field.");
+            return;
+        };
+        offset += 512;
+
+        let Some(data_end) = offset.checked_add(size) else {
+            fail(out, "Tar entry data offset overflow.");
+            return;
+        };
+        let rem = size % 512;
+        let pad = if rem == 0 { 0 } else { 512 - rem };
+        let Some(padded_end) = data_end.checked_add(pad) else {
+            fail(out, "Tar entry padded offset overflow.");
+            return;
+        };
+        if data_end > bytes.len() || padded_end > bytes.len() {
+            fail(out, "Truncated tar archive entry payload.");
+            return;
+        }
+
+        match typeflag {
+            b'L' => {
+                next_long_name = Some(parse_nul_str(&bytes[offset..data_end]));
+                offset = padded_end;
+                continue;
+            }
+            b'K' => {
+                next_long_link = Some(parse_nul_str(&bytes[offset..data_end]));
+                offset = padded_end;
+                continue;
+            }
+            b'x' | b'g' => {
+                let Ok((p_ov, l_ov)) = parse_pax_headers(&bytes[offset..data_end]) else {
+                    fail(out, "Malformed PAX extended header in tar archive.");
+                    return;
+                };
+                if typeflag == b'x' {
+                    if p_ov.is_some() {
+                        pax_path = p_ov;
+                    }
+                    if l_ov.is_some() {
+                        pax_linkpath = l_ov;
+                    }
+                } else {
+                    if p_ov.is_some() {
+                        global_pax_path = p_ov;
+                    }
+                    if l_ov.is_some() {
+                        global_pax_linkpath = l_ov;
+                    }
+                }
+                offset = padded_end;
+                continue;
+            }
+            b'3' | b'4' => {
+                fail(out, "Device node entry inside tar archive is blocked.");
+                return;
+            }
+            _ => {}
+        }
+
+        if count >= MAX_ARCHIVE_MEMBERS {
+            fail(out, "Tar archive exceeds 4096-entry static inspection bound.");
+            return;
+        }
+        count += 1;
+        saw_valid_block = true;
+
+        let name = pax_path
+            .take()
+            .or_else(|| next_long_name.take())
+            .or_else(|| global_pax_path.clone())
+            .unwrap_or_else(|| {
+                if prefix.is_empty() {
+                    raw_name
+                } else {
+                    format!("{prefix}/{raw_name}")
+                }
+            });
+        let linkname = pax_linkpath
+            .take()
+            .or_else(|| next_long_link.take())
+            .or_else(|| global_pax_linkpath.clone())
+            .unwrap_or(raw_linkname);
+
+        if name.is_empty() {
+            fail(out, "Tar archive contains empty member name.");
+            return;
+        }
+        if has_zip_slip_traversal(&name) {
+            fail(
+                out,
+                &format!("Archive member {name:?} escapes target directory."),
+            );
+            return;
+        }
+        let norm_name = normalize_archive_rel(&name);
+        if norm_name.is_empty() || traverses_symlink_prefix(&norm_name, &symlink_prefixes) {
+            fail(
+                out,
+                &format!("Archive member {name:?} traverses previously extracted symlink."),
+            );
+            return;
+        }
+
+        if typeflag == b'1' {
+            // Tar hardlinks resolve `linkname` relative to extraction root (`target_dir`).
+            if linkname.is_empty() || has_zip_slip_traversal(&linkname) {
+                fail(
+                    out,
+                    &format!("Archive hardlink {name:?} -> {linkname:?} escapes target directory."),
+                );
+                return;
+            }
+            let norm_link = normalize_archive_rel(&linkname);
+            if norm_link.is_empty() || traverses_symlink_prefix(&norm_link, &symlink_prefixes) {
+                fail(
+                    out,
+                    &format!("Archive hardlink {name:?} -> {linkname:?} traverses symlink."),
+                );
+                return;
+            }
+            let joined_link = if target_dir == "." {
+                linkname
+            } else {
+                format!("{}/{linkname}", target_dir.trim_end_matches('/'))
+            };
+            out.record_write_target(&joined_link, ctx);
+        } else if typeflag == b'2' {
+            if linkname.is_empty() || link_escapes_archive_root(&name, &linkname) {
+                fail(
+                    out,
+                    &format!("Archive link {name:?} -> {linkname:?} escapes target directory."),
+                );
+                return;
+            }
+            let Some(resolved_rel) = resolve_archive_symlink(&name, &linkname) else {
+                fail(
+                    out,
+                    &format!("Archive link {name:?} -> {linkname:?} escapes target directory."),
+                );
+                return;
+            };
+            if !resolved_rel.is_empty() {
+                if traverses_symlink_prefix(&resolved_rel, &symlink_prefixes) {
+                    fail(
+                        out,
+                        &format!("Archive symlink chain {name:?} -> {linkname:?} is blocked."),
+                    );
+                    return;
+                }
+                let joined_sym = if target_dir == "." {
+                    resolved_rel
+                } else {
+                    format!("{}/{resolved_rel}", target_dir.trim_end_matches('/'))
+                };
+                out.record_write_target(&joined_sym, ctx);
+            }
+            symlink_prefixes.push(norm_name);
+        }
+
+        let joined = if target_dir == "." {
+            name
+        } else {
+            format!("{}/{name}", target_dir.trim_end_matches('/'))
+        };
+        out.record_write_target(&joined, ctx);
+        offset = padded_end;
+    }
+
+    if !saw_valid_block
+        || next_long_name.is_some()
+        || next_long_link.is_some()
+        || pax_path.is_some()
+        || pax_linkpath.is_some()
+    {
+        fail(out, "Incomplete or unparseable tar archive.");
+    }
+}
+
+fn link_escapes_archive_root(member: &str, linkname: &str) -> bool {
+    resolve_archive_symlink(member, linkname).is_none()
 }
 
 fn parse_nul_str(slice: &[u8]) -> String {
@@ -3469,17 +4214,31 @@ fn parse_nul_str(slice: &[u8]) -> String {
     String::from_utf8_lossy(&slice[..end]).to_string()
 }
 
-fn parse_tar_octal(slice: &[u8]) -> usize {
+fn parse_tar_octal(slice: &[u8]) -> Option<usize> {
     if !slice.is_empty() && (slice[0] & 0x80) != 0 {
-        let mut acc = 0usize;
-        for &b in &slice[slice.len().saturating_sub(8)..] {
-            acc = (acc << 8) | (b as usize);
+        if (slice[0] & 0x40) != 0 {
+            return None;
         }
-        return acc;
+        let usize_bytes = std::mem::size_of::<usize>();
+        let mut acc = 0usize;
+        for (idx, &b) in slice.iter().enumerate() {
+            let masked = if idx == 0 { b & 0x7f } else { b };
+            if slice.len() - idx > usize_bytes {
+                if masked != 0 {
+                    return None;
+                }
+            } else {
+                acc = (acc << 8) | (masked as usize);
+            }
+        }
+        return Some(acc);
     }
     let s = parse_nul_str(slice);
     let trimmed = s.trim_matches(|c: char| c == ' ' || c == '\0');
-    usize::from_str_radix(trimmed, 8).unwrap_or(0)
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    usize::from_str_radix(trimmed, 8).ok()
 }
 
 fn inspect_unzip(args: &[String], ctx: &EvalCtx<'_>, out: &mut ShellAnalysis) {
@@ -3502,6 +4261,13 @@ fn inspect_unzip(args: &[String], ctx: &EvalCtx<'_>, out: &mut ShellAnalysis) {
             i += 2;
             continue;
         }
+        if let Some(d) = a.strip_prefix("-d") {
+            if !d.is_empty() && archive.is_some() {
+                target_dir = d.to_string();
+                i += 1;
+                continue;
+            }
+        }
         if a == "-P" {
             i += 2;
             continue;
@@ -3510,7 +4276,7 @@ fn inspect_unzip(args: &[String], ctx: &EvalCtx<'_>, out: &mut ShellAnalysis) {
             break;
         }
         if a.starts_with('-') && a.len() > 1 {
-            if a[1..].chars().any(|c| matches!(c, 'l' | 't' | 'p' | 'c' | 'Z')) {
+            if a[1..].chars().any(|c| matches!(c, 'l' | 't' | 'v' | 'p' | 'c' | 'Z')) {
                 readonly = true;
             }
             i += 1;
@@ -3525,8 +4291,14 @@ fn inspect_unzip(args: &[String], ctx: &EvalCtx<'_>, out: &mut ShellAnalysis) {
     if readonly {
         return;
     }
-    out.record_dir_prefix(&target_dir, ctx);
+    if target_dir != "." || ctx.policy.is_some() {
+        out.record_dir_prefix(&target_dir, ctx);
+    }
     let Some(arch) = archive else {
+        out.g3_reason = Some(
+            "[G3:ARCHIVE_TRAVERSAL_BLOCKED] Unzip without verifiable archive path is blocked."
+                .to_string(),
+        );
         return;
     };
     let mut resolved = ctx.resolve_fs_path(&arch);
@@ -3536,80 +4308,229 @@ fn inspect_unzip(args: &[String], ctx: &EvalCtx<'_>, out: &mut ShellAnalysis) {
             resolved = with_ext;
         }
     }
-    if let Ok(bytes) = fs::read(&resolved) {
-        inspect_zip_bytes(&bytes, &target_dir, ctx, out);
+    match read_archive_file_bounded(&resolved) {
+        Ok(bytes) => inspect_zip_bytes(&bytes, &target_dir, ctx, out),
+        Err(detail) => {
+            out.g3_reason = Some(format!(
+                "[G3:ARCHIVE_TRAVERSAL_BLOCKED] Zip archive {arch:?} cannot be safely parsed ({detail})."
+            ));
+        }
     }
 }
 
 fn inspect_zip_bytes(bytes: &[u8], target_dir: &str, ctx: &EvalCtx<'_>, out: &mut ShellAnalysis) {
-    let mut members: Vec<String> = Vec::new();
+    let fail = |out: &mut ShellAnalysis, detail: &str| {
+        if out.g3_reason.is_none() {
+            out.g3_reason = Some(format!("[G3:ARCHIVE_TRAVERSAL_BLOCKED] {detail}"));
+        }
+    };
 
-    // 1. Scan End of Central Directory (`PK\x05\x06`) from the end (up to 66 KiB).
+    if bytes.len() < 22 {
+        fail(out, "Truncated or malformed zip archive (missing EOCD).");
+        return;
+    }
+
     let min_eocd = bytes.len().saturating_sub(65_558);
-    let mut cd_parsed = false;
-    if bytes.len() >= 22 {
-        let mut pos = bytes.len() - 22;
-        loop {
-            if &bytes[pos..pos + 4] == b"PK\x05\x06" {
-                let cd_size = u32::from_le_bytes([bytes[pos + 12], bytes[pos + 13], bytes[pos + 14], bytes[pos + 15]]) as usize;
-                let cd_off = u32::from_le_bytes([bytes[pos + 16], bytes[pos + 17], bytes[pos + 18], bytes[pos + 19]]) as usize;
-                if cd_off.saturating_add(cd_size) <= bytes.len() {
-                    let mut p = cd_off;
-                    let end = cd_off + cd_size;
-                    while p + 46 <= end && members.len() < 4096 {
-                        if &bytes[p..p + 4] != b"PK\x01\x02" {
-                            break;
-                        }
-                        let fn_len = u16::from_le_bytes([bytes[p + 28], bytes[p + 29]]) as usize;
-                        let ex_len = u16::from_le_bytes([bytes[p + 30], bytes[p + 31]]) as usize;
-                        let cm_len = u16::from_le_bytes([bytes[p + 32], bytes[p + 33]]) as usize;
-                        if p + 46 + fn_len > end {
-                            break;
-                        }
-                        members.push(String::from_utf8_lossy(&bytes[p + 46..p + 46 + fn_len]).to_string());
-                        p += 46 + fn_len + ex_len + cm_len;
-                    }
-                    cd_parsed = true;
-                }
+    let mut eocd_pos: Option<usize> = None;
+    let mut pos = bytes.len() - 22;
+    loop {
+        if &bytes[pos..pos + 4] == b"PK\x05\x06" {
+            let eocd_comment_len = u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]) as usize;
+            if pos + 22 + eocd_comment_len == bytes.len() {
+                eocd_pos = Some(pos);
                 break;
             }
-            if pos <= min_eocd {
-                break;
-            }
-            pos -= 1;
         }
+        if pos <= min_eocd {
+            break;
+        }
+        pos -= 1;
     }
 
-    // 2. Fallback scan of Local File Headers (`PK\x03\x04`).
-    if !cd_parsed {
-        let mut p = 0usize;
-        while p + 30 <= bytes.len() && members.len() < 4096 {
-            if &bytes[p..p + 4] != b"PK\x03\x04" {
-                break;
-            }
-            let comp_sz = u32::from_le_bytes([bytes[p + 18], bytes[p + 19], bytes[p + 20], bytes[p + 21]]) as usize;
-            let fn_len = u16::from_le_bytes([bytes[p + 26], bytes[p + 27]]) as usize;
-            let ex_len = u16::from_le_bytes([bytes[p + 28], bytes[p + 29]]) as usize;
-            if p + 30 + fn_len > bytes.len() {
-                break;
-            }
-            members.push(String::from_utf8_lossy(&bytes[p + 30..p + 30 + fn_len]).to_string());
-            p = p.saturating_add(30 + fn_len + ex_len + comp_sz);
-        }
+    let Some(epos) = eocd_pos else {
+        fail(out, "Malformed or corrupt zip archive (no valid EOCD record).");
+        return;
+    };
+
+    let disk_entries = u16::from_le_bytes([bytes[epos + 8], bytes[epos + 9]]);
+    let total_entries = u16::from_le_bytes([bytes[epos + 10], bytes[epos + 11]]);
+    let cd_size_u32 = u32::from_le_bytes([
+        bytes[epos + 12],
+        bytes[epos + 13],
+        bytes[epos + 14],
+        bytes[epos + 15],
+    ]);
+    let cd_off_u32 = u32::from_le_bytes([
+        bytes[epos + 16],
+        bytes[epos + 17],
+        bytes[epos + 18],
+        bytes[epos + 19],
+    ]);
+
+    if total_entries == 0xFFFF
+        || cd_size_u32 == 0xFFFF_FFFF
+        || cd_off_u32 == 0xFFFF_FFFF
+        || disk_entries != total_entries
+    {
+        fail(out, "Unsupported Zip64 or multi-disk zip archive blocked fail-closed.");
+        return;
+    }
+    if (total_entries as usize) > MAX_ARCHIVE_MEMBERS {
+        fail(out, "Zip archive exceeds 4096-entry static inspection bound.");
+        return;
     }
 
-    for name in members {
-        if has_zip_slip_traversal(&name) {
-            out.g3_reason = Some(format!(
-                "[G3:ARCHIVE_TRAVERSAL_BLOCKED] Zip archive member {name:?} escapes target directory."
-            ));
+    let cd_size = cd_size_u32 as usize;
+    let cd_off = cd_off_u32 as usize;
+    if cd_off.checked_add(cd_size) != Some(epos) {
+        fail(out, "Corrupt or spoofed zip Central Directory bounds.");
+        return;
+    }
+
+    let mut p = cd_off;
+    let end = epos;
+    let mut parsed_entries = 0usize;
+    let mut symlink_prefixes: Vec<String> = Vec::new();
+
+    while p < end {
+        if end - p < 46 || &bytes[p..p + 4] != b"PK\x01\x02" {
+            fail(out, "Corrupt or truncated zip Central Directory entry.");
             return;
         }
+        if parsed_entries >= MAX_ARCHIVE_MEMBERS {
+            fail(out, "Zip archive exceeds 4096-entry static inspection bound.");
+            return;
+        }
+        let comp_method = u16::from_le_bytes([bytes[p + 10], bytes[p + 11]]);
+        let comp_sz = u32::from_le_bytes([bytes[p + 20], bytes[p + 21], bytes[p + 22], bytes[p + 23]]) as usize;
+        let uncomp_sz = u32::from_le_bytes([bytes[p + 24], bytes[p + 25], bytes[p + 26], bytes[p + 27]]) as usize;
+        let fn_len = u16::from_le_bytes([bytes[p + 28], bytes[p + 29]]) as usize;
+        let ex_len = u16::from_le_bytes([bytes[p + 30], bytes[p + 31]]) as usize;
+        let cm_len = u16::from_le_bytes([bytes[p + 32], bytes[p + 33]]) as usize;
+        let ext_attr = u32::from_le_bytes([bytes[p + 38], bytes[p + 39], bytes[p + 40], bytes[p + 41]]);
+        let lh_off = u32::from_le_bytes([bytes[p + 42], bytes[p + 43], bytes[p + 44], bytes[p + 45]]) as usize;
+
+        let Some(next_p) = p
+            .checked_add(46)
+            .and_then(|v| v.checked_add(fn_len))
+            .and_then(|v| v.checked_add(ex_len))
+            .and_then(|v| v.checked_add(cm_len))
+        else {
+            fail(out, "Zip Central Directory entry length overflow.");
+            return;
+        };
+        if next_p > end {
+            fail(out, "Truncated zip Central Directory filename or extra field.");
+            return;
+        }
+        let cd_name_bytes = &bytes[p + 46..p + 46 + fn_len];
+
+        // Cross-verify corresponding Local File Header (`PK\x03\x04`)
+        let Some(lfh_fixed_end) = lh_off.checked_add(30) else {
+            fail(out, "Zip Local File Header offset overflow.");
+            return;
+        };
+        if lfh_fixed_end > cd_off || &bytes[lh_off..lh_off + 4] != b"PK\x03\x04" {
+            fail(out, "Corrupt or missing zip Local File Header.");
+            return;
+        }
+        let lfh_fn_len = u16::from_le_bytes([bytes[lh_off + 26], bytes[lh_off + 27]]) as usize;
+        let lfh_ex_len = u16::from_le_bytes([bytes[lh_off + 28], bytes[lh_off + 29]]) as usize;
+        let Some(lfh_data_start) = lfh_fixed_end
+            .checked_add(lfh_fn_len)
+            .and_then(|v| v.checked_add(lfh_ex_len))
+        else {
+            fail(out, "Zip Local File Header variable length overflow.");
+            return;
+        };
+        if lfh_data_start > cd_off {
+            fail(out, "Truncated zip Local File Header.");
+            return;
+        }
+        let lfh_name_bytes = &bytes[lfh_fixed_end..lfh_fixed_end + lfh_fn_len];
+        if cd_name_bytes != lfh_name_bytes {
+            fail(
+                out,
+                "Zip Central Directory and Local File Header filename mismatch.",
+            );
+            return;
+        }
+
+        let name = String::from_utf8_lossy(cd_name_bytes).to_string();
+        if name.is_empty() || has_zip_slip_traversal(&name) {
+            fail(
+                out,
+                &format!("Zip archive member {name:?} escapes target directory."),
+            );
+            return;
+        }
+        let norm_name = normalize_archive_rel(&name);
+        if !norm_name.is_empty() && traverses_symlink_prefix(&norm_name, &symlink_prefixes) {
+            fail(
+                out,
+                &format!("Zip archive member {name:?} traverses previously extracted symlink."),
+            );
+            return;
+        }
+
+        // Inspect Unix symlink entries (`S_IFLNK` = 0o120000 in upper 16 bits of external_attr)
+        let unix_ftype = (ext_attr >> 16) & 0o170000;
+        if unix_ftype == 0o120000 {
+            if comp_method != 0 || comp_sz != uncomp_sz || comp_sz == 0 || comp_sz > 4096 {
+                fail(
+                    out,
+                    &format!("Compressed or unverified zip symlink {name:?} is blocked."),
+                );
+                return;
+            }
+            let Some(data_end) = lfh_data_start.checked_add(comp_sz) else {
+                fail(out, "Zip symlink payload offset overflow.");
+                return;
+            };
+            if data_end > cd_off {
+                fail(out, "Truncated zip symlink payload.");
+                return;
+            }
+            let link_target = String::from_utf8_lossy(&bytes[lfh_data_start..data_end]).to_string();
+            let Some(resolved_rel) = resolve_archive_symlink(&name, &link_target) else {
+                fail(
+                    out,
+                    &format!("Zip archive symlink {name:?} -> {link_target:?} escapes target directory."),
+                );
+                return;
+            };
+            if !resolved_rel.is_empty() {
+                if traverses_symlink_prefix(&resolved_rel, &symlink_prefixes) {
+                    fail(
+                        out,
+                        &format!("Zip archive symlink chain {name:?} -> {link_target:?} is blocked."),
+                    );
+                    return;
+                }
+                let joined_sym = if target_dir == "." {
+                    resolved_rel
+                } else {
+                    format!("{}/{resolved_rel}", target_dir.trim_end_matches('/'))
+                };
+                out.record_write_target(&joined_sym, ctx);
+            }
+            if !norm_name.is_empty() {
+                symlink_prefixes.push(norm_name);
+            }
+        }
+
         let joined = if target_dir == "." {
             name
         } else {
             format!("{}/{name}", target_dir.trim_end_matches('/'))
         };
         out.record_write_target(&joined, ctx);
+
+        parsed_entries += 1;
+        p = next_p;
+    }
+
+    if parsed_entries != (total_entries as usize) || p != end {
+        fail(out, "Zip Central Directory entry count mismatch.");
     }
 }

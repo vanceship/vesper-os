@@ -8,7 +8,7 @@
 
 ```sh
 uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.11
-# 1. 零写入查看启动上下文税，并实跑 2 项真实拦截与日志折叠演练：
+# 1. 检查 Python shim 的配置和状态：
 vesper up
 # 2. 打开 127.0.0.1 五锁只读驾驶舱（或离线导出 0600 单文件 HTML 快照）：
 vesper ui
@@ -129,6 +129,13 @@ VesperOS 全部安全锁以纯标准库代码落实，并明确标出覆盖范�
 ## 零依赖安装（uv / pipx / 源码直跑）
 
 构建（`requires = []`）与运行（`dependencies = []`）均为 100% 标准库，wheel 隔离安装在 `vesper_os/` 命名空间内（`vesper doctor` 扫描包内 `59` 个核心文件，不包含 `contrib/`、`crates/` 与 `conformance/`）。
+
+Python wheel 自带标准库版 `vesper card` 和 `vesper gain`，其中 `vesper up` 用于 Python shim 的安装配置与状态检查。7 天会话审计和现场演练用 Rust 二进制运行：
+
+```sh
+cargo build --release --offline
+target/release/vesper up --sessions-dir /path/to/sessions --days 7 --json
+```
 
 ```sh
 # 方式 A：使用 uv 安装锁定版本 v0.0.11

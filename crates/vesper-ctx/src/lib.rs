@@ -644,11 +644,15 @@ pub fn compute_workspace_fingerprint(cwd: &Path, state_dir: Option<&Path>) -> St
 fn append_stat_line(buf: &mut Vec<u8>, label: &str, st: &fs::Metadata) {
     #[cfg(unix)]
     let line = format!(
-        "{}|{}|{}|{}|{}\n",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
         label,
         st.mode(),
         st.len(),
+        st.mtime(),
         st.mtime_nsec(),
+        st.ctime(),
+        st.ctime_nsec(),
+        st.dev(),
         st.ino()
     );
     #[cfg(not(unix))]
@@ -716,7 +720,15 @@ fn kv_secret_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|AUTH)[A-Z0-9_]*)\s*([=:])\s*([^\s'&;|]+|'[^']*')",
+            r#"(?ix)
+                (
+                    \b[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|AUTH)[A-Z0-9_]*
+                        \s*[=:]\s*
+                  | --(?:token|api-key|password|secret)(?:\s*=\s*|\s+)
+                  | \bbearer\s+
+                )
+                ("(?:[^"\\]|\\.)*(?:"|$)|'[^']*(?:'|$)|[^\s'"&;|]+)
+            "#,
         )
         .expect("valid kv secret regex")
     })
@@ -726,7 +738,7 @@ fn kv_secret_regex() -> &'static Regex {
 pub fn redact_secrets_in_text(input: &str) -> String {
     let stage1 = secret_scrub_regex().replace_all(input, "<REDACTED_SECRET>");
     kv_secret_regex()
-        .replace_all(&stage1, "$1$2<REDACTED>")
+        .replace_all(&stage1, "${1}<REDACTED>")
         .into_owned()
 }
 

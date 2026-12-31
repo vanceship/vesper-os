@@ -712,7 +712,7 @@ impl StateDb {
 
         let hazards_db: i64 = self.conn.query_row(
             "SELECT
-                (SELECT COUNT(*) FROM events_index WHERE kind LIKE 'guard.%') +
+                (SELECT COUNT(*) FROM events_index WHERE kind LIKE 'guard.%' AND kind <> 'guard.allow') +
                 (SELECT COUNT(*) FROM hook_metrics WHERE decision IN ('deny', 'ask', 'block'))",
             [],
             |r| r.get(0),

@@ -106,10 +106,25 @@ jobs:
         run: |
           VENV_DIR="$RUNNER_TEMP/vesper_pkg_venv"
           python -m venv "$VENV_DIR"
-          "$VENV_DIR/bin/python" -m pip install --no-index --no-build-isolation --no-deps --no-compile .
+          "$VENV_DIR/bin/python" -m pip install --no-index --no-cache-dir --no-build-isolation --no-deps --no-compile .
           REPO_DIR="$PWD"
           cd "$RUNNER_TEMP"
+          test "$("$VENV_DIR/bin/vesper" --version)" = "vesper 0.0.11"
           "$VENV_DIR/bin/vesper" doctor --json > "$RUNNER_TEMP/pkg_doctor.json"
+          VESPER_RUST_BIN=disabled VESPER_STATE_DIR="$VENV_DIR/empty-state" \
+            "$VENV_DIR/bin/vesper" gain --json > "$VENV_DIR/gain.json"
+          VESPER_RUST_BIN=disabled VESPER_STATE_DIR="$VENV_DIR/empty-state" \
+            "$VENV_DIR/bin/vesper" card --svg "$VENV_DIR/card.svg" > /dev/null
+          "$VENV_DIR/bin/python" -B - "$VENV_DIR" << 'PYEOF'
+          import json, pathlib, stat, sys, xml.etree.ElementTree as ET
+          root = pathlib.Path(sys.argv[1])
+          gain = json.loads((root / "gain.json").read_text(encoding="utf-8"))
+          assert gain["has_events"] is False and set(gain["savings"].values()) == {0}, gain
+          card = root / "card.svg"
+          svg = card.read_bytes()
+          assert stat.S_IMODE(card.stat().st_mode) == 0o600 and svg.isascii()
+          assert ET.fromstring(svg).tag == "{http://www.w3.org/2000/svg}svg"
+          PYEOF
           "$VENV_DIR/bin/python" -B - << 'PYEOF'
           import json, os
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_doctor.json"), encoding="utf-8"))

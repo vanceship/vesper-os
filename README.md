@@ -8,7 +8,7 @@
 
 ```sh
 uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.11
-# 1. Inspect startup context tax and verify live safety + log-folding drills (zero workspace writes):
+# 1. Inspect Python shim setup and status:
 vesper up
 # 2. Open the 127.0.0.1 5-lock read-only cockpit (or export an offline 0600 HTML snapshot):
 vesper ui
@@ -131,6 +131,13 @@ Strictly built on **macOS / Linux + Git + Python 3.9+ stdlib** (`requires = []`,
 ## Zero-Dependency Install (uv / pipx / Source)
 
 Both build (`requires = []`) and runtime (`dependencies = []`) use only Python stdlib. The wheel installs into an isolated `vesper_os/` namespace so `vesper doctor` scans only packaged core files (`59` files, excluding `contrib/`, `crates/`, and `conformance/`).
+
+The Python wheel includes `vesper card` and `vesper gain` with the stdlib fallback. Its `vesper up` command handles Python shim setup and status. The 7-day transcript audit with live drills uses the Rust binary:
+
+```sh
+cargo build --release --offline
+target/release/vesper up --sessions-dir /path/to/sessions --days 7 --json
+```
 
 ```sh
 # Option A: Install pinned v0.0.11 release from GitHub with uv

@@ -19,8 +19,8 @@ use vesper_core::policy::{
 };
 use vesper_ctx::{
     check_shim_wrap_passthrough, chunk_output_for_fts, compute_error_signature,
-    compute_workspace_fingerprint, is_already_sliced_command, redact_secrets_in_text,
-    skeletonize_output, PassthroughContext, SkeletonConfig, AGENT_ENV_MARKERS,
+    compute_workspace_fingerprint, has_machine_output_flag, is_already_sliced_command, redact_secrets_in_text,
+    skeletonize_output, PassthroughContext, PassthroughReason, SkeletonConfig, AGENT_ENV_MARKERS,
     RETRY_BLOCK_EXIT_CODE,
 };
 use vesper_guard::{evaluate_hook_bytes_safe, HostProtocol};
@@ -396,6 +396,12 @@ fn run_exec_command(mut argv: Vec<String>, force_fold: bool, allow_retry: bool) 
             return run_direct_child(&program, &rest_vec, Some(reason.as_oracle_str()));
         }
     }
+    if stdout_isatty {
+        return run_direct_child(&program, &rest_vec, Some("interactive_tty"));
+    }
+    if has_machine_output_flag(&rest_vec) {
+        return run_direct_child(&program, &rest_vec, Some("machine_output_flag"));
+    }
     let already_sliced = is_already_sliced_command(&argv);
 
     let state_root = resolve_state_root();
@@ -479,7 +485,7 @@ fn run_exec_command(mut argv: Vec<String>, force_fold: bool, allow_retry: bool) 
 
     let context = PassthroughContext {
         args: &rest_vec,
-        stdout_isatty: if force_fold { false } else { stdout_isatty },
+        stdout_isatty,
         vesper_passthrough_env,
         raw_output: &combined,
     };
@@ -488,7 +494,7 @@ fn run_exec_command(mut argv: Vec<String>, force_fold: bool, allow_retry: bool) 
         ..SkeletonConfig::default()
     };
     let page_id = sha256_hex(&combined);
-    let skel = if already_sliced {
+    let skel = if already_sliced && !combined.contains(&0) {
         vesper_ctx::SkeletonResult {
             folded: false,
             passthrough_reason: Some(vesper_ctx::PassthroughReason::AlreadySliced),
@@ -535,7 +541,7 @@ fn run_exec_command(mut argv: Vec<String>, force_fold: bool, allow_retry: bool) 
 
     // Post-execution Retry Circuit Breaker state transition (`PG-017..020`).
     if let Some(db) = &db_opt {
-        if exit_code == 0 {
+        if exit_code == 0 || skel.passthrough_reason == Some(PassthroughReason::BinaryNul) {
             let _ = db.clear_retry_entry(&cmd_hash);
         } else {
             let err_sig = compute_error_signature(exit_code, &String::from_utf8_lossy(&combined));
