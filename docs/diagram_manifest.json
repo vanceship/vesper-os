@@ -1,27 +1,27 @@
 {
-  "version": "0.0.12",
+  "version": "0.0.13",
   "positioning": "Layer 2.5 Bidirectional Chokepoint Customs",
   "diagrams": {
     "docs/architecture-16x9.png": {
-      "sha256": "00845d6b9c6894ff0a9967b57fafea0e45732a0e2439c29b6690c325af2118b8",
+      "sha256": "0da6179501b5599d283ee40216836f62d2eba59b9735013b1fb53ff49099b0bd",
       "width": 2400,
       "height": 1350,
       "locale": "en"
     },
     "docs/architecture-3x4.png": {
-      "sha256": "b49eb1c75b90ca2386f0cdc9996a14f9bccf89e53420875159d3c1208e4cb0cd",
+      "sha256": "d373ad1ec256892a8a7bff58a25ed4a3ead5c3c346afcfdffa09f0c32c730d46",
       "width": 1620,
       "height": 2160,
       "locale": "en"
     },
     "docs/architecture-16x9.zh-CN.png": {
-      "sha256": "7d1a861fd71c8044e21fe66a9899deb2b75ca01110d6df3e5c99d336aba3508c",
+      "sha256": "4ac95069a20f8c59a9a83355dff768c5f5f640bfcbfb107e2660175bbd5f53e0",
       "width": 2400,
       "height": 1350,
       "locale": "zh-CN"
     },
     "docs/architecture-3x4.zh-CN.png": {
-      "sha256": "a90e5b804b3166abdadd50e85a49643185c75177b7e7216436899a97d862a962",
+      "sha256": "b6f047f49e59ca944ced1880e973b3093d16847e344cf0b83edce69f5f423073",
       "width": 1620,
       "height": 2160,
       "locale": "zh-CN"

@@ -2,12 +2,12 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v0.0.12` · `Layer 2.5 Bidirectional Chokepoint Customs` · `100% Python Stdlib + Zero-Network Rust Workspace` · `Zero Python Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License (Python)` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
+`v0.0.13` · `Layer 2.5 Bidirectional Chokepoint Customs` · `100% Python Stdlib + Zero-Network Rust Workspace` · `Zero Python Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License (Python)` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
 
-> VesperOS v0.0.12 is **Layer 2.5 — the local bidirectional chokepoint customs** sitting between **Layer 2 (autonomous coding agent hosts: Claude Code, Codex, Cursor, Antigravity, or any generic JSON hook/CLI client)** and **Layer 3 (local OS processes, filesystem, and the model context window)**. It combines deterministic `<= 19.0 ms` Python safety guardrails with a zero-network Rust `0.0.12` single binary (`<= 2.5 ms` G1-G8 zero-mangling outbound hook, SHA-256 CAS + Dual-FTS5 lossless return pager with 3-strike retry circuit breaker, `< 5 s` 7-day transcript waste & near-miss audit `vesper up`, and cache-honest `vesper card`/`gain` SVG badge), lossless context slimming, a Poteto self-evolution loop, an anti-recursion multi-model CLI council, and a `127.0.0.1` 5-lock read-only cockpit.
+> VesperOS v0.0.13 is **Layer 2.5 — the local bidirectional chokepoint customs** sitting between **Layer 2 (autonomous coding agent hosts: Claude Code, Codex, Cursor, Antigravity, or any generic JSON hook/CLI client)** and **Layer 3 (local OS processes, filesystem, and the model context window)**. It combines deterministic `<= 19.0 ms` Python safety guardrails with a zero-network Rust `0.0.13` single binary (`<= 2.5 ms` G1-G8 zero-mangling outbound hook across Claude Code and Cursor camelCase hooks, SHA-256 CAS + Dual-FTS5 lossless return pager with 3-strike retry circuit breaker, `< 5 s` 7-day transcript waste & near-miss audit `vesper up`, and cache-honest `vesper card`/`gain` SVG badge), a zero-config `38`-lock Mechanical Displacement Receipt (`vesper rules`), lossless context slimming, a Poteto self-evolution loop, an anti-recursion multi-model CLI council, and a `127.0.0.1` 5-lock read-only cockpit.
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.12
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.13
 # 1. Run 5s Python context check + 2 live safety & log-folding drills (add --activate to arm shims):
 vesper up
 # 2. Open the 127.0.0.1 5-lock read-only cockpit (or export an offline 0600 HTML snapshot):
@@ -38,7 +38,7 @@ vesper council review --diff patch.diff --author-vendor anthropic --require-hete
 
 ---
 
-## 7 Core Porcelain Workflows (`v0.0.12`)
+## 7 Core Porcelain Workflows (`v0.0.13`)
 
 Running bare `vesper` prints a 12-line zero-write status card showing detected local CLIs, static startup rule bytes, and guardrail activation state. `vesper --help` organizes the CLI into 7 workflows (`vesper --help-all` prints all 70+ plumbing commands):
 
@@ -56,7 +56,7 @@ Running bare `vesper` prints a 12-line zero-write status card showing detected l
 
 ## 5-Step Poteto Self-Evolution Loop
 
-Instead of accumulating unverified prompt rules across months of sessions, VesperOS v0.0.12 runs an auditable 5-step engineering loop:
+Instead of accumulating unverified prompt rules across months of sessions, VesperOS v0.0.13 runs an auditable 5-step engineering loop:
 
 1. **Ruminate (`vesper evolve ruminate`)**: Scans local session JSONL transcripts read-only, pairs assistant outputs with user corrections, redacts secrets and `/Users/<name>` paths, and promotes only friction signatures seen across `>= 2` distinct sessions. Never modifies user rule files.
 2. **Principles & Goals Gate (`vesper evolve init` / `vesper evolve principles`)**: Enforces binary trade-off phrasing (`A over B`) in `PRINCIPLES.md`, 4-element anti-gaming fields (`Baseline`, `Target`, `Metric`, `Guardrail`, rejecting `TBD`/`TODO`/`N/A`) in `GOALS.md`, and hard `<= 100` line / `<= 6000 B` caps on both files.
@@ -123,18 +123,18 @@ Strictly built on **macOS / Linux + Git + Python 3.9+ stdlib** (`requires = []`,
 | Layer | Directory | Contents |
 | :--- | :--- | :--- |
 | **Guardrails & Arbitration** | `03_guards/` | `redline_guard` (`_redline_ast`, `_redline_crypto`, `_redline_g3`, `_redline_g8`, `_redline_policy`, `_redline_prompt_budget`, `_redline_write_targets`), `activation_manager`, `hardening_manager`, `shim_generator`, `heal_arbiter`, `undo_journal` (10-min snapshots + 30-day same-volume tombstones), `escalation_triage`, `evolution_guard`, `privacy_lint`, `doc_parity_lint`, `fast_verify` |
-| **Kernel & Contracts** | `01_contracts/`, `02_kernel/` | 10 JSON Schemas, `_cli_handlers`, `ledger_spine` (`up`/`down` + `ledger.jsonl`), `output_pager` (`exec`/`page`/retry breaker/skill & rule slimmers), `adapters`, `constitution_compiler`, `fast_scan_cache` |
+| **Kernel & Contracts** | `01_contracts/`, `02_kernel/` | 11 JSON schemas & runtime lock contracts (`builtin_mechanical_catalog.json`), `_cli_handlers`, `ledger_spine` (`up`/`down` + `ledger.jsonl`), `output_pager` (`exec`/`page`/retry breaker/skill & rule slimmers), `adapters`, `constitution_compiler`, `fast_scan_cache` |
 | **Context X-Ray & Slimmer** | `07_context/` | Zero-write 3-ledger `context_xray` (disk static, optional session telemetry, recoverable preview + SVG card) and SHA-256 conserved `memory_slimmer` |
 | **Self-Evolution & Council** | `08_evolve/` | `poteto_loop` (`ruminate`, `ablate`, `principles`, `init`) and zero-key anti-recursion `model_council` (`models`, `ask`, `review`) |
 | **Cockpit** | `04_cockpit/` | `cockpit_server` (127.0.0.1 5-lock read-only UI & `--export-html`) |
-| **Rule Source & Engines** | `00_constitution/`, `05_engines/`, `06_playbooks/` | `redlines.json`; prompt-to-code `rule_crystallizer`, `_rule_lexicon`, `mutation_tester`; `prompt_to_code_extraction.md` |
-| **Rust Workspace & Conformance** | `crates/`, `conformance/`, `contrib/labs/` | Zero-network Rust `0.0.12` Cargo workspace (`vesper-core`, `vesper-guard`, `vesper-ctx`, `vesper-hud`, `vesper` + `deny.toml`); 5 black-box JSON suites (`153/153` conformance vectors: `68` `hook_guard` with optional strict Rust hook comparison, `22` `pager_exec` with `--rust-pager` verification, `32` `policy_ir`, `17` `cockpit_http`, and `14` `ablate_scoring`); archived early prototypes (`contrib/labs/`) |
+| **Rule Source & Engines** | `00_constitution/`, `05_engines/`, `06_playbooks/` | `redlines.json`; prompt-to-code `rule_receipt`, `rule_crystallizer`, `_rule_lexicon`, `mutation_tester`; `prompt_to_code_extraction.md` |
+| **Rust Workspace & Conformance** | `crates/`, `conformance/`, `contrib/labs/` | Zero-network Rust `0.0.13` Cargo workspace (`vesper-core`, `vesper-guard`, `vesper-ctx`, `vesper-hud`, `vesper` + `deny.toml`); 5 black-box JSON suites (`153/153` conformance vectors: `68` `hook_guard` with optional strict Rust hook comparison, `22` `pager_exec` with `--rust-pager` verification, `32` `policy_ir`, `17` `cockpit_http`, and `14` `ablate_scoring`); archived early prototypes (`contrib/labs/`) |
 
 ---
 
 ## Zero-Dependency Install (uv / pipx / Source)
 
-Both build (`requires = []`) and runtime (`dependencies = []`) use only Python stdlib. The wheel installs into an isolated `vesper_os/` namespace so `vesper doctor` scans only packaged core files (`59` files, excluding `contrib/`, `crates/`, and `conformance/`).
+Both build (`requires = []`) and runtime (`dependencies = []`) use only Python stdlib. The wheel installs into an isolated `vesper_os/` namespace so `vesper doctor` scans only packaged core files (`61` files, excluding `contrib/`, `crates/`, and `conformance/`).
 
 - **Python Wheel (`uv tool install` / `pipx` / `pip`)**: Ships the 100% Python stdlib runtime (`<= 19.0 ms` `-B -S` guard, `vesper up` 2-drill onboarding and 13-command shim setup, `vesper ui`, `vesper xray`/`slim`, `vesper evolve`/`council`, `vesper rules`, plus pure-stdlib fallbacks for `vesper card`/`gain` and SQLite FTS5 `vesper search`).
 - **Offline Rust Binary (`cargo build --release --offline` -> `target/release/vesper`)**: Adds the `<= 2.5 ms` native Rust G1-G8 zero-mangling hook (`target/release/vesper hook <host>`), SHA-256 CAS + Dual-FTS5 indexing `exec`/`page` and `< 2.0 ms` `search`, and the `< 5 s` 7-day transcript waste & near-miss audit:
@@ -145,8 +145,8 @@ target/release/vesper up --sessions-dir /path/to/sessions --days 7 --json
 ```
 
 ```sh
-# Option A: Install pinned v0.0.12 release from GitHub with uv
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.12
+# Option A: Install pinned v0.0.13 release from GitHub with uv
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.13
 
 # Option B: Clone locally and install offline
 git clone https://github.com/vanceship/vesper-os.git
@@ -217,7 +217,9 @@ vesper council models --json
 vesper council ask --models claude,codex --prompt "Check edge cases" --json
 vesper council review --diff patch.diff --author-vendor anthropic --require-heterogeneous --json
 
-# 5. Guardrails, prompt-to-code rules, hardening, 4-gate arbitration, and rollback
+# 5. Guardrails, mechanical displacement receipt, prompt-to-code rules, hardening, and rollback
+vesper rules && vesper rules scan --diff
+vesper rules --svg /tmp/vesper_rules.svg
 vesper rules scan AGENTS.md --repo . --json
 vesper rules apply --spec specs/no_env.json --no-source --repo . --ledger .vesper/rule_ledger.json --json
 vesper rules promote --ledger .vesper/rule_ledger.json --rule-id RULE-FORBID-PATH-001 --gate-receipt /tmp/r.json --json
@@ -230,7 +232,7 @@ vesper undo snapshot --target /path/to/draft.md --json
 
 ## Local Verification, CI & Contributing
 
-GitHub Actions tests Python `3.9` on `ubuntu-24.04` and Python `3.11` and `3.12` on `ubuntu-latest`, covering the core and archived lab unit suites, `privacy_lint`, `doc_parity_lint`, `vesper doctor`, offline zero-dependency wheel install (`59` files), pure-English doc and CLI lint, and Linux `systemd` unit generation. See [the CI workflow](.github/workflows/ci.yml).
+GitHub Actions tests Python `3.9` on `ubuntu-24.04` and Python `3.11` and `3.12` on `ubuntu-latest`, covering the core and archived lab unit suites, `privacy_lint`, `doc_parity_lint`, `vesper doctor`, offline zero-dependency wheel install (`61` files), pure-English doc and CLI lint, and Linux `systemd` unit generation. See [the CI workflow](.github/workflows/ci.yml).
 
 ```sh
 # 1. Multi-core tiered verification runner (< 5s Tier 0 static/docs, Tier 1 dev/QA, Tier 2 dual-Python + cold wheel)

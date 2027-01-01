@@ -167,7 +167,7 @@ class TestV18ActivationAndPolicy(unittest.TestCase):
         self.assertTrue(res1["ok"])
         self.assertTrue(res1["probe_ok"])
         self.assertTrue(res1["live_probe"]["ok"])
-        self.assertEqual(res1["version"], "0.0.12")
+        self.assertEqual(res1["version"], "0.0.13")
         self.assertEqual(stat.S_IMODE(os.lstat(self.state_file).st_mode), 0o600)
         self.assertIn("export PATH=", res1["env_export"])
         self.assertIn("VESPER_PROTECTED_PATHS_FILE", res1["env_export"])

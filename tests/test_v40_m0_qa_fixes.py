@@ -173,8 +173,8 @@ class TestV40M0QaFixes(unittest.TestCase):
             txt = (REPO_ROOT / wf_rel).read_text(encoding="utf-8")
             self.assertIn("--no-index", txt, msg=wf_rel)
             self.assertIn("discover -s contrib/labs/tests", txt, msg=wf_rel)
-            self.assertIn('d["version"] == "0.0.12"', txt, msg=wf_rel)
-            self.assertRegex(txt, r"scanned\s*==\s*59", msg=wf_rel)
+            self.assertIn('d["version"] == "0.0.13"', txt, msg=wf_rel)
+            self.assertRegex(txt, r"scanned\s*==\s*61", msg=wf_rel)
 
     def test_15_honest_m0_release_and_manifest_claims(self) -> None:
         for manifest_rel in ("Cargo.toml", "crates/vesper/Cargo.toml"):

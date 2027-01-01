@@ -3667,9 +3667,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hash.add_argument("--line-end", type=int, required=True, help="1-based inclusive end line.")
     p_hash.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output.")
 
-    p_scan = sub.add_parser("scan", help="Scan a Markdown prompt file and classify mechanical vs judgment clauses.")
-    p_scan.add_argument("prompt_file", type=Path, help="Target Markdown prompt file to scan.")
+    p_scan = sub.add_parser("scan", help="Run 3-bucket workspace/host prose audit, or scan an explicit Markdown prompt file.")
+    p_scan.add_argument("prompt_file", nargs="?", type=Path, default=None, help="Optional Markdown prompt file to scan.")
     p_scan.add_argument("--repo", type=Path, default=None, help="Optional repository root for relative paths.")
+    p_scan.add_argument("--diff", action="store_true", default=False, help="Show read-only '-' removable preview lines.")
+    p_scan.add_argument("--workspace-only", action="store_true", default=False, help="Scan workspace rule files only.")
     p_scan.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output.")
 
     p_comp = sub.add_parser("compile", help="Compile a declarative mechanical rule_spec JSON into stdlib validator and unittest suite.")
@@ -3693,10 +3695,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mut.add_argument("--repo", type=Path, default=Path("."), help="Target repository directory.")
     p_mut.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output.")
 
-    p_rep = sub.add_parser("report", help="Quantify prompt shrinkage and heuristic token savings from rule_ledger.json.")
-    p_rep.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
+    p_rep = sub.add_parser("report", help="Print dual-ledger displacement receipt, or quantify shrinkage from --ledger.")
+    p_rep.add_argument("--ledger", type=Path, default=None, help="Optional path to rule_ledger.json.")
     p_rep.add_argument("--baseline-bytes", type=int, default=None, help="Optional pre-shrink prompt byte total.")
     p_rep.add_argument("--repo", type=Path, default=Path("."), help="Target repository directory.")
+    p_rep.add_argument("--workspace-only", action="store_true", default=False, help="Scan workspace rule files only.")
     p_rep.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output.")
 
     p_init = sub.add_parser("init-spec", help="Generate a starter declarative rule_spec JSON template.")
@@ -3783,6 +3786,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if res["ok"] else 1
 
     if args.action == "scan":
+        if args.prompt_file is None:
+            rr_spec = importlib.util.spec_from_file_location("vesper_rule_receipt", str(Path(__file__).resolve().parent / "rule_receipt.py"))
+            rr_mod = importlib.util.module_from_spec(rr_spec)  # type: ignore[arg-type]
+            rr_spec.loader.exec_module(rr_mod)  # type: ignore[union-attr]
+            res = rr_mod.build_rules_receipt(args.repo or Path("."), workspace_only=args.workspace_only)
+            print(json.dumps(res, ensure_ascii=False, indent=2) if args.as_json else rr_mod.format_rules_ascii(res, show_diff=args.diff))
+            return 0
         res = scan_prompt_rules(args.prompt_file, args.repo)
         if args.as_json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -3913,6 +3923,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if res["ok"] else 1
 
     if args.action == "report":
+        if args.ledger is None:
+            rr_spec = importlib.util.spec_from_file_location("vesper_rule_receipt", str(Path(__file__).resolve().parent / "rule_receipt.py"))
+            rr_mod = importlib.util.module_from_spec(rr_spec)  # type: ignore[arg-type]
+            rr_spec.loader.exec_module(rr_mod)  # type: ignore[union-attr]
+            res = rr_mod.build_rules_receipt(args.repo or Path("."), workspace_only=args.workspace_only)
+            print(json.dumps(res, ensure_ascii=False, indent=2) if args.as_json else rr_mod.format_rules_ascii(res))
+            return 0
         res = report_ledger_savings(args.ledger, args.repo, baseline_bytes=args.baseline_bytes)
         if args.as_json:
             print(json.dumps(res, ensure_ascii=False, indent=2))

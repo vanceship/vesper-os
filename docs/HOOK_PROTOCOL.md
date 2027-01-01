@@ -1,6 +1,6 @@
-# VesperOS Client-Neutral Hook Protocol (`--protocol generic`, `v0.0.12`)
+# VesperOS Client-Neutral Hook Protocol (`--protocol generic`, `v0.0.13`)
 
-VesperOS `03_guards/redline_guard.py` (`<= 19.0 ms` Python stdlib) and the `v0.0.12` native Rust hook binary (`target/release/vesper hook <host>`, `<= 2.5 ms` cold start, `68/68` strict conformance parity) are host-agnostic. In addition to native **Claude Code** (`--protocol claude-code` / `vesper hook claude`), **Codex** (`vesper hook codex`), **Cursor** (`vesper hook cursor`), and **Antigravity** (`--protocol antigravity` / `vesper hook antigravity`) adapters, `v0.0.3+` ships a documented, client-neutral JSON stdin/stdout protocol (`--protocol generic` / `vesper hook generic`, `schema_version: "1.0"`) backed by [`01_contracts/hook_protocol.schema.json`](../01_contracts/hook_protocol.schema.json).
+VesperOS `03_guards/redline_guard.py` (`<= 19.0 ms` Python stdlib) and the `v0.0.13` native Rust hook binary (`target/release/vesper hook <host>`, `<= 2.5 ms` cold start, `68/68` strict conformance parity) are host-agnostic. In addition to native **Claude Code** (`--protocol claude-code` / `vesper hook claude`), **Codex** (`vesper hook codex`), **Cursor** (`vesper hook cursor`, plus seamless cross-host camelCase compatibility when Cursor loads `~/.claude/settings.json`), and **Antigravity** (`--protocol antigravity` / `vesper hook antigravity`) adapters, `v0.0.3+` ships a documented, client-neutral JSON stdin/stdout protocol (`--protocol generic` / `vesper hook generic`, `schema_version: "1.0"`) backed by [`01_contracts/hook_protocol.schema.json`](../01_contracts/hook_protocol.schema.json).
 
 Any coding agent, IDE extension, or custom orchestrator (Cursor, Codex CLI, Windsurf, OpenHands, or bespoke local runners) can integrate all G1-G8 red-line guardrails by piping one JSON object to stdin and reading one JSON object from stdout.
 
@@ -232,7 +232,7 @@ vesper install-hooks --client generic --dry-run
 printf '%s\n' '{"protocol":"generic","event":"PreToolUse","tool":"shell","tool_input":{"command":"git status"}}' \
   | PYTHONDONTWRITEBYTECODE=1 python3 -B -S 03_guards/redline_guard.py --protocol generic --mode unattended
 
-# Or evaluate with the offline v0.0.12 native Rust hook binary (<= 2.5 ms, 68/68 strict parity, zero command mangling)
+# Or evaluate with the offline v0.0.13 native Rust hook binary (<= 2.5 ms, 68/68 strict parity, zero command mangling)
 printf '%s\n' '{"protocol":"generic","event":"PreToolUse","tool":"shell","tool_input":{"command":"git status"}}' \
   | target/release/vesper hook generic
 ```

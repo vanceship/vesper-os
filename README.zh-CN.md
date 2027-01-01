@@ -2,12 +2,12 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v0.0.12` · `第 2.5 层本地双向咽喉海关` · `100% Python 标准库 + 零网络 Rust 工作区` · `Python 运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可（Python）` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
+`v0.0.13` · `第 2.5 层本地双向咽喉海关` · `100% Python 标准库 + 零网络 Rust 工作区` · `Python 运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可（Python）` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
 
-> VesperOS v0.0.12 定位于 **第 2.5 层本地双向咽喉海关（Layer 2.5 Bidirectional Chokepoint Customs）**，卡在 **第 2 层（自主编程智能体宿主：Claude Code、Codex、Cursor、Antigravity 或任意通用 JSON 钩子/CLI 客户端）** 与 **第 3 层（本机操作系统进程、文件系统与模型上下文窗口）** 之间。采用 Python 3.9+ 标准库实现 `<= 19.0 ms` 确定性物理护栏，并配套零网络 Rust `0.0.12` 单二进制（`<= 2.5 ms` G1-G8 零篡改去程海关钩子、SHA-256 CAS + 双 FTS5 无损回程分页检索与三次连败熔断、`< 5 s` 7 天真实浪费与险情审计 `vesper up`，以及缓存诚实抵扣的 `vesper card`/`gain` 战术勋章 SVG），整合无损上下文瘦身、Poteto 自进化闭环、零密钥防递归多模型会诊与 `127.0.0.1` 五锁只读驾驶舱。
+> VesperOS v0.0.13 定位于 **第 2.5 层本地双向咽喉海关（Layer 2.5 Bidirectional Chokepoint Customs）**，卡在 **第 2 层（自主编程智能体宿主：Claude Code、Codex、Cursor、Antigravity 或任意通用 JSON 钩子/CLI 客户端）** 与 **第 3 层（本机操作系统进程、文件系统与模型上下文窗口）** 之间。采用 Python 3.9+ 标准库实现 `<= 19.0 ms` 确定性物理护栏，并配套零网络 Rust `0.0.13` 单二进制（`<= 2.5 ms` G1-G8 零篡改去程海关钩子并原生兼容 Claude Code 与 Cursor camelCase 跨宿主钩子、SHA-256 CAS + 双 FTS5 无损回程分页检索与三次连败熔断、`< 5 s` 7 天真实浪费与险情审计 `vesper up`，以及缓存诚实抵扣的 `vesper card`/`gain` 战术勋章 SVG），内置开箱即用 `38` 锁机械置换收据（`vesper rules`），整合无损上下文瘦身、Poteto 自进化闭环、零密钥防递归多模型会诊与 `127.0.0.1` 五锁只读驾驶舱。
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.12
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.13
 # 1. 运行 5 秒只读上下文体检 + 2 项安全与日志折叠实景演练（加 --activate 启用写垫片）：
 vesper up
 # 2. 打开 127.0.0.1 五锁只读驾驶舱（或离线导出 0600 单文件 HTML 快照）：
@@ -38,7 +38,7 @@ vesper council review --diff patch.diff --author-vendor anthropic --require-hete
 
 ---
 
-## 7 大核心工作流（`v0.0.12`）
+## 7 大核心工作流（`v0.0.13`）
 
 直接执行 `vesper` 会输出 12 行零写入状态卡（已检测本地 CLI、静态启动规则字节数与护栏激活态）。`vesper --help` 将常用命令收口为 7 条工作流（完整 70+ 底层命令见 `vesper --help-all`）：
 
@@ -56,7 +56,7 @@ vesper council review --diff patch.diff --author-vendor anthropic --require-hete
 
 ## 5 步 Poteto 自进化工程闭环
 
-避免提示词越叠越长却无人验证有效，VesperOS v0.0.12 提供可审计的 5 步闭环：
+避免提示词越叠越长却无人验证有效，VesperOS v0.0.13 提供可审计的 5 步闭环：
 
 1. **反刍挖坑（`vesper evolve ruminate`）**：只读扫描本地会话 JSONL，配对助手输出与用户纠偏，脱敏密钥与 `/Users/<name>` 路径，仅提炼在 `>= 2` 个不同会话中重复出现的摩擦指纹，绝不直接改用户规则文件。
 2. **原则与目标门禁（`vesper evolve init` / `vesper evolve principles`）**：要求 `PRINCIPLES.md` 每条明确写清二元取舍（`A over B`），要求 `GOALS.md` 齐备 `Baseline` / `Target` / `Metric` / `Guardrail` 四要素且禁止 `TBD`/`TODO`/`N/A`，两份文件硬卡 `<= 100` 行、`<= 6000 B`。
@@ -121,18 +121,18 @@ VesperOS 全部安全锁以纯标准库代码落实，并明确标出覆盖范�
 | 层级 | 目录 | 模块内容 |
 | :--- | :--- | :--- |
 | **护栏与仲裁** | `03_guards/` | `redline_guard`（`_redline_ast`、`_redline_crypto`、`_redline_g3`、`_redline_g8`、`_redline_policy`、`_redline_prompt_budget`、`_redline_write_targets`）、`activation_manager`、`hardening_manager`、`shim_generator`、`heal_arbiter`、`undo_journal`（10 分钟快照 + 30 天同卷墓碑）、`escalation_triage`、`evolution_guard`、`privacy_lint`、`doc_parity_lint`、`fast_verify` |
-| **内核与契约** | `01_contracts/`、`02_kernel/` | 10 份 JSON Schema、`_cli_handlers`、`ledger_spine`（`up`/`down` 与 `ledger.jsonl`）、`output_pager`（`exec`/`page`/重试熔断/Skill 与规则瘦身）、`adapters`、`constitution_compiler`、`fast_scan_cache` |
+| **内核与契约** | `01_contracts/`、`02_kernel/` | 11 份 JSON Schema 与运行时锁清单（`builtin_mechanical_catalog.json`）、`_cli_handlers`、`ledger_spine`（`up`/`down` 与 `ledger.jsonl`）、`output_pager`（`exec`/`page`/重试熔断/Skill 与规则瘦身）、`adapters`、`constitution_compiler`、`fast_scan_cache` |
 | **上下文体检与瘦身** | `07_context/` | 零写入三账本 `context_xray`（精确磁盘字节、可选会话遥测、可回收预览与 SVG 卡片）及 SHA-256 守恒 `memory_slimmer` |
 | **自进化与多模型会诊** | `08_evolve/` | `poteto_loop`（`ruminate`、`ablate`、`principles`、`init`）与零密钥防递归 `model_council`（`models`、`ask`、`review`） |
 | **驾驶舱** | `04_cockpit/` | `cockpit_server`（127.0.0.1 五锁只读 UI 与 `--export-html`） |
-| **宪法源与引擎** | `00_constitution/`、`05_engines/`、`06_playbooks/` | `redlines.json`；提示词转代码 `rule_crystallizer`、`_rule_lexicon`、`mutation_tester`；`prompt_to_code_extraction.md` |
-| **Rust 工作区与一致性套件** | `crates/`、`conformance/`、`contrib/labs/` | 零网络单二进制 Rust `0.0.12` 工作区（`vesper-core`、`vesper-guard`、`vesper-ctx`、`vesper-hud`、`vesper` 与 `deny.toml`）；5 套黑盒一致性测试（`153/153` 向量全量通过：`68` 条 `hook_guard` Rust G1-G8 钩子严格对拍、`22` 条 `pager_exec` `--rust-pager` 对拍、`32` 条 `policy_ir`、`17` 条 `cockpit_http`、`14` 条 `ablate_scoring`）；归档早期实验原型（`contrib/labs/`） |
+| **宪法源与引擎** | `00_constitution/`、`05_engines/`、`06_playbooks/` | `redlines.json`；提示词转代码 `rule_receipt`、`rule_crystallizer`、`_rule_lexicon`、`mutation_tester`；`prompt_to_code_extraction.md` |
+| **Rust 工作区与一致性套件** | `crates/`、`conformance/`、`contrib/labs/` | 零网络单二进制 Rust `0.0.13` 工作区（`vesper-core`、`vesper-guard`、`vesper-ctx`、`vesper-hud`、`vesper` 与 `deny.toml`）；5 套黑盒一致性测试（`153/153` 向量全量通过：`68` 条 `hook_guard` Rust G1-G8 钩子严格对拍、`22` 条 `pager_exec` `--rust-pager` 对拍、`32` 条 `policy_ir`、`17` 条 `cockpit_http`、`14` 条 `ablate_scoring`）；归档早期实验原型（`contrib/labs/`） |
 
 ---
 
 ## 零依赖安装（uv / pipx / 源码直跑）
 
-构建（`requires = []`）与运行（`dependencies = []`）均为 100% 标准库，wheel 隔离安装在 `vesper_os/` 命名空间内（`vesper doctor` 扫描包内 `59` 个核心文件，不包含 `contrib/`、`crates/` 与 `conformance/`）。
+构建（`requires = []`）与运行（`dependencies = []`）均为 100% 标准库，wheel 隔离安装在 `vesper_os/` 命名空间内（`vesper doctor` 扫描包内 `61` 个核心文件，不包含 `contrib/`、`crates/` 与 `conformance/`）。
 
 - **Python Wheel（`uv tool install` / `pipx` / `pip`）**：提供 100% Python 标准库运行时（`<= 19.0 ms` `-B -S` 护栏、`vesper up` 双演练体检与 13 命令写垫片配置、`vesper ui`、`vesper xray`/`slim`、`vesper evolve`/`council`、`vesper rules`，以及标准库版 `vesper card`/`gain` 与 SQLite FTS5 `vesper search` 回退实现）。
 - **离线 Rust 单二进制（`cargo build --release --offline` -> `target/release/vesper`）**：提供 `<= 2.5 ms` 原生 Rust G1-G8 零篡改钩子（`target/release/vesper hook <host>`）、SHA-256 CAS + 双 FTS5 索引 `exec`/`page` 与 `< 2.0 ms` `search`，以及 `< 5 s` 7 天真实会话浪费与险情审计：
@@ -143,8 +143,8 @@ target/release/vesper up --sessions-dir /path/to/sessions --days 7 --json
 ```
 
 ```sh
-# 方式 A：使用 uv 安装锁定版本 v0.0.12
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.12
+# 方式 A：使用 uv 安装锁定版本 v0.0.13
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.13
 
 # 方式 B：克隆后离线安装
 git clone https://github.com/vanceship/vesper-os.git
@@ -215,7 +215,9 @@ vesper council models --json
 vesper council ask --models claude,codex --prompt "Check edge cases" --json
 vesper council review --diff patch.diff --author-vendor anthropic --require-heterogeneous --json
 
-# 5. 护栏、提示词转代码、不可变加固、四关自愈仲裁与瞬时撤回
+# 5. 护栏、机械置换收据、提示词转代码、不可变加固、四关自愈仲裁与瞬时撤回
+vesper rules && vesper rules scan --diff
+vesper rules --svg /tmp/vesper_rules.svg
 vesper rules scan AGENTS.md --repo . --json
 vesper rules apply --spec specs/no_env.json --no-source --repo . --ledger .vesper/rule_ledger.json --json
 vesper rules promote --ledger .vesper/rule_ledger.json --rule-id RULE-FORBID-PATH-001 --gate-receipt /tmp/r.json --json
@@ -228,7 +230,7 @@ vesper undo snapshot --target /path/to/draft.md --json
 
 ## 本地验收、持续集成与贡献
 
-GitHub Actions 在 `ubuntu-24.04` 上测试 Python `3.9`，在 `ubuntu-latest` 上测试 Python `3.11` 与 `3.12`，覆盖核心与归档实验室单测、`privacy_lint`、`doc_parity_lint`、`vesper doctor`、离线零依赖 wheel 安装（`59` 个文件）、纯英文文档与 CLI 帮助门禁以及 Linux `systemd` 单元生成。详见 [CI 工作流](.github/workflows/ci.yml)。
+GitHub Actions 在 `ubuntu-24.04` 上测试 Python `3.9`，在 `ubuntu-latest` 上测试 Python `3.11` 与 `3.12`，覆盖核心与归档实验室单测、`privacy_lint`、`doc_parity_lint`、`vesper doctor`、离线零依赖 wheel 安装（`61` 个文件）、纯英文文档与 CLI 帮助门禁以及 Linux `systemd` 单元生成。详见 [CI 工作流](.github/workflows/ci.yml)。
 
 ```sh
 # 1. 多核分层快验执行器（< 5s Tier 0 文档静态门禁、Tier 1 多核开发质检、Tier 2 双版本 Python + 冷装 wheel）

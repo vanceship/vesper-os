@@ -1,6 +1,18 @@
 # Changelog
 
-All notable changes to **VesperOS** are documented in this file using slow-cadence `0.0.x` pre-1.0 SemVer (`0.0.1` through `0.0.12`).
+All notable changes to **VesperOS** are documented in this file using slow-cadence `0.0.x` pre-1.0 SemVer (`0.0.1` through `0.0.13`).
+
+## [0.0.13] - 2027-01-01
+
+### Added & Improved
+- **Mechanical Displacement Receipt (`Prayers -> Breakers`: `01_contracts/builtin_mechanical_catalog.json`, `05_engines/rule_receipt.py`, `vesper rules`)**:
+  - Added a pure-ASCII runtime lock catalog (`01_contracts/builtin_mechanical_catalog.json`) covering the exact `38` active runtime locks (`28` outbound and `Stop` locks across `G0`--`G8` and `STOP_QA` plus `10` return passthrough, `exit 125` retry circuit breaker, and `127.0.0.1` 5-lock read-only cockpit locks; `0` repository-only CI linters mixed into user bills).
+  - Implemented `05_engines/rule_receipt.py` (`<= 220` LOC pure Python 3.9+ stdlib, zero network imports, read-only `O_NOFOLLOW` file probing) with optional ledger discovery (`resolve_optional_ledger`, defaulting cleanly to `ledger_status="absent"` with `exit 0` instead of requiring `--ledger`), a zero-LLM fail-closed 3-bucket host prose classifier (`COVERED_BY_BUILTIN`, `CODIFIABLE_TO_G8`, `KEEP_AS_PROSE`) guarded by an `Exception & Mixed-Intent Guard`, dual-ledger `utf8_bytes_div_4` accounting (`factory_capability` vs `(file, line_no)`-deduplicated `local_displacement`), a `<= 20`-line terminal ASCII receipt (`--all`, `--diff`, `--workspace-only`), and an atomic `0600` pure-ASCII `#0B0F14` dark SVG card (`760x380`, zero paths or user prose).
+  - Made `vesper rules` subcommands optional (`vesper rules`, `vesper rules list`, `vesper rules report` without `--ledger`, and `vesper rules scan` without `prompt_file`) while keeping explicit `--ledger` and explicit `prompt_file` workflows 100% backwards-compatible, and added a read-only `rules_receipt` summary card to `04_cockpit/cockpit_server.py` (`<= 620` LOC).
+- **Cross-Host Cursor & Claude Hook Compatibility (`crates/vesper-guard/src/lib.rs`)**:
+  - Normalized Cursor camelCase hook events loaded from shared `~/.claude/settings.json` configs (`"preToolUse"` / `"pre_tool_use"`, `"beforeShellExecution"` synthesized into `Bash` G1-G8 inspection from top-level `"command"`, `"stop"`, `"beforeSubmitPrompt"` returning `{"continue": true}`, and non-mutating `"postToolUse"` / `"postToolUseFailure"` / `"beforeMCPExecution"` / `"afterAgentResponse"` lifecycle events returning neutral `{}` instead of `[G0:INVALID_HOOK_PAYLOAD]`), emitting zero-mangling `{}` on allow and dual `"permission": "deny"` + `hookSpecificOutput.permissionDecision = "deny"` fields on block while preserving `68/68` `hook_guard_vectors.json` conformance parity and `<= 2.5 ms` cold-start latency.
+- **Localized `v0.0.13` Retina Blueprints & `61`-File Wheel Parity (`docs/architecture-*.png`, `docs/diagram_manifest.json`)**:
+  - Bumped SemVer to `0.0.13` across all 7 Python/Cargo version sources, updated packaged wheel `scanned_files` parity to `61`, and re-rendered all 4 localized English and Simplified Chinese Retina Layer 2.5 architecture PNGs offline with updated `docs/diagram_manifest.json` SHA-256 locks.
 
 ## [0.0.12] - 2026-12-31
 

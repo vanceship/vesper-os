@@ -1,6 +1,6 @@
 # Contributing to VesperOS
 
-Thank you for contributing to **VesperOS** (`v0.0.12`). This repository adheres to **Local-First, Zero-Dependency Python Stdlib + Zero-Network Rust, Day-0 Zero Privacy, and Deterministic Gates First**. Please review the requirements below before opening an Issue or Pull Request.
+Thank you for contributing to **VesperOS** (`v0.0.13`). This repository adheres to **Local-First, Zero-Dependency Python Stdlib + Zero-Network Rust, Day-0 Zero Privacy, and Deterministic Gates First**. Please review the requirements below before opening an Issue or Pull Request.
 
 ## 1. Zero-Dependency Environment Requirements
 
@@ -18,7 +18,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B 03_guards/fast_verify.py --tier 0 --json
 # Multi-core Tier 1 (dev & QA): isolated-TMPDIR parallel test pool + serial latency tail + conformance oracle
 PYTHONDONTWRITEBYTECODE=1 python3 -B 03_guards/fast_verify.py --tier 1 --json
 
-# Pre-release Tier 2: dual-Python (3.12 + 3.9) + cold --no-index wheel install & doctor (scanned_files == 59)
+# Pre-release Tier 2: dual-Python (3.12 + 3.9) + cold --no-index wheel install & doctor (scanned_files == 61)
 PYTHONDONTWRITEBYTECODE=1 python3 -B 03_guards/fast_verify.py --tier 2 --json
 
 # Health check (privacy lint + SQLite FTS5 + redline guard self-tests + adapter probes)

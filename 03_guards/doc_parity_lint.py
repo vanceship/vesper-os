@@ -15,7 +15,7 @@ Mechanically verifies on every test and CI run:
       resolves to a real file/directory on disk, with zero unqualified active
       listings of the 10 archived `contrib/labs/` modules.
   (c) Quoted conformance vector counts (`153` total + `68`, `22`, `32`, `17`, `14`)
-      and packaged wheel `scanned_files` (`59`) in `README.md` & `README.zh-CN.md`
+      and packaged wheel `scanned_files` (`61`) in `README.md` & `README.zh-CN.md`
       match live `conformance/*.json` vector counts and `_vesper_build.py` scan
       counts dynamically.
   (d) Both `README.md` and `README.zh-CN.md` cover the same 12 core CLI entrypoints

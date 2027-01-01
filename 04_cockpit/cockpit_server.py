@@ -17,7 +17,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
-SCHEMA_VERSION, VESPER_VERSION = "1.0", "0.0.12"
+SCHEMA_VERSION, VESPER_VERSION = "1.0", "0.0.13"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MAX_JSON_BYTES, MAX_RAW_PREVIEW_BYTES, MAX_PAGES_LISTED, SOCKET_TIMEOUT_SEC = 2 * 1024 * 1024, 65536, 20, 5.0
 CSP_HEADER = (
@@ -315,6 +315,7 @@ def build_snapshot(workspace: Path, state_dir: Path, *, offline: bool = False) -
     dup_bytes = int(dups.get("same_scope_duplicate_bytes", 0)) + int(dups.get("cross_scope_overlap_bytes", 0))
     top_files = sorted(ds.get("files", []), key=lambda f: int(f.get("bytes", 0)), reverse=True)[:8]
     pages, page_details = _collect_pages_readonly(state_dir, include_details=offline)
+    rules_rec = _load_mod("vesper_rule_receipt", "05_engines/rule_receipt.py").summarize_cockpit_receipt(workspace)
     snapshot: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION, "version": VESPER_VERSION, "offline": bool(offline),
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "workspace_name": workspace.name or ".",
@@ -342,7 +343,7 @@ def build_snapshot(workspace: Path, state_dir: Path, *, offline: bool = False) -
             "top_files": [{"label": str(f.get("rel_or_scope_label", "")), "bytes": int(f.get("bytes", 0))} for f in top_files],
             "cli_hint": "vesper slim memory MEMORY.md --plan",
         },
-        "journals": _collect_journals_readonly(state_dir), "evolve": _collect_evolve_readonly(workspace, state_dir, ledger),
+        "journals": _collect_journals_readonly(state_dir), "evolve": _collect_evolve_readonly(workspace, state_dir, ledger), "rules_receipt": rules_rec,
     }
     if offline:
         snapshot["offline_pages"] = page_details
@@ -363,7 +364,7 @@ pre.log{flex:1;overflow:auto;padding:10px;font-family:var(--mono);font-size:11px
 </style></head><body><div class="wrap">
 <div class="hdr"><div class="title"><h1>VesperOS Cockpit</h1><span id="hdr-meta" class="muted mono"></span></div><div class="acts"><span id="toast" class="toast mono"></span><button id="btn-refresh" class="btn" type="button">Refresh</button></div></div>
 <div id="err-box" class="card" style="display:none;margin-bottom:16px;border-color:var(--err)"></div>
-<div class="grid"><section class="card" id="card-guard"></section><section class="card" id="card-xray"></section><section class="card span2" id="card-pager"></section><section class="card" id="card-journals"></section><section class="card" id="card-evolve"></section></div>
+<div class="grid"><section class="card" id="card-guard"></section><section class="card" id="card-xray"></section><section class="card span2" id="card-pager"></section><section class="card" id="card-journals"></section><section class="card" id="card-evolve"></section><section class="card span2" id="card-rules"></section></div>
 </div>
 __OFFLINE_SCRIPT__
 <script>
@@ -422,7 +423,8 @@ function renderEvolve(ev){
   ks.append(kpi("Ruminate runs",ev.ruminate_count),kpi("Latest ablation",ab),kpi("Council reviews",ev.council_review_count),kpi("Review tier",rv));acts.append(copyPill("vesper evolve ruminate"),copyPill("vesper council review --diff patch.diff"));
   q("card-evolve").replaceChildren(hdr("Poteto evolution & council verification",ev.latest_review?ev.latest_review.verification_tier:"No review",cls),ks,budgetBar("PRINCIPLES.md budget",ev.principles_budget),budgetBar("GOALS.md budget",ev.goals_budget),acts);
 }
-function renderAll(s){q("err-box").style.display="none";q("hdr-meta").textContent="v"+s.version+" | "+s.workspace_name+" | "+(s.offline?"Offline snapshot":"Read-only 127.0.0.1")+" | "+s.generated_at;q("btn-refresh").style.display=s.offline?"none":"inline-block";renderGuard(s.guardrails);renderXray(s.xray,s.offline?s.offline_xray_svg:undefined);renderPager(s.pager,s.offline?s.offline_pages:null);renderJournals(s.journals);renderEvolve(s.evolve);}
+function renderRules(rr){if(!rr)return;const ks=el("div","kpis"),acts=el("div","acts");ks.append(kpi("Factory locks",rr.total_factory_locks+" ("+rr.outbound_locks+"+"+rr.return_cockpit_locks+")"),kpi("Verified G8","+"+rr.verified_custom_g8+" ("+rr.draft_pending_g8+" draft)"),kpi("Removable bloat",rr.removable_lines_count+" ln / "+fmtB(rr.removable_bytes)),kpi("G8 / Keep prose",rr.codifiable_clause_count+" / "+rr.keep_prose_clause_count));acts.append(copyPill(rr.cli_hint),copyPill("vesper rules --svg rules.svg"));q("card-rules").replaceChildren(hdr("Mechanical displacement receipt (Prayers -> Breakers)",rr.badge_label,rr.badge_state==="PURE_TASTE"?"b-ok":"b-amb"),ks,acts);}
+function renderAll(s){q("err-box").style.display="none";q("hdr-meta").textContent="v"+s.version+" | "+s.workspace_name+" | "+(s.offline?"Offline snapshot":"Read-only 127.0.0.1")+" | "+s.generated_at;q("btn-refresh").style.display=s.offline?"none":"inline-block";renderGuard(s.guardrails);renderXray(s.xray,s.offline?s.offline_xray_svg:undefined);renderPager(s.pager,s.offline?s.offline_pages:null);renderJournals(s.journals);renderEvolve(s.evolve);renderRules(s.rules_receipt);}
 async function refresh(){if(offlineData){renderAll(offlineData);return;}if(!token){showErr("Missing bootstrap token. Open the URL printed by vesper ui.");return;}try{renderAll(await(await apiGet("/api/snapshot")).json());}catch(e){showErr("Failed to fetch snapshot: "+e.message);}}
 q("btn-refresh").onclick=refresh;refresh();})();</script></body></html>
 """

@@ -14,7 +14,7 @@ Tiers:
   --tier 2 : Pre-Release Dual-Python + Cold Wheel Gate (Tier 1 on primary Python +
              multi-core pool & serial tail on secondary Python 3.9 when present +
              isolated `--no-index --no-cache-dir` wheel install, `vesper doctor`
-             `scanned_files == 59`, `vesper gain --json`, and `0600` `card --svg`).
+             `scanned_files == 61`, `vesper gain --json`, and `0600` `card --svg`).
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ SERIAL_TAIL_ORDER: Tuple[str, ...] = (
     "test_v19_prompt_budget_and_state.py",
     "test_fast_scan_cache.py",
     "test_v40_m1_rust_customs_up_and_card.py",
+    "test_rule_receipt.py",
     "test_nightwatch_racer.py",
     "test_e2e_vesper.py",
 )
@@ -1074,7 +1075,7 @@ def run_tier0(
     """Execute Tier 0 (< 5s Docs & Static Gate) and return `(steps, version, wheel_scanned_files)`."""
     steps: List[StepResult] = []
     version = ""
-    wheel_scanned = 59
+    wheel_scanned = 61
 
     # 1. doc_parity_lint
     t0 = time.perf_counter()

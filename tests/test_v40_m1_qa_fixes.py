@@ -122,20 +122,20 @@ class TestV40M1QaFixes(unittest.TestCase):
         self.assertIn("guard.allow", db_src)
         self.assertIn("credential_or_dotenv_access", hud_src)
 
-        # QA-B-08: README & CHANGELOG native audit entrypoint and 59-file wheel parity
+        # QA-B-08: README & CHANGELOG native audit entrypoint and 61-file wheel parity
         changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertRegex(changelog, r"(?m)^## \[0\.0\.11\]")
         for doc_name in ("README.md", "README.zh-CN.md"):
             doc_txt = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
-            self.assertIn("@v0.0.12", doc_txt, msg=doc_name)
-            self.assertIn("59", doc_txt, msg=doc_name)
+            self.assertIn("@v0.0.13", doc_txt, msg=doc_name)
+            self.assertIn("61", doc_txt, msg=doc_name)
             self.assertIn("vesper up --sessions-dir", doc_txt, msg=doc_name)
 
         # QA-B-09: Cold --no-index --no-cache-dir wheel install + gain/card --svg smoke in both CI workflows
         for wf_name in ("ci.yml", "macos-ci.yml"):
             wf = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
-            self.assertIn('d["version"] == "0.0.12"', wf, msg=wf_name)
-            self.assertIn("scanned == 59", wf, msg=wf_name)
+            self.assertIn('d["version"] == "0.0.13"', wf, msg=wf_name)
+            self.assertIn("scanned == 61", wf, msg=wf_name)
             self.assertRegex(wf, r"pip install [^\n]*--no-index --no-cache-dir", msg=wf_name)
             self.assertIn('vesper" gain --json', wf, msg=wf_name)
             self.assertIn('vesper" card --svg', wf, msg=wf_name)

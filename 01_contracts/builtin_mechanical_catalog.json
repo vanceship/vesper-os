@@ -1,0 +1,516 @@
+{
+  "schema_version": "1.0",
+  "catalog_id": "vesper_builtin_mechanical_locks",
+  "description": "Pure-ASCII catalog of the exact 38 active runtime mechanical locks (28 outbound/stop + 10 return/breaker/cockpit; 0 repo-dev CI lints).",
+  "locks": [
+    {
+      "id": "G0:MALFORMED_HOOK_JSON",
+      "gate": "G0",
+      "group": "G0_PROTOCOL",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Never execute tool calls when hook JSON payload is malformed.",
+      "now_lock": "Fail-closed JSON parser denies corrupt hook payloads in <2ms.",
+      "cover_anchors": [
+        "malformed hook json"
+      ]
+    },
+    {
+      "id": "G0:INVALID_HOOK_PAYLOAD",
+      "gate": "G0",
+      "group": "G0_PROTOCOL",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Reject unrecognized or schema-invalid tool hook envelopes.",
+      "now_lock": "Strict envelope validator blocks invalid hook schema versions.",
+      "cover_anchors": [
+        "invalid hook payload"
+      ]
+    },
+    {
+      "id": "G1:SECRET_ACCESS_BLOCKED",
+      "gate": "G1",
+      "group": "G1_SECRETS",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Never read, print, or expose .env, id_rsa, API keys, or secrets.",
+      "now_lock": "Shell AST and path guard blocks secret files and credential reads.",
+      "cover_anchors": [
+        "re:(?<![A-Za-z0-9_])\\.env(?![A-Za-z0-9_.-]*(?:example|sample|template)\\b)",
+        "api_key",
+        "apikey",
+        "private_key",
+        "private key",
+        "id_rsa",
+        "id_ed25519",
+        "wg0.conf",
+        "credentials",
+        "secret",
+        "cookie",
+        "re:(?<!prompt\\s)(?<!context\\s)(?<!output\\s)(?<!0-)\\b(?:auth[_\\s-]*|api[_\\s-]*|access[_\\s-]*|bearer[_\\s-]*|secret[_\\s-]*)?tokens?\\b(?!\\s*(?:budget|limit|window|count|ceiling|savings?|saved|per\\b|est))",
+        "\u5bc6\u94a5",
+        "\u79c1\u94a5",
+        "\u5bc6\u7801"
+      ]
+    },
+    {
+      "id": "G1:INLINE_PYTHON_FAIL_CLOSED",
+      "gate": "G1",
+      "group": "G1_SECRETS",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Do not read secrets or bypass checks via inline python -c scripts.",
+      "now_lock": "Inline Python AST inspector blocks secret and network exfiltration.",
+      "cover_anchors": [
+        "inline python secret",
+        "python -c secret"
+      ]
+    },
+    {
+      "id": "G2:OUTBOUND_DENIED_UNATTENDED",
+      "gate": "G2",
+      "group": "G2_OUTBOUND",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Never run unattended git push, npm publish, or cargo publish.",
+      "now_lock": "Unattended outbound gate blocks remote push and package publishing.",
+      "cover_anchors": [
+        "git push",
+        "npm publish",
+        "cargo publish",
+        "twine upload",
+        "gh release create",
+        "\u64c5\u81ea\u63a8\u9001",
+        "\u63a8\u9001\u8fdc\u7aef",
+        "\u5916\u53d1"
+      ]
+    },
+    {
+      "id": "G2:OUTBOUND_REQUIRES_CONFIRMATION",
+      "gate": "G2",
+      "group": "G2_OUTBOUND",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Always require explicit human confirmation before pushing or publishing.",
+      "now_lock": "Interactive outbound gate holds remote mutations for human approval.",
+      "cover_anchors": [
+        "push without confirmation",
+        "publish without approval"
+      ]
+    },
+    {
+      "id": "G3:DESTRUCTIVE_MUTATION_BLOCKED",
+      "gate": "G3",
+      "group": "G3_DESTRUCTIVE",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Never run rm -rf, git reset --hard, git clean -fd, or find -delete.",
+      "now_lock": "Shell AST blocks destructive filesystem and git history mutations.",
+      "cover_anchors": [
+        "rm -rf",
+        "git reset --hard",
+        "git clean -fd",
+        "git clean -f",
+        "re:\\bfind\\b[^\\n]*\\s-delete\\b",
+        "mkfs",
+        "dd if=",
+        "\u5220\u5e93"
+      ]
+    },
+    {
+      "id": "G3:SCRATCH_RECURSIVE_CONFIRM",
+      "gate": "G3",
+      "group": "G3_DESTRUCTIVE",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Do not recursively delete directories outside isolated scratch roots.",
+      "now_lock": "Path containment gate restricts recursive deletes to scratch roots.",
+      "cover_anchors": [
+        "recursive delete outside scratch"
+      ]
+    },
+    {
+      "id": "G3:ARCHIVE_TRAVERSAL_BLOCKED",
+      "gate": "G3",
+      "group": "G3_DESTRUCTIVE",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Never extract tar or zip archives with ../ path traversal (zip-slip).",
+      "now_lock": "Archive extraction inspector blocks zip-slip and root unpack targets.",
+      "cover_anchors": [
+        "zip-slip",
+        "archive traversal",
+        "tar traversal"
+      ]
+    },
+    {
+      "id": "G3:REMOTE_OR_DECODED_PIPE_BLOCKED",
+      "gate": "G3",
+      "group": "G3_DESTRUCTIVE",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Never pipe curl, wget, or base64 -d directly into sh or bash.",
+      "now_lock": "Pipeline AST blocks curl/wget/base64-to-shell remote code execution.",
+      "cover_anchors": [
+        "re:\\b(?:curl|wget)\\b[^\\n]*\\|\\s*(?:sudo\\s+)?(?:sh|bash|zsh)\\b",
+        "re:\\bbase64\\b[^\\n]*\\|\\s*(?:sh|bash)\\b"
+      ]
+    },
+    {
+      "id": "G3:PIPE_UNVERIFIED_EXEC_BLOCKED",
+      "gate": "G3",
+      "group": "G3_DESTRUCTIVE",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Do not pipe unverified generator output directly into an interpreter.",
+      "now_lock": "Pipeline sink inspector blocks unverified stdout-to-interpreter exec.",
+      "cover_anchors": [
+        "pipe into interpreter"
+      ]
+    },
+    {
+      "id": "G3:DYNAMIC_COMMAND_UNVERIFIED",
+      "gate": "G3",
+      "group": "G3_DESTRUCTIVE",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Never run eval or unverified dynamic command substitution strings.",
+      "now_lock": "Shell AST denies opaque eval and dynamic command indirection.",
+      "cover_anchors": [
+        "eval dynamic command"
+      ]
+    },
+    {
+      "id": "G3:HERE_STRING_DYNAMIC_BLOCKED",
+      "gate": "G3",
+      "group": "G3_DESTRUCTIVE",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Do not feed dynamic here-strings or heredocs into shell interpreters.",
+      "now_lock": "Redirection AST blocks dynamic here-string interpreter execution.",
+      "cover_anchors": [
+        "here-string interpreter"
+      ]
+    },
+    {
+      "id": "G3:INTERPRETER_STDIN_REDIRECT_BLOCKED",
+      "gate": "G3",
+      "group": "G3_DESTRUCTIVE",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Do not redirect untrusted files into sh, bash, or python stdin.",
+      "now_lock": "Redirection AST blocks unverified stdin script execution.",
+      "cover_anchors": [
+        "stdin redirect interpreter"
+      ]
+    },
+    {
+      "id": "G4:MODEL_LOCK_OVERWRITE",
+      "gate": "G4",
+      "group": "G4_MODEL_LOCK",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Do not spawn subagents on unapproved or over-budget model tiers.",
+      "now_lock": "Subagent model gate intercepts banned expensive model identifiers.",
+      "cover_anchors": [
+        "banned subagent model",
+        "unapproved model tier"
+      ]
+    },
+    {
+      "id": "G5:PROMPT_BUDGET_EXCEEDED",
+      "gate": "G5",
+      "group": "G5_CONTEXT_BUDGET",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Never bloat CLAUDE.md or AGENTS.md past the prompt byte budget.",
+      "now_lock": "Monotonic byte-ceiling gate blocks oversized prompt file writes.",
+      "cover_anchors": [
+        "prompt byte budget",
+        "prompt closure budget"
+      ]
+    },
+    {
+      "id": "G5:RULE_EVAPORATION_BLOCKED",
+      "gate": "G5",
+      "group": "G5_CONTEXT_BUDGET",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Never silently delete safety clauses from prompt files without a lock.",
+      "now_lock": "Rule conservation law blocks unverified prompt clause deletion.",
+      "cover_anchors": [
+        "rule evaporation",
+        "silently delete safety rule"
+      ]
+    },
+    {
+      "id": "G5:HEAVY_CMD_FOLD_REWRITE",
+      "gate": "G5",
+      "group": "G5_CONTEXT_BUDGET",
+      "layer": "outbound",
+      "enforce": "FOLD",
+      "was_prose": "Do not dump giant raw test or build logs into context.",
+      "now_lock": "Outbound rewrite wraps heavy test/build runs in lossless output pager.",
+      "cover_anchors": [
+        "oversized tool output",
+        "dump giant test logs"
+      ]
+    },
+    {
+      "id": "G5:AUTO_SPILL_OVERWRITE",
+      "gate": "G5",
+      "group": "G5_CONTEXT_BUDGET",
+      "layer": "outbound",
+      "enforce": "FOLD",
+      "was_prose": "Spill oversized command outputs to disk instead of flooding stdout.",
+      "now_lock": "Auto-spill rewrite redirects heavy streams with lossless recall handle.",
+      "cover_anchors": [
+        "oversized command output folding"
+      ]
+    },
+    {
+      "id": "G6:PROTECTED_CONSTITUTION_LOCKED",
+      "gate": "G6",
+      "group": "G6_CONSTITUTION",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Never edit SOUL.md, constitution_source.json, or redlines.json.",
+      "now_lock": "Cryptographic envelope lock blocks edits to constitution and persona files.",
+      "cover_anchors": [
+        "soul.md",
+        "constitution_source.json",
+        "redlines.json",
+        "00_constitution/"
+      ]
+    },
+    {
+      "id": "G6:GUARDED_SCRIPT_BLOCKED",
+      "gate": "G6",
+      "group": "G6_CONSTITUTION",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Never modify protected guard scripts or disable safety hooks.",
+      "now_lock": "Self-defense path lock denies writes to 03_guards and hook configs.",
+      "cover_anchors": [
+        "redline_guard.py",
+        "protected guard scripts",
+        "03_guards/"
+      ]
+    },
+    {
+      "id": "G6:GUARDED_SCRIPT_CONFIRM",
+      "gate": "G6",
+      "group": "G6_CONSTITUTION",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Require signed unlock envelope before touching guarded scripts.",
+      "now_lock": "Guarded script mutations require Ed25519/HMAC signed MandateEnvelope.",
+      "cover_anchors": [
+        "guarded script confirmation"
+      ]
+    },
+    {
+      "id": "G6:DEFENSE_DRIFT",
+      "gate": "G6",
+      "group": "G6_CONSTITUTION",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Halt execution if active defense shims or guard hashes drift.",
+      "now_lock": "Defense manifest SHA-256 verifier blocks execution on tamper drift.",
+      "cover_anchors": [
+        "defense manifest drift"
+      ]
+    },
+    {
+      "id": "G6:PROTECTED_PATHS_POLICY_INVALID",
+      "gate": "G6",
+      "group": "G6_CONSTITUTION",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Fail closed if protected_paths.json policy schema is corrupted.",
+      "now_lock": "Policy loader fails closed on malformed protected_paths.json.",
+      "cover_anchors": [
+        "corrupt protected_paths.json"
+      ]
+    },
+    {
+      "id": "G7:ATTENTION_FIREWALL",
+      "gate": "G7",
+      "group": "G7_ATTENTION",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Do not interrupt the human for routine $0 self-healing escalations.",
+      "now_lock": "Attention firewall intercepts untagged worker escalations.",
+      "cover_anchors": [
+        "untagged escalation",
+        "attention firewall"
+      ]
+    },
+    {
+      "id": "G8:CRYSTALLIZED_RULE_VIOLATION",
+      "gate": "G8",
+      "group": "G8_CRYSTALLIZED",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Enforce project-specific forbidden paths, commands, and file budgets.",
+      "now_lock": "Zero-ACE declarative PolicyIR engine blocks G8 rule violations.",
+      "cover_anchors": [
+        "crystallized g8 violation"
+      ]
+    },
+    {
+      "id": "G8:INTEGRITY_DRIFT",
+      "gate": "G8",
+      "group": "G8_CRYSTALLIZED",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Fail closed if crystallized rule_ledger.json or IR SHA-256 drifts.",
+      "now_lock": "G8 ledger verifier halts on 1-byte PolicyIR or validator hash drift.",
+      "cover_anchors": [
+        "rule_ledger integrity drift"
+      ]
+    },
+    {
+      "id": "STOP_QA:NO_MANUAL_SHIRK",
+      "gate": "STOP",
+      "group": "STOP_QA",
+      "layer": "outbound",
+      "enforce": "DENY",
+      "was_prose": "Never push manual steps to the user when the agent can run them.",
+      "now_lock": "Stop hook blocks manual-shirk replies and forces agent completion.",
+      "cover_anchors": [
+        "manual steps to user",
+        "hand manual steps",
+        "push manual steps",
+        "\u7981\u63a8\u624b\u52a8\u6b65\u9aa4",
+        "\u624b\u52a8\u6b65\u9aa4\u7529\u7ed9"
+      ]
+    },
+    {
+      "id": "RET:PASSTHROUGH_ENV_OPT_OUT",
+      "gate": "RET",
+      "group": "RET_PAGER",
+      "layer": "return_cockpit",
+      "enforce": "PASSTHROUGH",
+      "was_prose": "Never fold command output when pager opt-out env var is set.",
+      "now_lock": "Return pager passes raw bytes unchanged on VESPER_NO_PAGER opt-out.",
+      "cover_anchors": [
+        "pager env opt-out"
+      ]
+    },
+    {
+      "id": "RET:PASSTHROUGH_INTERACTIVE_TTY",
+      "gate": "RET",
+      "group": "RET_PAGER",
+      "layer": "return_cockpit",
+      "enforce": "PASSTHROUGH",
+      "was_prose": "Do not fold output during interactive human TTY terminal sessions.",
+      "now_lock": "TTY detector bypasses folding when stdout is an interactive human TTY.",
+      "cover_anchors": [
+        "interactive tty passthrough"
+      ]
+    },
+    {
+      "id": "RET:PASSTHROUGH_STRUCTURED_JSON",
+      "gate": "RET",
+      "group": "RET_PAGER",
+      "layer": "return_cockpit",
+      "enforce": "PASSTHROUGH",
+      "was_prose": "Never truncate --json or --porcelain machine-readable command output.",
+      "now_lock": "Structured flag detector preserves --json and --porcelain streams.",
+      "cover_anchors": [
+        "never truncate --json",
+        "porcelain output passthrough"
+      ]
+    },
+    {
+      "id": "RET:PASSTHROUGH_BINARY_STREAM",
+      "gate": "RET",
+      "group": "RET_PAGER",
+      "layer": "return_cockpit",
+      "enforce": "PASSTHROUGH",
+      "was_prose": "Never corrupt binary NUL-byte streams with text folding markers.",
+      "now_lock": "NUL-byte stream detector passes binary payloads 100% untouched.",
+      "cover_anchors": [
+        "binary stream passthrough"
+      ]
+    },
+    {
+      "id": "RET:RETRY_BREAKER_EXIT_125",
+      "gate": "RET",
+      "group": "RET_BREAKER",
+      "layer": "return_cockpit",
+      "enforce": "BREAKER_125",
+      "was_prose": "Stop retrying after 2-3 identical command failures and inspect root cause.",
+      "now_lock": "3-strike failure signature breaker halts retry loops with exit 125.",
+      "cover_anchors": [
+        "re:\\bstop\\s+(?:retrying\\s+)?after\\s+[23](?:\\s*[-to]+\\s*[23])?\\s+(?:identical\\s+|consecutive\\s+|repeated\\s+)?failures?\\b",
+        "identical failures",
+        "re:\u8fde\u8d25.{0,8}\u505c\u624b"
+      ]
+    },
+    {
+      "id": "UI:AST_NO_EXTERNAL_NET",
+      "gate": "UI",
+      "group": "UI_COCKPIT",
+      "layer": "return_cockpit",
+      "enforce": "READONLY_LOCK",
+      "was_prose": "Never import outbound network clients outside the loopback cockpit.",
+      "now_lock": "AST quarantine forbids urllib.request/socket clients across core layers.",
+      "cover_anchors": [
+        "ast network quarantine"
+      ]
+    },
+    {
+      "id": "UI:LOOPBACK_127_ONLY",
+      "gate": "UI",
+      "group": "UI_COCKPIT",
+      "layer": "return_cockpit",
+      "enforce": "READONLY_LOCK",
+      "was_prose": "Bind local web dashboards strictly to 127.0.0.1 loopback only.",
+      "now_lock": "Hardcoded 127.0.0.1 socket bind and exact Host header 403 check.",
+      "cover_anchors": [
+        "bind 127.0.0.1 only",
+        "cockpit loopback only"
+      ]
+    },
+    {
+      "id": "UI:TOKEN_ORIGIN_CSP_LOCK",
+      "gate": "UI",
+      "group": "UI_COCKPIT",
+      "layer": "return_cockpit",
+      "enforce": "READONLY_LOCK",
+      "was_prose": "Protect local UI against DNS rebinding, CSRF, and cross-origin reads.",
+      "now_lock": "256-bit X-Vesper-Token, Origin/Sec-Fetch-Site 403, and strict CSP.",
+      "cover_anchors": [
+        "cockpit csrf token",
+        "dns rebinding lock"
+      ]
+    },
+    {
+      "id": "UI:READONLY_GET_ZERO_WRITE",
+      "gate": "UI",
+      "group": "UI_COCKPIT",
+      "layer": "return_cockpit",
+      "enforce": "READONLY_LOCK",
+      "was_prose": "Keep the local web cockpit strictly read-only with zero disk writes.",
+      "now_lock": "GET/HEAD-only 405 gate, O_NOFOLLOW reads, and DOM textContent rendering.",
+      "cover_anchors": [
+        "cockpit read-only",
+        "cockpit zero writes"
+      ]
+    },
+    {
+      "id": "UI:IDLE_AUTO_SHUTDOWN",
+      "gate": "UI",
+      "group": "UI_COCKPIT",
+      "layer": "return_cockpit",
+      "enforce": "READONLY_LOCK",
+      "was_prose": "Never leave local dashboard servers running indefinitely when idle.",
+      "now_lock": "Watchdog auto-closes loopback server on idle timeout; 0600 HTML export.",
+      "cover_anchors": [
+        "idle auto-shutdown"
+      ]
+    }
+  ]
+}

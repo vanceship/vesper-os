@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-__version__ = "0.0.12"
+__version__ = "0.0.13"
 
 CORE_6_TABLES: Tuple[str, ...] = ("events", "contracts", "facts", "atoms", "races", "attention_ledger")
 _LEGACY_EVOLVE_JSON_ACTIONS = frozenset({"verify-receipt", "check-diff", "breaker-status", "breaker-record"})
@@ -67,6 +67,7 @@ _MODULE_REGISTRY: Dict[str, Tuple[str, str]] = {
     "jit_crystallizer": ("vesper_jit_crystallizer", "contrib/labs/jit_crystallizer.py"),
     "tournament_arena": ("vesper_tournament_arena", "contrib/labs/tournament_arena.py"),
     "rule_crystallizer": ("vesper_rule_crystallizer", "05_engines/rule_crystallizer.py"),
+    "rule_receipt": ("vesper_rule_receipt", "05_engines/rule_receipt.py"),
     "mutation_tester": ("vesper_mutation_tester", "05_engines/mutation_tester.py"),
     "context_xray": ("vesper_context_xray", "07_context/context_xray.py"),
     "memory_slimmer": ("vesper_memory_slimmer", "07_context/memory_slimmer.py"),
@@ -79,7 +80,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         "04_cockpit/cockpit_server.py",
     )),
     ("L2_isolated_lanes", "Context, Rule & Evolution Engines", (
-        "05_engines/rule_crystallizer.py", "05_engines/_rule_lexicon.py",
+        "05_engines/rule_crystallizer.py", "05_engines/_rule_lexicon.py", "05_engines/rule_receipt.py",
         "05_engines/mutation_tester.py", "06_playbooks/README.md", "06_playbooks/prompt_to_code_extraction.md",
         "07_context/__init__.py", "07_context/context_xray.py", "07_context/memory_slimmer.py",
         "08_evolve/__init__.py", "08_evolve/poteto_loop.py", "08_evolve/model_council.py",
@@ -96,7 +97,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         "01_contracts/envelope.schema.json", "01_contracts/finding.schema.json", "01_contracts/undo.schema.json",
         "01_contracts/triage.schema.json", "01_contracts/constitution.schema.json", "01_contracts/jit_receipt.schema.json",
         "01_contracts/council.schema.json", "01_contracts/hook_protocol.schema.json",
-        "01_contracts/protected_paths.schema.json", "01_contracts/rule_ledger.schema.json",
+        "01_contracts/protected_paths.schema.json", "01_contracts/rule_ledger.schema.json", "01_contracts/builtin_mechanical_catalog.json",
         "02_kernel/adapters.py", "02_kernel/constitution_compiler.py", "02_kernel/fast_scan_cache.py",
         "02_kernel/_cli_handlers.py", "02_kernel/ledger_spine.py", "02_kernel/output_pager.py",
     )),
@@ -1444,6 +1445,21 @@ def cmd_install_shims(args: argparse.Namespace, state_dir: Path, as_json: bool) 
 
 def cmd_rules(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     rc_mod, act = _load_repo_module("rule_crystallizer"), args.rules_action
+    def _emit_receipt() -> int:
+        rr_mod = _load_repo_module("rule_receipt")
+        ws = getattr(args, "repo", None) or getattr(args, "rules_repo", None) or Path(".")
+        led = getattr(args, "ledger", None) or getattr(args, "rules_ledger", None)
+        ws_only = bool(getattr(args, "workspace_only", False) or getattr(args, "rules_workspace_only", False))
+        show_all = bool(getattr(args, "all", False) or getattr(args, "rules_all", False))
+        show_diff = bool(getattr(args, "diff", False) or getattr(args, "rules_diff", False))
+        svg_out = getattr(args, "svg", None) or getattr(args, "rules_svg", None)
+        res = rr_mod.build_rules_receipt(ws, explicit_ledger=led, workspace_only=ws_only)
+        if svg_out is not None:
+            res["svg_path"] = str(rr_mod.write_rules_svg_0600(res, svg_out))
+        _emit_output(res, as_json=as_json, plain_text=rr_mod.format_rules_ascii(res, show_all=show_all, show_diff=show_diff))
+        return 0
+    if act in (None, "list"):
+        return _emit_receipt()
     if act == "hash-slice":
         dig = rc_mod.compute_line_slice_sha256(args.file, args.line_start, args.line_end)
         _emit_output({"ok": True, "file": str(args.file), "line_start": args.line_start, "line_end": args.line_end, "sha256": dig}, as_json=as_json, plain_text=dig)
@@ -1453,6 +1469,8 @@ def cmd_rules(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         _emit_output(res, as_json=as_json, plain_text=f"Rule Ledger {'CLEAN' if res['ok'] else 'DRIFTED/INVALID'}: {res['clean_rules']}/{res['total_rules']} clean (codifiable={res['codifiable_rules']}, prose_only={res['prose_only_rules']}, findings={len(res['findings'])})")
         return 0 if res["ok"] else 1
     if act == "scan":
+        if args.prompt_file is None:
+            return _emit_receipt()
         res = rc_mod.scan_prompt_rules(args.prompt_file, args.repo)
         _emit_output(res, as_json=as_json, plain_text=f"Scanned {res['prompt_file']} ({res['total_prompt_bytes']} B): {res['mechanical_clauses']} mechanical ({res['mechanical_bytes']} B reducible), {res['judgment_clauses']} judgment ({res['judgment_bytes']} B preserved)")
         return 0
@@ -1487,7 +1505,10 @@ def cmd_rules(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         _emit_output(res, as_json=as_json, plain_text=f"{res['rule_id']} [{res['status']}] kind={res['kind']} origin={res['origin']} scope={res['enforcement_scope']} ir={str(res.get('ir_sha256') or '')[:12]}" if res.get("ok") else f"error: {res.get('error')}")
         return 0 if res.get("ok") else 1
     if act == "report":
-        res = rc_mod.report_ledger_savings(args.ledger, args.repo, baseline_bytes=args.baseline_bytes)
+        eff_ledger = getattr(args, "ledger", None) or getattr(args, "rules_ledger", None)
+        if eff_ledger is None:
+            return _emit_receipt()
+        res = rc_mod.report_ledger_savings(eff_ledger, args.repo or Path("."), baseline_bytes=args.baseline_bytes)
         if not res.get("ok"):
             _emit_output(res, as_json=as_json, plain_text=f"error: {res.get('error')}")
             return 1
@@ -2434,11 +2455,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_sh.add_argument("--dry-run", action="store_true", help="Preview generated shims without writing files to disk.")
     p_sh.add_argument("--force", action="store_true", help="Allow overwriting existing non-VesperOS files in --output-dir.")
 
-    p_ru = _add_sub(sub, "rules", "Zero-LLM prompt-to-code rule scanner, compiler, AST mutation gate, transactional apply, promote/demote/show, verifier, and savings reporter.")
-    rsub = p_ru.add_subparsers(dest="rules_action", required=True)
-    p_rs = _add_sub(rsub, "scan", "Scan a Markdown prompt file and partition clauses into mechanical vs judgment rules.", prefix="leaf_")
-    p_rs.add_argument("prompt_file", type=Path, help="Target Markdown prompt file to scan.")
+    p_ru = _add_sub(sub, "rules", "Mechanical displacement receipt (38 runtime locks), 3-bucket prose scanner, compiler, AST mutation gate, and ledger tools.")
+    p_ru.add_argument("--all", action="store_true", default=False, dest="rules_all", help="Expand all 38 factory runtime locks in the receipt.")
+    p_ru.add_argument("--workspace-only", action="store_true", default=False, dest="rules_workspace_only", help="Scan workspace rule files only (skip home host files).")
+    p_ru.add_argument("--svg", type=Path, default=None, dest="rules_svg", help="Write share-safe 0600 dark industrial SVG receipt card.")
+    p_ru.add_argument("--diff", action="store_true", default=False, dest="rules_diff", help="Show read-only '-' preview lines with file:line -> lock_id.")
+    p_ru.add_argument("--repo", type=Path, default=None, dest="rules_repo", help="Target workspace directory (default: current directory).")
+    p_ru.add_argument("--ledger", type=Path, default=None, dest="rules_ledger", help="Optional explicit rule_ledger.json path.")
+    rsub = p_ru.add_subparsers(dest="rules_action", required=False)
+    p_rl = _add_sub(rsub, "list", "Print the 38-lock mechanical displacement receipt and local 3-bucket prose audit.", prefix="leaf_")
+    p_rl.add_argument("--all", action="store_true", default=False, help="Expand all 38 factory runtime locks.")
+    p_rl.add_argument("--workspace-only", action="store_true", default=False, help="Scan workspace rule files only.")
+    p_rl.add_argument("--svg", type=Path, default=None, help="Write share-safe 0600 dark industrial SVG receipt card.")
+    p_rl.add_argument("--diff", action="store_true", default=False, help="Show read-only '-' preview lines with file:line -> lock_id.")
+    p_rl.add_argument("--repo", type=Path, default=None, help="Target workspace directory.")
+    p_rl.add_argument("--ledger", type=Path, default=None, help="Optional explicit rule_ledger.json path.")
+    p_rs = _add_sub(rsub, "scan", "Run 3-bucket workspace/host prose audit, or scan an explicit Markdown prompt file.", prefix="leaf_")
+    p_rs.add_argument("prompt_file", nargs="?", type=Path, default=None, help="Optional Markdown prompt file (omit to run 3-bucket workspace/host scan).")
     p_rs.add_argument("--repo", type=Path, default=None, help="Optional repository root for relative path reporting.")
+    p_rs.add_argument("--diff", action="store_true", default=False, help="Show read-only '-' removable preview lines.")
+    p_rs.add_argument("--workspace-only", action="store_true", default=False, help="Scan workspace rule files only.")
     p_rc = _add_sub(rsub, "compile", "Compile a declarative mechanical rule_spec JSON into a stdlib validator and unittest suite.", prefix="leaf_")
     p_rc.add_argument("--spec", type=Path, required=True, help="Path to declarative rule_spec JSON file.")
     p_rc.add_argument("--rule-id", type=str, required=True, help="Unique rule identifier.")
@@ -2456,10 +2492,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm.add_argument("--min-score", type=float, default=0.80, help="Minimum mutation kill score in (0, 1.0] (default: 0.80).")
     p_rm.add_argument("--timeout", type=float, default=15.0, help="Per-mutant test timeout in seconds (default: 15.0).")
     p_rm.add_argument("--repo", type=Path, default=Path("."), help="Target repository directory.")
-    p_rr = _add_sub(rsub, "report", "Quantify prompt byte shrinkage and heuristic token savings from rule_ledger.json.", prefix="leaf_")
-    p_rr.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
+    p_rr = _add_sub(rsub, "report", "Print dual-ledger displacement receipt, or quantify shrinkage from an explicit --ledger.", prefix="leaf_")
+    p_rr.add_argument("--ledger", type=Path, default=None, help="Optional path to rule_ledger.json (omit for dual-ledger displacement receipt).")
     p_rr.add_argument("--baseline-bytes", type=int, default=None, help="Optional pre-shrink prompt byte total.")
-    p_rr.add_argument("--repo", type=Path, default=Path("."), help="Target repository directory.")
+    p_rr.add_argument("--repo", type=Path, default=None, help="Target repository directory.")
+    p_rr.add_argument("--workspace-only", action="store_true", default=False, help="Scan workspace rule files only.")
+    p_rr.add_argument("--all", action="store_true", default=False, help="Expand all 38 factory runtime locks.")
+    p_rr.add_argument("--diff", action="store_true", default=False, help="Show read-only '-' removable preview lines.")
+    p_rr.add_argument("--svg", type=Path, default=None, help="Write share-safe 0600 dark industrial SVG receipt card.")
     p_rv = _add_sub(rsub, "verify", "Verify rule_ledger.json schema, containment, and 1-byte source/validator drift.", prefix="leaf_")
     p_rv.add_argument("--ledger", type=Path, required=True, help="Path to rule_ledger.json.")
     p_rv.add_argument("--repo", type=Path, default=Path("."), help="Target repository directory.")

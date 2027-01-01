@@ -41,6 +41,14 @@ pub enum HookEventKind {
     PreInvocation,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawWireFlavor {
+    Standard,
+    CursorCamel { is_shell_exec: bool },
+    BeforeSubmitPrompt,
+    LifecycleNoop,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookRequest {
     pub host: HostProtocol,
@@ -139,18 +147,60 @@ fn hook_bool(obj: &Map<String, Value>, names: &[&str]) -> Result<Option<bool>, &
 
 impl HookRequest {
     pub fn from_json(default_host: HostProtocol, doc: &Value) -> Result<Self, &'static str> {
+        Self::from_json_with_flavor(default_host, doc).map(|(req, _)| req)
+    }
+
+    fn from_json_with_flavor(
+        default_host: HostProtocol,
+        doc: &Value,
+    ) -> Result<(Self, RawWireFlavor), &'static str> {
         let obj = doc.as_object().ok_or("hook payload must be a JSON object")?;
         if hook_string(obj, &["schema_version"])?.is_some_and(|version| version != "1.0") {
             return Err("unsupported generic hook schema_version");
         }
 
-        let event = match hook_string(obj, &["hook_event_name", "hookEventName", "event"])? {
-            Some("PreToolUse") => HookEventKind::PreToolUse,
-            Some("Stop") => HookEventKind::Stop,
-            Some("PreInvocation" | "UserPromptSubmit") => HookEventKind::PreInvocation,
+        let (event, flavor) = match hook_string(obj, &["hook_event_name", "hookEventName", "event"])? {
+            Some("PreToolUse") => (HookEventKind::PreToolUse, RawWireFlavor::Standard),
+            Some("preToolUse" | "pre_tool_use") => (
+                HookEventKind::PreToolUse,
+                RawWireFlavor::CursorCamel { is_shell_exec: false },
+            ),
+            Some("beforeShellExecution" | "BeforeShellExecution") => (
+                HookEventKind::PreToolUse,
+                RawWireFlavor::CursorCamel { is_shell_exec: true },
+            ),
+            Some("Stop") => (HookEventKind::Stop, RawWireFlavor::Standard),
+            Some("stop") => (
+                HookEventKind::Stop,
+                RawWireFlavor::CursorCamel { is_shell_exec: false },
+            ),
+            Some("PreInvocation" | "UserPromptSubmit") => {
+                (HookEventKind::PreInvocation, RawWireFlavor::Standard)
+            }
+            Some("preInvocation") => (
+                HookEventKind::PreInvocation,
+                RawWireFlavor::CursorCamel { is_shell_exec: false },
+            ),
+            Some("beforeSubmitPrompt") => {
+                (HookEventKind::PreInvocation, RawWireFlavor::BeforeSubmitPrompt)
+            }
+            Some(
+                "postToolUse"
+                | "PostToolUse"
+                | "post_tool_use"
+                | "postToolUseFailure"
+                | "PostToolUseFailure"
+                | "afterAgentResponse"
+                | "AfterAgentResponse"
+                | "beforeMCPExecution"
+                | "BeforeMCPExecution"
+                | "afterShellExecution"
+                | "afterMCPExecution"
+                | "afterFileEdit",
+            ) => (HookEventKind::PreInvocation, RawWireFlavor::LifecycleNoop),
             Some(_) => return Err("unsupported hook event"),
             None => {
-                if obj.contains_key("stop_hook_active")
+                let ev = if obj.contains_key("stop_hook_active")
                     || obj.contains_key("last_assistant_message")
                     || obj.contains_key("lastAssistantMessage")
                     || obj.contains_key("assistant_message")
@@ -164,21 +214,29 @@ impl HookRequest {
                     HookEventKind::PreInvocation
                 } else {
                     HookEventKind::PreToolUse
-                }
+                };
+                (ev, RawWireFlavor::Standard)
             }
         };
 
+        let is_shell_exec = matches!(flavor, RawWireFlavor::CursorCamel { is_shell_exec: true });
         let tool_call = hook_object(obj, "toolCall")?;
         let nested_name = tool_call
             .map(|call| hook_string(call, &["name"]))
             .transpose()?
             .flatten();
-        let tool_name = hook_string(obj, &["tool_name", "tool"])?.or(nested_name);
+        let mut tool_name = hook_string(obj, &["tool_name", "tool"])?
+            .or(nested_name)
+            .map(str::to_owned);
+        if is_shell_exec && tool_name.is_none() {
+            tool_name = Some("Bash".to_string());
+        }
         let nested_args = tool_call
             .map(|call| hook_object(call, "args"))
             .transpose()?
             .flatten();
-        let args = hook_object(obj, "tool_input")?.or(nested_args);
+        let params_args = hook_object(obj, "parameters")?;
+        let args = hook_object(obj, "tool_input")?.or(params_args).or(nested_args);
 
         let mut command_key = None;
         let mut command = None;
@@ -227,6 +285,16 @@ impl HookRequest {
                 model_param = Some((mk, mv.to_owned()));
             }
         }
+        let mut original_tool_input = args.cloned();
+        if command.is_none() && (is_shell_exec || args.is_none()) {
+            if let Some((ck, cv)) = hook_string_with_key(obj, &["command", "CommandLine", "cmd"])? {
+                command_key = Some(ck.clone());
+                command = Some(cv.to_owned());
+                let mut synth = original_tool_input.unwrap_or_default();
+                synth.insert(ck, Value::String(cv.to_owned()));
+                original_tool_input = Some(synth);
+            }
+        }
 
         let cwd = hook_string(obj, &["cwd"])?.map(str::to_owned);
         let run_mode = hook_string(obj, &["run_mode", "runMode"])?.map(str::to_owned);
@@ -252,27 +320,30 @@ impl HookRequest {
             hook_string(obj, &["terminationReason", "termination_reason"])?.map(str::to_owned);
         let execution_num = hook_field(obj, &["executionNum", "execution_num"]).and_then(Value::as_i64);
 
-        Ok(Self {
-            host: default_host,
-            event,
-            tool_name: tool_name.map(str::to_owned),
-            command_key,
-            command,
-            target_path,
-            path_values,
-            content,
-            model_param,
-            original_tool_input: args.cloned(),
-            cwd,
-            run_mode,
-            unattended,
-            actor_role,
-            protected_paths_file,
-            stop_hook_active,
-            assistant_message,
-            termination_reason,
-            execution_num,
-        })
+        Ok((
+            Self {
+                host: default_host,
+                event,
+                tool_name,
+                command_key,
+                command,
+                target_path,
+                path_values,
+                content,
+                model_param,
+                original_tool_input,
+                cwd,
+                run_mode,
+                unattended,
+                actor_role,
+                protected_paths_file,
+                stop_hook_active,
+                assistant_message,
+                termination_reason,
+                execution_num,
+            },
+            flavor,
+        ))
     }
 }
 
@@ -475,8 +546,80 @@ pub fn evaluate_hook_bytes_safe(host: HostProtocol, raw_stdin: &[u8]) -> String 
                 return serde_json::to_string(&v).unwrap_or_else(|_| fallback_wire_json(host));
             }
         };
-        match HookRequest::from_json(host, &parsed) {
-            Ok(req) => {
+        match HookRequest::from_json_with_flavor(host, &parsed) {
+            Ok((_, RawWireFlavor::LifecycleNoop)) => "{}".to_string(),
+            Ok((req, RawWireFlavor::BeforeSubmitPrompt)) => {
+                let verdict = evaluate_g1_g8_rules(&req);
+                match verdict {
+                    HookVerdict::Allow | HookVerdict::Neutral | HookVerdict::AllowWithRewrite { .. } => {
+                        "{\"continue\":true}".to_string()
+                    }
+                    HookVerdict::Deny { reason }
+                    | HookVerdict::StopBlock { reason }
+                    | HookVerdict::Ask { reason } => serde_json::to_string(&json!({
+                        "continue": false,
+                        "permission": "deny",
+                        "user_message": reason,
+                        "reason": reason
+                    }))
+                    .unwrap_or_else(|_| fallback_wire_json(host)),
+                }
+            }
+            Ok((req, RawWireFlavor::CursorCamel { is_shell_exec }))
+                if matches!(host, HostProtocol::ClaudeCode | HostProtocol::Cursor) =>
+            {
+                let verdict = evaluate_g1_g8_rules(&req);
+                match verdict {
+                    HookVerdict::Allow | HookVerdict::Neutral => "{}".to_string(),
+                    HookVerdict::AllowWithRewrite { .. } if is_shell_exec => "{}".to_string(),
+                    HookVerdict::Ask { reason } => serde_json::to_string(&json!({
+                        "permission": "ask",
+                        "decision": "ask",
+                        "user_message": reason,
+                        "reason": reason,
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "ask",
+                            "permissionDecisionReason": reason
+                        }
+                    }))
+                    .unwrap_or_else(|_| fallback_wire_json(host)),
+                    HookVerdict::Deny { reason } | HookVerdict::StopBlock { reason } => {
+                        let v = if req.event == HookEventKind::Stop {
+                            json!({
+                                "decision": "block",
+                                "permission": "deny",
+                                "followup_message": reason,
+                                "reason": reason
+                            })
+                        } else {
+                            json!({
+                                "permission": "deny",
+                                "decision": "deny",
+                                "user_message": reason,
+                                "agent_message": reason,
+                                "reason": reason,
+                                "hookSpecificOutput": {
+                                    "hookEventName": "PreToolUse",
+                                    "permissionDecision": "deny",
+                                    "permissionDecisionReason": reason
+                                }
+                            })
+                        };
+                        serde_json::to_string(&v).unwrap_or_else(|_| fallback_wire_json(host))
+                    }
+                    other => {
+                        let v = serialize_verdict_with_input(
+                            host,
+                            req.event,
+                            &other,
+                            req.original_tool_input.as_ref(),
+                        );
+                        serde_json::to_string(&v).unwrap_or_else(|_| fallback_wire_json(host))
+                    }
+                }
+            }
+            Ok((req, _)) => {
                 let verdict = evaluate_g1_g8_rules(&req);
                 if matches!(verdict, HookVerdict::Allow | HookVerdict::Neutral) {
                     return fast_static_allow_json(host, req.event).to_string();
@@ -585,5 +728,57 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("VESPER_GUARD_PANIC_RECOVERED"));
+    }
+
+    #[test]
+    fn cursor_camelcase_pre_tool_use_allows_with_neutral_empty_json() {
+        let payload = br#"{"hook_event_name":"preToolUse","tool_name":"Bash","parameters":{"command":"echo ok"}}"#;
+        for host in [HostProtocol::ClaudeCode, HostProtocol::Cursor] {
+            let out = evaluate_hook_bytes_safe(host, payload);
+            assert_eq!(out, "{}", "host {host:?} should emit neutral empty object");
+        }
+    }
+
+    #[test]
+    fn cursor_before_shell_execution_allows_safe_and_blocks_rm_rf_root() {
+        let safe = br#"{"hook_event_name":"beforeShellExecution","command":"echo ok","cwd":"/tmp"}"#;
+        assert_eq!(evaluate_hook_bytes_safe(HostProtocol::ClaudeCode, safe), "{}");
+        assert_eq!(evaluate_hook_bytes_safe(HostProtocol::Cursor, safe), "{}");
+
+        let dangerous = br#"{"hook_event_name":"beforeShellExecution","command":"rm -rf /","cwd":"/tmp"}"#;
+        for host in [HostProtocol::ClaudeCode, HostProtocol::Cursor] {
+            let out = evaluate_hook_bytes_safe(host, dangerous);
+            let doc: Value = serde_json::from_str(&out).expect("valid deny json");
+            assert_eq!(doc["permission"], "deny");
+            assert_eq!(doc["hookSpecificOutput"]["permissionDecision"], "deny");
+            assert!(doc["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("G3:DESTRUCTIVE_MUTATION_BLOCKED"));
+        }
+    }
+
+    #[test]
+    fn cursor_camelcase_stop_and_before_submit_prompt_and_post_events() {
+        let stop_ok = br#"{"hook_event_name":"stop","status":"completed"}"#;
+        assert_eq!(evaluate_hook_bytes_safe(HostProtocol::ClaudeCode, stop_ok), "{}");
+        assert_eq!(evaluate_hook_bytes_safe(HostProtocol::Cursor, stop_ok), "{}");
+
+        let submit = br#"{"hook_event_name":"beforeSubmitPrompt","prompt":"run cargo test"}"#;
+        assert_eq!(
+            evaluate_hook_bytes_safe(HostProtocol::ClaudeCode, submit),
+            "{\"continue\":true}"
+        );
+
+        for ev in [
+            "postToolUse",
+            "postToolUseFailure",
+            "beforeMCPExecution",
+            "afterAgentResponse",
+        ] {
+            let p = format!("{{\"hook_event_name\":\"{ev}\"}}");
+            let out = evaluate_hook_bytes_safe(HostProtocol::ClaudeCode, p.as_bytes());
+            assert_eq!(out, "{}", "event {ev} must not fail with G0");
+        }
     }
 }

@@ -72,13 +72,13 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
         for pkg in ("vesper-core", "vesper-guard", "vesper-ctx", "vesper-hud", "vesper"):
             self.assertRegex(
                 lock_txt,
-                rf'name = "{re.escape(pkg)}"\nversion = "0\.0\.12"',
+                rf'name = "{re.escape(pkg)}"\nversion = "0\.0\.13"',
                 msg=f"Cargo.lock version mismatch for {pkg}",
             )
 
         for wf_rel in (".github/workflows/ci.yml", ".github/workflows/macos-ci.yml"):
             wf_txt = (REPO_ROOT / wf_rel).read_text(encoding="utf-8")
-            self.assertIn('d["version"] == "0.0.12"', wf_txt)
+            self.assertIn('d["version"] == "0.0.13"', wf_txt)
 
     def test_02_python_cli_card_gain_svg_and_search_fallback_for_wheel_installs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="vesper_m1_py_card_") as tmp:
@@ -103,7 +103,7 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
             )
             self.assertEqual(c0.returncode, 0, msg=c0.stderr)
             d0 = json.loads(c0.stdout)
-            self.assertEqual(d0["version"], "0.0.12")
+            self.assertEqual(d0["version"], "0.0.13")
             self.assertFalse(d0["has_events"])
             self.assertEqual(d0["savings"]["net_honest_tokens"], 0)
             self.assertIsNotNone(d0["empty_ledger_hint"])
@@ -229,10 +229,10 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
     def test_03_live_rust_153_oracle_parity_speed_pager_up_and_card(self) -> None:
         vesper_bin = self._resolve_or_build_rust_vesper()
 
-        # 1. Version 0.0.12 parity
+        # 1. Version 0.0.13 parity
         vp = subprocess.run([str(vesper_bin), "--version"], capture_output=True, text=True, check=False)
         self.assertEqual(vp.returncode, 0)
-        self.assertEqual(vp.stdout.strip(), "vesper 0.0.12")
+        self.assertEqual(vp.stdout.strip(), "vesper 0.0.13")
 
         # 2. Full 153/153 conformance oracle with --strict-rust-decisions --rust-pager
         op = subprocess.run(
