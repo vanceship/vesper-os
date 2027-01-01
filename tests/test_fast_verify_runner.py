@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from tests._loader import REPO_ROOT, load_vesper_module
 
@@ -23,21 +24,21 @@ BANNED_NETWORK_IMPORTS = frozenset({"http", "socket", "socketserver", "urllib", 
 
 def _seed_fast_verify_fixture(root: Path) -> None:
     doc_parity_gate_test._seed_minimal_valid_repo(root, ver="0.0.12")
-    shutil.copy2(REPO_ROOT / "03_guards" / "doc_parity_lint.py", root / "03_guards" / "doc_parity_lint.py")
-    shutil.copy2(REPO_ROOT / "03_guards" / "privacy_lint.py", root / "03_guards" / "privacy_lint.py")
-    shutil.copy2(REPO_ROOT / "03_guards" / "fast_verify.py", root / "03_guards" / "fast_verify.py")
-    (root / "03_guards" / "README.md").write_text(
+    shutil.copy2(REPO_ROOT / "python" / "03_guards" / "doc_parity_lint.py", root / "python" / "03_guards" / "doc_parity_lint.py")
+    shutil.copy2(REPO_ROOT / "python" / "03_guards" / "privacy_lint.py", root / "python" / "03_guards" / "privacy_lint.py")
+    shutil.copy2(REPO_ROOT / "python" / "03_guards" / "fast_verify.py", root / "python" / "03_guards" / "fast_verify.py")
+    (root / "python" / "03_guards" / "README.md").write_text(
         "# Guards\n- `activation_manager.py`\n- `doc_parity_lint.py`\n- `privacy_lint.py`\n- `fast_verify.py`\n",
         encoding="ascii",
     )
     # Recompute wheel count in fixture after adding privacy_lint.py (fast_verify.py is excluded too):
-    # Update _vesper_build.py EXCLUDED_REL_PATHS and README wheel count (`15` files).
-    b_txt = (root / "_vesper_build.py").read_text(encoding="ascii")
+    # Update python/_vesper_build.py EXCLUDED_REL_PATHS and README wheel count (`15` files).
+    b_txt = (root / "python" / "_vesper_build.py").read_text(encoding="ascii")
     b_txt = b_txt.replace(
         'EXCLUDED_REL_PATHS = frozenset({"03_guards/doc_parity_lint.py", "docs/diagram_manifest.json"})',
         'EXCLUDED_REL_PATHS = frozenset({"03_guards/doc_parity_lint.py", "03_guards/fast_verify.py", "docs/diagram_manifest.json"})',
     )
-    (root / "_vesper_build.py").write_text(b_txt, encoding="ascii")
+    (root / "python" / "_vesper_build.py").write_text(b_txt, encoding="ascii")
     for rname in ("README.md", "README.zh-CN.md"):
         rtxt = (root / rname).read_text(encoding="utf-8")
         (root / rname).write_text(rtxt.replace("`14`", "`15`", 1), encoding="utf-8")
@@ -48,11 +49,11 @@ def _seed_fast_verify_fixture(root: Path) -> None:
 
 class TestFastVerifyRunner(unittest.TestCase):
     def test_01_pure_ascii_zero_network_and_tier0_sub_5s(self) -> None:
-        for rel in ("03_guards/fast_verify.py", "tests/test_fast_verify_runner.py"):
+        for rel in ("python/03_guards/fast_verify.py", "tests/test_fast_verify_runner.py"):
             raw = (REPO_ROOT / rel).read_bytes()
             self.assertEqual([b for b in raw if b >= 128], [], msg=f"Non-ASCII byte in {rel}")
 
-        tree = ast.parse((REPO_ROOT / "03_guards" / "fast_verify.py").read_text(encoding="ascii"))
+        tree = ast.parse((REPO_ROOT / "python" / "03_guards" / "fast_verify.py").read_text(encoding="ascii"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -124,7 +125,7 @@ class TestFastVerifyRunner(unittest.TestCase):
                 [
                     sys.executable,
                     "-B",
-                    str(REPO_ROOT / "03_guards" / "fast_verify.py"),
+                    str(REPO_ROOT / "python" / "03_guards" / "fast_verify.py"),
                     "--root",
                     str(root),
                     "--tier",
@@ -198,7 +199,7 @@ class TestFastVerifyRunner(unittest.TestCase):
                 [
                     sys.executable,
                     "-B",
-                    str(REPO_ROOT / "03_guards" / "fast_verify.py"),
+                    str(REPO_ROOT / "python" / "03_guards" / "fast_verify.py"),
                     "--root",
                     str(root),
                     "--tier",
@@ -302,7 +303,7 @@ class TestFastVerifyRunner(unittest.TestCase):
         # 1. Verify against live REPO_ROOT test inventory (60 modules)
         live_plan = fast_verify.resolve_incremental_plan(
             REPO_ROOT,
-            ["03_guards/fast_verify.py"],
+            ["python/03_guards/fast_verify.py"],
             base_ref="HEAD",
         )
         self.assertEqual(live_plan["selected_modules"], ["tests/test_fast_verify_runner.py"])
@@ -338,7 +339,7 @@ class TestFastVerifyRunner(unittest.TestCase):
                 )
             base_sha = self._init_git_repo_and_commit(root, "seed-46-modules")
 
-            fv_path = root / "03_guards" / "fast_verify.py"
+            fv_path = root / "python" / "03_guards" / "fast_verify.py"
             fv_path.write_text(
                 fv_path.read_text(encoding="ascii") + "\n# incremental probe comment\n",
                 encoding="ascii",
@@ -348,7 +349,7 @@ class TestFastVerifyRunner(unittest.TestCase):
                 [
                     sys.executable,
                     "-B",
-                    str(REPO_ROOT / "03_guards" / "fast_verify.py"),
+                    str(REPO_ROOT / "python" / "03_guards" / "fast_verify.py"),
                     "--root",
                     str(root),
                     "--changed-since",
@@ -373,10 +374,10 @@ class TestFastVerifyRunner(unittest.TestCase):
 
     def test_08_changed_since_vesper_py_auto_escalates_full_scope(self) -> None:
         for spine_path in (
-            "vesper.py",
+            "python/vesper.py",
             "pyproject.toml",
-            "_vesper_build.py",
-            "01_contracts/envelope.schema.json",
+            "python/_vesper_build.py",
+            "python/01_contracts/envelope.schema.json",
             "crates/vesper-core/src/lib.rs",
             ".github/workflows/ci.yml",
         ):
@@ -397,7 +398,7 @@ class TestFastVerifyRunner(unittest.TestCase):
                 encoding="ascii",
             )
             base_sha = self._init_git_repo_and_commit(root, "base")
-            v_py = root / "vesper.py"
+            v_py = root / "python" / "vesper.py"
             v_py.write_text(v_py.read_text(encoding="ascii") + "\n# spine change\n", encoding="ascii")
 
             rep = fast_verify.run_verification(
@@ -461,7 +462,7 @@ class TestFastVerifyRunner(unittest.TestCase):
                 [
                     sys.executable,
                     "-B",
-                    str(REPO_ROOT / "03_guards" / "fast_verify.py"),
+                    str(REPO_ROOT / "python" / "03_guards" / "fast_verify.py"),
                     "--root",
                     str(root),
                     "--changed-since",
@@ -501,7 +502,7 @@ class TestFastVerifyRunner(unittest.TestCase):
                 [
                     sys.executable,
                     "-B",
-                    str(REPO_ROOT / "03_guards" / "fast_verify.py"),
+                    str(REPO_ROOT / "python" / "03_guards" / "fast_verify.py"),
                     "--root",
                     str(root),
                     "--changed-since",
@@ -535,9 +536,39 @@ class TestFastVerifyRunner(unittest.TestCase):
             self.assertTrue(rust_plan["run_cargo"])
             self.assertTrue(rust_plan["run_oracle"])
 
+    def test_matching_rust_cache_reuses_root_manifest_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "crates").mkdir()
+            manifest = root / "Cargo.toml"
+            manifest.write_text('[workspace.package]\nversion = "0.0.14"\n', encoding="ascii")
+            with patch.dict(os.environ, {"VESPER_FAST_VERIFY_CACHE_DIR": str(root / "cache")}):
+                cached = fast_verify._rust_cache_binary_path(root)
+                self.assertIsNotNone(cached)
+                cached.parent.mkdir(parents=True)
+                cached.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+                cached.chmod(0o755)
+
+                cases = (
+                    (["Cargo.toml", "Cargo.lock"], False),
+                    (["crates/vesper-cli/src/main.rs"], True),
+                )
+                for paths, should_build in cases:
+                    with self.subTest(paths=paths), patch.object(
+                        fast_verify, "collect_git_changed_files", return_value=("HEAD", paths),
+                    ), patch.object(
+                        fast_verify, "run_tier0", return_value=([], "0.0.14", 61),
+                    ), patch.object(
+                        fast_verify, "_find_offline_cargo", return_value=None,
+                    ) as find_cargo:
+                        report = fast_verify.run_verification(root, changed_since="HEAD")
+                        self.assertTrue(report["ok"])
+                        self.assertEqual(report["incremental"]["changed_files"], sorted(paths))
+                        self.assertEqual(find_cargo.called, should_build)
+
     def test_10_qa_planner_core_spine_doc_precedence_unmatched_code_and_no_rust_env_scrub(self) -> None:
-        # 1. Core-spine paths matching *.md (e.g. 01_contracts/*.md) must escalate instead of docs-only lane
-        for spine_md in ("01_contracts/contract.md", "crates/vesper-core/README.md"):
+        # 1. Core-spine paths matching *.md (e.g. python/01_contracts/*.md) must escalate instead of docs-only lane
+        for spine_md in ("python/01_contracts/contract.md", "crates/vesper-core/README.md"):
             plan_md = fast_verify.resolve_incremental_plan(REPO_ROOT, [spine_md], base_ref="HEAD")
             self.assertTrue(plan_md["scope_escalated"], msg=spine_md)
             self.assertFalse(plan_md["docs_only"], msg=spine_md)

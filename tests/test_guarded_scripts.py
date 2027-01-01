@@ -16,8 +16,8 @@ from unittest import mock
 from tests._loader import REPO_ROOT, load_vesper_module
 
 rg = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
-PROTECTED_SCHEMA = REPO_ROOT / "01_contracts" / "protected_paths.schema.json"
-ENVELOPE_SCHEMA = REPO_ROOT / "01_contracts" / "envelope.schema.json"
+PROTECTED_SCHEMA = REPO_ROOT / "python" / "01_contracts" / "protected_paths.schema.json"
+ENVELOPE_SCHEMA = REPO_ROOT / "python" / "01_contracts" / "envelope.schema.json"
 NOW = 1_800_000_000.0
 
 
@@ -370,7 +370,7 @@ class TestGuardedScripts(unittest.TestCase):
     def test_fast_path_skips_fnmatch_when_guarded_script_patterns_unset(self) -> None:
         code = (
             "import json, sys\n"
-            f"sys.path.insert(0, {str(REPO_ROOT / '03_guards')!r})\n"
+            f"sys.path.insert(0, {str(REPO_ROOT / 'python' / '03_guards')!r})\n"
             "import redline_guard as rg\n"
             f"payload = json.dumps({{'hookEventName': 'PreToolUse', 'cwd': {str(self.ws)!r}, "
             "'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'git status'}}})\n"

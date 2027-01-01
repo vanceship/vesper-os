@@ -15,7 +15,7 @@ from typing import Sequence
 from tests._loader import REPO_ROOT, load_vesper_module
 
 cc_mod = load_vesper_module("vesper_constitution_compiler", "02_kernel/constitution_compiler.py")
-VESPER_CLI = REPO_ROOT / "vesper.py"
+VESPER_CLI = REPO_ROOT / "python" / "vesper.py"
 
 
 def _run_vesper(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -34,7 +34,7 @@ def _run_vesper(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
 
 class TestConstitutionCompiler(unittest.TestCase):
     def test_schema_file_exists_and_valid_json(self) -> None:
-        schema_path = REPO_ROOT / "01_contracts" / "constitution.schema.json"
+        schema_path = REPO_ROOT / "python" / "01_contracts" / "constitution.schema.json"
         self.assertTrue(schema_path.is_file())
         doc = json.loads(schema_path.read_text(encoding="utf-8"))
         self.assertEqual(doc["$id"], "https://vesper-os.local/schemas/constitution.schema.json")

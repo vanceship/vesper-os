@@ -44,7 +44,7 @@ class TestJitCrystallizer(unittest.TestCase):
         shutil.rmtree(self._tmp, ignore_errors=True)
 
     def test_schema_contract_structure(self) -> None:
-        schema_path = REPO_ROOT / "01_contracts" / "jit_receipt.schema.json"
+        schema_path = REPO_ROOT / "python" / "01_contracts" / "jit_receipt.schema.json"
         doc = json.loads(schema_path.read_text(encoding="utf-8"))
         defs = doc["$defs"]
         self.assertIn("JitReceipt", defs)
@@ -372,7 +372,7 @@ class TestJitCrystallizer(unittest.TestCase):
                 [
                     sys.executable,
                     "-B",
-                    str(REPO_ROOT / "vesper.py"),
+                    str(REPO_ROOT / "python" / "vesper.py"),
                     "--state-dir",
                     str(state_dir),
                     "jit",
@@ -401,7 +401,7 @@ class TestJitCrystallizer(unittest.TestCase):
             [
                 sys.executable,
                 "-B",
-                str(REPO_ROOT / "vesper.py"),
+                str(REPO_ROOT / "python" / "vesper.py"),
                 "--state-dir",
                 str(state_dir),
                 "jit",

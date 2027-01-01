@@ -1,4 +1,4 @@
-"""Council 3-Gate regression suite for `v0.0.13` Mechanical Displacement Receipt & Cursor/Claude hooks."""
+"""Council 3-Gate regression suite for `v0.0.14` Mechanical Displacement Receipt & Cursor/Claude hooks."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET
 
 from tests._loader import REPO_ROOT, load_vesper_module
 
-VESPER_PY = REPO_ROOT / "vesper.py"
+VESPER_PY = REPO_ROOT / "python" / "vesper.py"
 
 
 class TestMechanicalDisplacementReceiptAndCursorHooks(unittest.TestCase):
@@ -90,15 +90,15 @@ class TestMechanicalDisplacementReceiptAndCursorHooks(unittest.TestCase):
 
         # Pure ASCII check on new contract, engine, and test files
         for rel in (
-            "01_contracts/builtin_mechanical_catalog.json",
-            "05_engines/rule_receipt.py",
+            "python/01_contracts/builtin_mechanical_catalog.json",
+            "python/05_engines/rule_receipt.py",
             "tests/test_rule_receipt.py",
         ):
             raw = (REPO_ROOT / rel).read_bytes()
             self.assertEqual([b for b in raw if b >= 128], [], msg=f"Non-ASCII byte in {rel}")
 
         # Frozen files invariant: 07_context/*.py == 1476 LOC
-        ctx_loc = sum(len(p.read_bytes().splitlines()) for p in sorted((REPO_ROOT / "07_context").glob("*.py")))
+        ctx_loc = sum(len(p.read_bytes().splitlines()) for p in sorted((REPO_ROOT / "python" / "07_context").glob("*.py")))
         self.assertEqual(ctx_loc, 1476)
 
         # Bare `vesper rules`, `vesper rules report`, and `vesper rules scan --workspace-only`
@@ -121,7 +121,7 @@ class TestMechanicalDisplacementReceiptAndCursorHooks(unittest.TestCase):
         self.assertEqual(jproc.returncode, 0, msg=jproc.stderr)
         doc = json.loads(jproc.stdout)
         self.assertTrue(doc["ok"])
-        self.assertEqual(doc["version"], "0.0.13")
+        self.assertEqual(doc["version"], "0.0.14")
         self.assertEqual(doc["badge_state"], "CLEAN_ROOM")
         self.assertEqual(doc["badge_label"], "38 LOCKS ARMED // CLEAN ROOM")
 

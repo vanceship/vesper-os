@@ -19,7 +19,7 @@ import unittest
 from typing import Any, Dict, List, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-VESPER_CLI = REPO_ROOT / "vesper.py"
+VESPER_CLI = REPO_ROOT / "python" / "vesper.py"
 
 
 class _HtmlIntegrityParser(HTMLParser):

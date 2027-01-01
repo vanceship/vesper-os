@@ -25,9 +25,9 @@ import unittest
 from tests._loader import REPO_ROOT, load_vesper_module
 
 rg = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
-GUARD_SCRIPT = REPO_ROOT / "03_guards" / "redline_guard.py"
-VESPER_CLI = REPO_ROOT / "vesper.py"
-SCHEMA_PATH = REPO_ROOT / "01_contracts" / "hook_protocol.schema.json"
+GUARD_SCRIPT = REPO_ROOT / "python" / "03_guards" / "redline_guard.py"
+VESPER_CLI = REPO_ROOT / "python" / "vesper.py"
+SCHEMA_PATH = REPO_ROOT / "python" / "01_contracts" / "hook_protocol.schema.json"
 
 DOT_ENV = "." + "e" + "nv"
 

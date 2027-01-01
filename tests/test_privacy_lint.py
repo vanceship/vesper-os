@@ -98,7 +98,7 @@ class PrivacyLintTest(unittest.TestCase):
             sha_file = tmp_dir / "sha_words.json"
             sha_file.write_text(json.dumps({"hashes": [cjk_digest]}), encoding="utf-8")
 
-            script = REPO_ROOT / "03_guards" / "privacy_lint.py"
+            script = REPO_ROOT / "python" / "03_guards" / "privacy_lint.py"
             proc = subprocess.run(
                 [
                     sys.executable,

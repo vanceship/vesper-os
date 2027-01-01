@@ -19,7 +19,7 @@ from contrib.labs.tests._loader import REPO_ROOT, load_vesper_module
 
 brain_db = load_vesper_module("vesper_brain_db", "contrib/labs/brain_db.py")
 ek_mod = load_vesper_module("vesper_event_kernel", "contrib/labs/event_kernel.py")
-VESPER_CLI = REPO_ROOT / "vesper.py"
+VESPER_CLI = REPO_ROOT / "python" / "vesper.py"
 
 
 def _run_vesper(args: Sequence[str]) -> subprocess.CompletedProcess[str]:

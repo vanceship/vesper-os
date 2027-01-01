@@ -30,8 +30,8 @@ from unittest import mock
 from tests._loader import REPO_ROOT, load_vesper_module
 
 rg = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
-GUARD_SCRIPT = REPO_ROOT / "03_guards" / "redline_guard.py"
-SCHEMA_PATH = REPO_ROOT / "01_contracts" / "protected_paths.schema.json"
+GUARD_SCRIPT = REPO_ROOT / "python" / "03_guards" / "redline_guard.py"
+SCHEMA_PATH = REPO_ROOT / "python" / "01_contracts" / "protected_paths.schema.json"
 
 
 def _eval_tool(
@@ -429,7 +429,7 @@ class TestCustomProtectedPathsPolicy(unittest.TestCase):
         # In a fresh `python3 -B -S` process with no custom policy configured, neither `stat` nor `fnmatch` is imported.
         code = (
             "import json, sys\n"
-            f"sys.path.insert(0, {str(REPO_ROOT / '03_guards')!r})\n"
+            f"sys.path.insert(0, {str(REPO_ROOT / 'python' / '03_guards')!r})\n"
             "import redline_guard as rg\n"
             f"payload = json.dumps({{'hookEventName': 'PreToolUse', 'cwd': {str(self.ws)!r}, "
             "'toolCall': {'name': 'read_file', 'args': {'Path': 'README.md'}}})\n"
@@ -458,7 +458,7 @@ class TestCustomProtectedPathsPolicy(unittest.TestCase):
         )
         code2 = (
             "import json, sys\n"
-            f"sys.path.insert(0, {str(REPO_ROOT / '03_guards')!r})\n"
+            f"sys.path.insert(0, {str(REPO_ROOT / 'python' / '03_guards')!r})\n"
             "import redline_guard as rg\n"
             f"payload = json.dumps({{'hookEventName': 'PreToolUse', 'cwd': {str(self.ws)!r}, "
             f"'protectedPathsFile': {str(pol_no_glob)!r}, "

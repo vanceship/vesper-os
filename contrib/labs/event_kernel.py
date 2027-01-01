@@ -860,7 +860,7 @@ def render_launchd_plist(
     script_path = (
         Path(vesper_script).expanduser().resolve()
         if vesper_script is not None
-        else (Path(__file__).resolve().parents[2] / "vesper.py").resolve()
+        else (Path(__file__).resolve().parents[2] / "python" / "vesper.py").resolve()
     )
     state_path = Path(state_dir).expanduser().resolve()
     _reject_control_chars([py_bin, str(script_path), str(state_path)])
@@ -899,7 +899,7 @@ def render_systemd_units(
     script_path = (
         Path(vesper_script).expanduser().resolve()
         if vesper_script is not None
-        else (Path(__file__).resolve().parents[2] / "vesper.py").resolve()
+        else (Path(__file__).resolve().parents[2] / "python" / "vesper.py").resolve()
     )
     state_path = Path(state_dir).expanduser().resolve()
 

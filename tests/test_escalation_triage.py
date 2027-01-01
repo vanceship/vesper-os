@@ -74,7 +74,7 @@ class TestEscalationTriageAndG7(unittest.TestCase):
     # -------------------------------------------------------------------------
 
     def test_01_triage_schema_json_structure(self) -> None:
-        schema_path = REPO_ROOT / "01_contracts" / "triage.schema.json"
+        schema_path = REPO_ROOT / "python" / "01_contracts" / "triage.schema.json"
         self.assertTrue(schema_path.is_file())
         doc = json.loads(schema_path.read_text(encoding="utf-8"))
         self.assertIn("$defs", doc)
@@ -88,7 +88,7 @@ class TestEscalationTriageAndG7(unittest.TestCase):
         )
 
     def test_02_redlines_constitution_preserves_existing_and_adds_triage(self) -> None:
-        redlines_path = REPO_ROOT / "00_constitution" / "redlines.json"
+        redlines_path = REPO_ROOT / "python" / "00_constitution" / "redlines.json"
         doc = json.loads(redlines_path.read_text(encoding="utf-8"))
         self.assertEqual(doc["schema_version"], "1.0.0")
         self.assertTrue(doc["immutable"])
@@ -564,7 +564,7 @@ class TestEscalationTriageAndG7(unittest.TestCase):
 
         def run_vesper(*cli_args: str) -> subprocess.CompletedProcess:
             return subprocess.run(
-                [sys.executable, "-B", str(REPO_ROOT / "vesper.py"), "--state-dir", str(state_dir), *cli_args],
+                [sys.executable, "-B", str(REPO_ROOT / "python" / "vesper.py"), "--state-dir", str(state_dir), *cli_args],
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,
@@ -614,7 +614,7 @@ class TestEscalationTriageAndG7(unittest.TestCase):
 
     def test_34_vesper_cli_doctor_includes_escalation_triage_and_schema(self) -> None:
         proc = subprocess.run(
-            [sys.executable, "-B", str(REPO_ROOT / "vesper.py"), "doctor", "--json"],
+            [sys.executable, "-B", str(REPO_ROOT / "python" / "vesper.py"), "doctor", "--json"],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,

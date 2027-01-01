@@ -19,7 +19,7 @@ from tests._loader import REPO_ROOT
 
 
 def _load_build_backend():
-    spec = importlib.util.spec_from_file_location("vesper_build_backend", str(REPO_ROOT / "_vesper_build.py"))
+    spec = importlib.util.spec_from_file_location("vesper_build_backend", str(REPO_ROOT / "python" / "_vesper_build.py"))
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -31,9 +31,9 @@ class TestStdlibPackaging(unittest.TestCase):
         pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn("requires = []", pyproject)
         self.assertIn('build-backend = "_vesper_build"', pyproject)
-        self.assertIn('backend-path = ["."]', pyproject)
+        self.assertIn('backend-path = ["python"]', pyproject)
         self.assertIn('name = "vesper-os"', pyproject)
-        self.assertIn('version = "0.0.13"', pyproject)
+        self.assertIn('version = "0.0.14"', pyproject)
         self.assertIn("dependencies = []", pyproject)
         self.assertIn('vesper = "vesper_os.vesper:main"', pyproject)
 
@@ -90,6 +90,9 @@ class TestStdlibPackaging(unittest.TestCase):
                     "README.zh-CN.md",
                     "CHANGELOG.md",
                     "docs/HOOK_PROTOCOL.md",
+                ):
+                    self.assertEqual(zf.read(f"vesper_os/{rel}"), (REPO_ROOT / rel).read_bytes())
+                for py_rel in (
                     "03_guards/_redline_g3.py",
                     "03_guards/_redline_prompt_budget.py",
                     "03_guards/activation_manager.py",
@@ -100,7 +103,7 @@ class TestStdlibPackaging(unittest.TestCase):
                     "01_contracts/rule_ledger.schema.json",
                     "06_playbooks/prompt_to_code_extraction.md",
                 ):
-                    self.assertEqual(zf.read(f"vesper_os/{rel}"), (REPO_ROOT / rel).read_bytes())
+                    self.assertEqual(zf.read(f"vesper_os/{py_rel}"), (REPO_ROOT / "python" / py_rel).read_bytes())
                 self.assertEqual(
                     {n for n in names if n.startswith("vesper_os/docs/")},
                     {"vesper_os/docs/HOOK_PROTOCOL.md"},
@@ -195,7 +198,7 @@ class TestStdlibPackaging(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(ver_proc.returncode, 0, msg=ver_proc.stderr)
-            self.assertEqual(ver_proc.stdout.strip(), "vesper 0.0.13")
+            self.assertEqual(ver_proc.stdout.strip(), "vesper 0.0.14")
 
             doc_proc = subprocess.run(
                 [str(vesper_bin), "doctor", "--json"],
@@ -212,7 +215,7 @@ class TestStdlibPackaging(unittest.TestCase):
             )
             doc = json.loads(doc_proc.stdout)
             self.assertTrue(doc["ok"], msg=doc)
-            self.assertEqual(doc["version"], "0.0.13")
+            self.assertEqual(doc["version"], "0.0.14")
             scanned = doc["checks"]["privacy_lint"]["scanned_files"]
             self.assertEqual(scanned, 61)
             self.assertGreaterEqual(scanned, 10)

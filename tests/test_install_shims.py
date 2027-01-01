@@ -15,8 +15,8 @@ import unittest
 from tests._loader import REPO_ROOT, load_vesper_module
 
 sg = load_vesper_module("vesper_shim_generator", "03_guards/shim_generator.py")
-VESPER_CLI = REPO_ROOT / "vesper.py"
-GUARD_SCRIPT = REPO_ROOT / "03_guards" / "redline_guard.py"
+VESPER_CLI = REPO_ROOT / "python" / "vesper.py"
+GUARD_SCRIPT = REPO_ROOT / "python" / "03_guards" / "redline_guard.py"
 
 
 class TestInstallShims(unittest.TestCase):

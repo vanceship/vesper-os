@@ -30,8 +30,8 @@ from tests._loader import REPO_ROOT, load_vesper_module
 adapters = load_vesper_module("vesper_kernel_adapters", "02_kernel/adapters.py")
 heal_arbiter = load_vesper_module("vesper_heal_arbiter", "03_guards/heal_arbiter.py")
 nightwatch = load_vesper_module("vesper_nightwatch_racer", "contrib/labs/nightwatch_racer.py")
-VESPER_CLI = REPO_ROOT / "vesper.py"
-HEAL_CLI = REPO_ROOT / "03_guards" / "heal_arbiter.py"
+VESPER_CLI = REPO_ROOT / "python" / "vesper.py"
+HEAL_CLI = REPO_ROOT / "python" / "03_guards" / "heal_arbiter.py"
 
 
 class _StubRunner(adapters.SandboxRunnerAdapter):

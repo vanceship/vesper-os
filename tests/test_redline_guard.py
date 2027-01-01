@@ -34,7 +34,7 @@ import unittest
 from tests._loader import REPO_ROOT, load_vesper_module
 
 redline_guard = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
-VESPER_CLI = REPO_ROOT / "vesper.py"
+VESPER_CLI = REPO_ROOT / "python" / "vesper.py"
 
 
 def _pre_tool_payload(
@@ -423,8 +423,8 @@ class TestRedlineGuard30FixturesAndLatency(unittest.TestCase):
         self.assertLess(max_single_ms, 50.0)
 
     def test_cli_stdin_stdout_protojson_and_hooks_template(self) -> None:
-        script_path = REPO_ROOT / "03_guards" / "redline_guard.py"
-        hooks_json_path = REPO_ROOT / "03_guards" / "redline_guard_hooks.json"
+        script_path = REPO_ROOT / "python" / "03_guards" / "redline_guard.py"
+        hooks_json_path = REPO_ROOT / "python" / "03_guards" / "redline_guard_hooks.json"
 
         # Verify standalone hooks template exists ONLY in repo 03_guards/ and has valid structure + -B -S.
         self.assertTrue(hooks_json_path.is_file())
@@ -970,7 +970,7 @@ class TestRedlineGuard30FixturesAndLatency(unittest.TestCase):
         self.assertIn("ANTI_INJECTION_GUARD", r_prompt["hookSpecificOutput"]["additionalContext"])
 
         # 9. Malformed stdin with --protocol claude-code -> exit 0 + permissionDecision: deny
-        script_path = REPO_ROOT / "03_guards" / "redline_guard.py"
+        script_path = REPO_ROOT / "python" / "03_guards" / "redline_guard.py"
         p_bad = subprocess.run(
             [sys.executable, "-B", str(script_path), "--protocol", "claude-code", "--event", "PreToolUse"],
             input="{broken_json",
@@ -1158,7 +1158,7 @@ class TestRedlineGuard30FixturesAndLatency(unittest.TestCase):
             self.assertEqual(r_ok["decision"], "allow", msg=f"False positive on {benign!r}: {r_ok}")
 
     def test_v131_cli_minus_B_minus_S_full_protocol_and_crypto_matrix(self) -> None:
-        script_path = REPO_ROOT / "03_guards" / "redline_guard.py"
+        script_path = REPO_ROOT / "python" / "03_guards" / "redline_guard.py"
         base_env = {**dict(os.environ), "PYTHONDONTWRITEBYTECODE": "1"}
 
         def _run_bs(payload_obj: Dict[str, Any], *cli_flags: str, extra_env: Dict[str, str] | None = None) -> Dict[str, Any]:

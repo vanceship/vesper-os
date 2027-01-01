@@ -1254,6 +1254,8 @@ class JitCrystallizer:
 def run_doctor_check(repo_root: Path) -> Dict[str, Any]:
     """Compact self-check invoked by `vesper doctor`."""
     schema_path = repo_root / "01_contracts" / "jit_receipt.schema.json"
+    if not schema_path.is_file():
+        schema_path = repo_root / "python" / "01_contracts" / "jit_receipt.schema.json"
     passed: List[str] = []
     failures: List[Dict[str, str]] = []
 

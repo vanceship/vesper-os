@@ -182,7 +182,7 @@ class TestTournamentArena(unittest.TestCase):
             [
                 sys.executable,
                 "-B",
-                str(REPO_ROOT / "vesper.py"),
+                str(REPO_ROOT / "python" / "vesper.py"),
                 "tournament",
                 "run",
                 "--spec",
@@ -201,7 +201,7 @@ class TestTournamentArena(unittest.TestCase):
             [
                 sys.executable,
                 "-B",
-                str(REPO_ROOT / "vesper.py"),
+                str(REPO_ROOT / "python" / "vesper.py"),
                 "tournament",
                 "immunity-list",
                 "--bank",

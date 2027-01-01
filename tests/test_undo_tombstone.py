@@ -214,7 +214,7 @@ class TestUndoTombstoneMode(unittest.TestCase):
             [
                 sys.executable,
                 "-B",
-                str(REPO_ROOT / "vesper.py"),
+                str(REPO_ROOT / "python" / "vesper.py"),
                 "undo",
                 "tombstone-remove",
                 "--journal",
@@ -236,7 +236,7 @@ class TestUndoTombstoneMode(unittest.TestCase):
             [
                 sys.executable,
                 "-B",
-                str(REPO_ROOT / "vesper.py"),
+                str(REPO_ROOT / "python" / "vesper.py"),
                 "undo",
                 "tombstone-restore",
                 "--journal",

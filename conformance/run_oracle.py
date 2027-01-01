@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import zipfile
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+PYTHON_ROOT = REPO_ROOT / "python"
 CONFORMANCE_DIR = Path(__file__).resolve().parent
 
 SUITE_FILES: Tuple[str, ...] = (
@@ -43,7 +44,9 @@ SUITE_FILES: Tuple[str, ...] = (
 def _load_mod(alias: str, rel_path: str) -> ModuleType:
     if alias in sys.modules:
         return sys.modules[alias]
-    target = (REPO_ROOT / rel_path).resolve()
+    target = (PYTHON_ROOT / rel_path).resolve()
+    if not target.is_file():
+        target = (REPO_ROOT / rel_path).resolve()
     spec = importlib.util.spec_from_file_location(alias, str(target))
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load {target}")
@@ -212,7 +215,7 @@ def _run_hook_guard_suite(doc: Dict[str, Any], rust_bin: Optional[Path]) -> Tupl
 
             if "exit_code" in exp:
                 proc = subprocess.run(
-                    [sys.executable, "-B", "-S", str(REPO_ROOT / "03_guards" / "redline_guard.py"), "--protocol", protocol, "--mode", mode],
+                    [sys.executable, "-B", "-S", str(PYTHON_ROOT / "03_guards" / "redline_guard.py"), "--protocol", protocol, "--mode", mode],
                     input=raw_stdin,
                     capture_output=True,
                     text=True,

@@ -36,48 +36,49 @@ def _make_tiny_png(width: int, height: int) -> bytes:
 
 
 def _seed_minimal_valid_repo(root: Path, ver: str = "0.0.12") -> None:
-    """Create a self-consistent minimal repository tree passing all 4 parity checks."""
+    """Create a self-consistent minimal repository tree passing all parity checks."""
     for d in (
-        "01_contracts",
-        "02_kernel",
-        "03_guards",
-        "04_cockpit",
+        "python/01_contracts",
+        "python/02_kernel",
+        "python/03_guards",
+        "python/04_cockpit",
         "conformance",
         "contrib/labs",
         "docs",
     ):
         (root / d).mkdir(parents=True, exist_ok=True)
 
-    (root / "vesper.py").write_text(f'__version__ = "{ver}"\n', encoding="ascii")
+    (root / "python" / "vesper.py").write_text(f'__version__ = "{ver}"\n', encoding="ascii")
     (root / "pyproject.toml").write_text(
-        f'[build-system]\nrequires = []\nbuild-backend = "_vesper_build"\n\n'
+        f'[build-system]\nrequires = []\nbuild-backend = "_vesper_build"\nbackend-path = ["python"]\n\n'
         f'[project]\nname = "vesper-os"\nversion = "{ver}"\ndependencies = []\n',
         encoding="ascii",
     )
-    (root / "_vesper_build.py").write_text(
+    (root / "python" / "_vesper_build.py").write_text(
         "from pathlib import Path\n"
         f'VERSION = "{ver}"\n'
         'PACKAGE_DIRS = ("01_contracts", "02_kernel", "03_guards", "04_cockpit")\n'
         'PACKAGE_ROOT_FILES = ("vesper.py", "README.md", "README.zh-CN.md", "CHANGELOG.md", "docs/HOOK_PROTOCOL.md")\n'
         'EXCLUDED_REL_PATHS = frozenset({"03_guards/doc_parity_lint.py", "docs/diagram_manifest.json"})\n'
-        "def _iter_package_files(root):\n"
-        "    root = Path(root)\n"
+        "def _iter_package_files(root=None):\n"
+        "    repo_root = Path(root) if root is not None else Path(__file__).resolve().parents[1]\n"
+        "    py_root = repo_root / 'python'\n"
         "    for f in PACKAGE_ROOT_FILES:\n"
-        "        p = root / f\n"
+        "        p = (py_root / f) if f == 'vesper.py' else (repo_root / f)\n"
         "        if p.is_file():\n"
         "            yield f'vesper_os/{f}', p\n"
         "    for d in PACKAGE_DIRS:\n"
-        "        base = root / d\n"
+        "        base = py_root / d\n"
         "        if not base.is_dir():\n"
         "            continue\n"
         "        for p in sorted(base.rglob('*')):\n"
         "            if p.is_file():\n"
-        "                rel = p.relative_to(root).as_posix()\n"
+        "                rel = p.relative_to(py_root).as_posix()\n"
         "                if rel not in EXCLUDED_REL_PATHS:\n"
         "                    yield f'vesper_os/{rel}', p\n",
         encoding="ascii",
     )
-    (root / "02_kernel" / "_cli_handlers.py").write_text(
+    (root / "python" / "02_kernel" / "_cli_handlers.py").write_text(
         "import argparse\n"
         f'__version__ = "{ver}"\n'
         "def build_parser():\n"
@@ -90,16 +91,16 @@ def _seed_minimal_valid_repo(root: Path, ver: str = "0.0.12") -> None:
         "    return p\n",
         encoding="ascii",
     )
-    (root / "03_guards" / "activation_manager.py").write_text(
+    (root / "python" / "03_guards" / "activation_manager.py").write_text(
         f'VESPER_VERSION = "{ver}"\n',
         encoding="ascii",
     )
-    (root / "03_guards" / "doc_parity_lint.py").write_text("# parity gate\n", encoding="ascii")
-    (root / "04_cockpit" / "cockpit_server.py").write_text(
+    (root / "python" / "03_guards" / "doc_parity_lint.py").write_text("# parity gate\n", encoding="ascii")
+    (root / "python" / "04_cockpit" / "cockpit_server.py").write_text(
         f'SCHEMA_VERSION, VESPER_VERSION = "1.0", "{ver}"\n',
         encoding="ascii",
     )
-    (root / "01_contracts" / "hook_protocol.schema.json").write_text("{}\n", encoding="ascii")
+    (root / "python" / "01_contracts" / "hook_protocol.schema.json").write_text("{}\n", encoding="ascii")
     (root / "contrib" / "labs" / "brain_db.py").write_text("# archived lab\n", encoding="ascii")
     (root / "Cargo.toml").write_text(
         f'[workspace.package]\nversion = "{ver}"\n'
@@ -121,19 +122,19 @@ def _seed_minimal_valid_repo(root: Path, ver: str = "0.0.12") -> None:
         )
 
     # Layer READMEs
-    (root / "01_contracts" / "README.md").write_text(
+    (root / "python" / "01_contracts" / "README.md").write_text(
         "# Contracts\n- `hook_protocol.schema.json`\n",
         encoding="ascii",
     )
-    (root / "02_kernel" / "README.md").write_text(
+    (root / "python" / "02_kernel" / "README.md").write_text(
         "# Kernel\n- `_cli_handlers.py`\n*(Archived `brain_db.py` lives in `contrib/labs/brain_db.py`.)*\n",
         encoding="ascii",
     )
-    (root / "03_guards" / "README.md").write_text(
+    (root / "python" / "03_guards" / "README.md").write_text(
         "# Guards\n- `activation_manager.py`\n- `doc_parity_lint.py`\n",
         encoding="ascii",
     )
-    (root / "04_cockpit" / "README.md").write_text(
+    (root / "python" / "04_cockpit" / "README.md").write_text(
         "# Cockpit\n- `cockpit_server.py`\n",
         encoding="ascii",
     )
@@ -143,7 +144,7 @@ def _seed_minimal_valid_repo(root: Path, ver: str = "0.0.12") -> None:
     )
     (root / "docs" / "HOOK_PROTOCOL.md").write_text(
         f"# Hook Protocol (`v{ver}`)\n"
-        "Backed by [`01_contracts/hook_protocol.schema.json`](../01_contracts/hook_protocol.schema.json).\n"
+        "Backed by [`python/01_contracts/hook_protocol.schema.json`](../python/01_contracts/hook_protocol.schema.json).\n"
         "```sh\nvesper doctor --json\n```\n",
         encoding="ascii",
     )
@@ -193,7 +194,7 @@ def _seed_minimal_valid_repo(root: Path, ver: str = "0.0.12") -> None:
         encoding="ascii",
     )
     (root / "CHANGELOG.md").write_text(
-        f"# Changelog\n\n## [{ver}] - 2026-12-31\n- Current release (`02_kernel/_cli_handlers.py`).\n\n"
+        f"# Changelog\n\n## [{ver}] - 2026-12-31\n- Current release (`python/02_kernel/_cli_handlers.py`).\n\n"
         "## [0.0.2] - 2026-12-30\n- Historical moved path `02_kernel/old_historical_only.py`.\n",
         encoding="ascii",
     )
@@ -233,13 +234,13 @@ def _seed_minimal_valid_repo(root: Path, ver: str = "0.0.12") -> None:
 
 class TestDocParityMechanicalGate(unittest.TestCase):
     def test_01_source_is_pure_ascii_zero_network_and_live_repo_passes(self) -> None:
-        for rel in ("03_guards/doc_parity_lint.py", "tests/test_doc_parity_gate.py"):
+        for rel in ("python/03_guards/doc_parity_lint.py", "tests/test_doc_parity_gate.py"):
             fpath = REPO_ROOT / rel
             raw = fpath.read_bytes()
             non_ascii = [b for b in raw if b >= 128]
             self.assertEqual(non_ascii, [], msg=f"Non-ASCII bytes found in {rel}")
 
-        lint_tree = ast.parse((REPO_ROOT / "03_guards" / "doc_parity_lint.py").read_text(encoding="ascii"))
+        lint_tree = ast.parse((REPO_ROOT / "python" / "03_guards" / "doc_parity_lint.py").read_text(encoding="ascii"))
         for node in ast.walk(lint_tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -251,7 +252,7 @@ class TestDocParityMechanicalGate(unittest.TestCase):
 
         report = doc_parity_lint.scan_doc_parity(REPO_ROOT)
         self.assertTrue(report.ok, msg=[v.to_dict() for v in report.violations])
-        self.assertEqual(report.version, "0.0.13")
+        self.assertEqual(report.version, "0.0.14")
         self.assertEqual(report.wheel_scanned_files, 61)
         self.assertEqual(report.conformance_counts["total"], 153)
         self.assertEqual(report.conformance_counts["hook_guard_vectors.json"], 68)
@@ -264,7 +265,7 @@ class TestDocParityMechanicalGate(unittest.TestCase):
             [
                 sys.executable,
                 "-B",
-                str(REPO_ROOT / "03_guards" / "doc_parity_lint.py"),
+                str(REPO_ROOT / "python" / "03_guards" / "doc_parity_lint.py"),
                 "--root",
                 str(REPO_ROOT),
                 "--json",
@@ -290,7 +291,7 @@ class TestDocParityMechanicalGate(unittest.TestCase):
                 '[workspace.package]\nversion = "0.0.10"\ndescription = "Guardrails"\n',
                 encoding="ascii",
             )
-            (root / "04_cockpit" / "cockpit_server.py").write_text(
+            (root / "python" / "04_cockpit" / "cockpit_server.py").write_text(
                 'SCHEMA_VERSION, VESPER_VERSION = "1.0", "0.0.10"\n',
                 encoding="ascii",
             )
@@ -319,16 +320,16 @@ class TestDocParityMechanicalGate(unittest.TestCase):
             _seed_minimal_valid_repo(root)
 
             # Illustrative link inside backticks must NOT be flagged, whereas real broken link MUST fail.
-            (root / "02_kernel" / "README.md").write_text(
+            (root / "python" / "02_kernel" / "README.md").write_text(
                 "# Kernel\n"
                 "- `_cli_handlers.py`\n"
                 "- Syntax example `[x](./sub.md)` inside backticks is fine.\n"
                 "- Real broken link: [Missing Doc](docs/DOES_NOT_EXIST.md)\n"
-                "- Moved file path: `02_kernel/event_kernel.py`\n"
+                "- Moved file path: `python/02_kernel/event_kernel.py`\n"
                 "- Unqualified archived module: `brain_db.py`\n",
                 encoding="ascii",
             )
-            (root / "01_contracts" / "extra_unlisted.schema.json").write_text("{}\n", encoding="ascii")
+            (root / "python" / "01_contracts" / "extra_unlisted.schema.json").write_text("{}\n", encoding="ascii")
 
             rep = doc_parity_lint.scan_doc_parity(root)
             self.assertFalse(rep.ok)
@@ -352,8 +353,8 @@ class TestDocParityMechanicalGate(unittest.TestCase):
                 json.dumps({"vectors": [{"id": i} for i in range(69)]}),
                 encoding="ascii",
             )
-            (root / "02_kernel" / "new_runtime_helper.py").write_text("# helper\n", encoding="ascii")
-            (root / "02_kernel" / "README.md").write_text(
+            (root / "python" / "02_kernel" / "new_runtime_helper.py").write_text("# helper\n", encoding="ascii")
+            (root / "python" / "02_kernel" / "README.md").write_text(
                 "# Kernel\n- `_cli_handlers.py`\n- `new_runtime_helper.py`\n",
                 encoding="ascii",
             )
@@ -426,7 +427,7 @@ class TestDocParityMechanicalGate(unittest.TestCase):
             root = Path(tmp)
             _seed_minimal_valid_repo(root)
             # Match production `_VesperArgumentParser.error()` raising ValueError subclass instead of SystemExit.
-            (root / "02_kernel" / "_cli_handlers.py").write_text(
+            (root / "python" / "02_kernel" / "_cli_handlers.py").write_text(
                 "import argparse\n"
                 '__version__ = "0.0.12"\n'
                 "class _ArgumentError(ValueError):\n"
@@ -454,7 +455,7 @@ class TestDocParityMechanicalGate(unittest.TestCase):
                 [
                     sys.executable,
                     "-B",
-                    str(REPO_ROOT / "03_guards" / "doc_parity_lint.py"),
+                    str(REPO_ROOT / "python" / "03_guards" / "doc_parity_lint.py"),
                     "--root",
                     str(root),
                     "--json",
@@ -487,6 +488,25 @@ class TestDocParityMechanicalGate(unittest.TestCase):
             rep = doc_parity_lint.scan_doc_parity(root)
             self.assertFalse(rep.ok)
             self.assertIn("WHEEL_SCANNED_FILES_DRIFT", {v.rule_id for v in rep.violations})
+
+    def test_09_forbids_root_numbered_layers_root_python_entries_and_legacy_test_v_filenames(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vesper_doc_parity_hygiene_") as tmp:
+            root = Path(tmp)
+            _seed_minimal_valid_repo(root)
+            self.assertTrue(doc_parity_lint.scan_doc_parity(root).ok)
+
+            (root / "03_guards").mkdir()
+            (root / "vesper.py").write_text("# stale root entry\n", encoding="ascii")
+            (root / "tests").mkdir()
+            legacy_name = "test_" + "v11_legacy_probe.py"
+            (root / "tests" / legacy_name).write_text("# legacy name\n", encoding="ascii")
+
+            rep = doc_parity_lint.scan_doc_parity(root)
+            self.assertFalse(rep.ok)
+            rules = {v.rule_id for v in rep.violations}
+            self.assertIn("FORBIDDEN_ROOT_LAYER_DIR", rules)
+            self.assertIn("FORBIDDEN_ROOT_PYTHON_ENTRY", rules)
+            self.assertIn("LEGACY_VERSION_PREFIXED_TEST", rules)
 
 
 if __name__ == "__main__":

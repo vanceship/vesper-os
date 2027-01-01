@@ -14,7 +14,7 @@ from typing import Any, Dict, Sequence
 from tests._loader import REPO_ROOT, load_vesper_module
 
 fsc_mod = load_vesper_module("vesper_fast_scan_cache", "02_kernel/fast_scan_cache.py")
-VESPER_CLI = REPO_ROOT / "vesper.py"
+VESPER_CLI = REPO_ROOT / "python" / "vesper.py"
 
 
 def _run_vesper(args: Sequence[str]) -> subprocess.CompletedProcess[str]:

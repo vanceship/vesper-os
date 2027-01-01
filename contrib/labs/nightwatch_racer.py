@@ -162,7 +162,7 @@ def _default_recommended_max_workers(default: int = 5) -> int:
     alias = "vesper_kernel_adapters"
     mod = sys.modules.get(alias)
     if mod is None:
-        adapter_path = Path(__file__).resolve().parents[2] / "02_kernel" / "adapters.py"
+        adapter_path = Path(__file__).resolve().parents[2] / "python" / "02_kernel" / "adapters.py"
         if adapter_path.is_file():
             spec = importlib.util.spec_from_file_location(alias, str(adapter_path))
             if spec is not None and spec.loader is not None:

@@ -23,7 +23,7 @@ intent_compiler = load_vesper_module("vesper_intent_compiler", "contrib/labs/int
 decision_card = load_vesper_module("vesper_decision_card", "contrib/labs/decision_card.py")
 cockpit_ui = load_vesper_module("vesper_cockpit_ui", "contrib/labs/cockpit_ui.py")
 
-VESPER_CLI = REPO_ROOT / "vesper.py"
+VESPER_CLI = REPO_ROOT / "python" / "vesper.py"
 
 
 def _run_cli(args: Sequence[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:

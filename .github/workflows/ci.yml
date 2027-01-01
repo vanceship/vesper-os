@@ -42,7 +42,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           # Multi-core parallel pool + serial tail replacing serial unittest discover -s tests and discover -s contrib/labs/tests
-          python -B 03_guards/fast_verify.py --tier 1 --no-rust --json > "$RUNNER_TEMP/fast_verify.json"
+          python -B python/03_guards/fast_verify.py --tier 1 --no-rust --json > "$RUNNER_TEMP/fast_verify.json"
           python -B - << 'PYEOF'
           import json, os
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "fast_verify.json"), encoding="utf-8"))
@@ -54,7 +54,7 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          python -B 03_guards/privacy_lint.py --root . --json > "$RUNNER_TEMP/privacy_lint.json"
+          python -B python/03_guards/privacy_lint.py --root . --json > "$RUNNER_TEMP/privacy_lint.json"
           cat "$RUNNER_TEMP/privacy_lint.json"
           python -B - << 'PYEOF'
           import json, os
@@ -66,7 +66,7 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          python -B 03_guards/doc_parity_lint.py --root . --json > "$RUNNER_TEMP/doc_parity_lint.json"
+          python -B python/03_guards/doc_parity_lint.py --root . --json > "$RUNNER_TEMP/doc_parity_lint.json"
           cat "$RUNNER_TEMP/doc_parity_lint.json"
           python -B - << 'PYEOF'
           import json, os
@@ -78,7 +78,7 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          python -B vesper.py doctor --json > "$RUNNER_TEMP/doctor.json"
+          python -B python/vesper.py doctor --json > "$RUNNER_TEMP/doctor.json"
           cat "$RUNNER_TEMP/doctor.json"
           python -B - << 'PYEOF'
           import json, os
@@ -87,7 +87,7 @@ jobs:
           assert d["activation_status"] == "INACTIVE", d
           PYEOF
           set +e
-          python -B vesper.py doctor --require-active --json > "$RUNNER_TEMP/doctor_req.json"
+          python -B python/vesper.py doctor --require-active --json > "$RUNNER_TEMP/doctor_req.json"
           REQ_RC=$?
           set -e
           test "$REQ_RC" -eq 2
@@ -104,11 +104,11 @@ jobs:
           printf '%s\n' '{"protected_paths":["deploy/prod/k8s.yaml"]}' > "$RUNNER_TEMP/bad_policy.json"
           printf '%s\n' '{"schema_version":"1.0","protected_paths":["deploy/prod/k8s.yaml"]}' > "$RUNNER_TEMP/good_policy.json"
           set +e
-          python -B vesper.py policy validate "$RUNNER_TEMP/bad_policy.json" --json > "$RUNNER_TEMP/bad_policy_out.json"
+          python -B python/vesper.py policy validate "$RUNNER_TEMP/bad_policy.json" --json > "$RUNNER_TEMP/bad_policy_out.json"
           BAD_RC=$?
           set -e
           test "$BAD_RC" -eq 2
-          python -B vesper.py policy validate "$RUNNER_TEMP/good_policy.json" --json > "$RUNNER_TEMP/good_policy_out.json"
+          python -B python/vesper.py policy validate "$RUNNER_TEMP/good_policy.json" --json > "$RUNNER_TEMP/good_policy_out.json"
           python -B - << 'PYEOF'
           import json, os
           bad = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "bad_policy_out.json"), encoding="utf-8"))
@@ -127,7 +127,7 @@ jobs:
           "$VENV_DIR/bin/python" -m pip install --no-index --no-cache-dir --no-build-isolation --no-deps --no-compile .
           REPO_DIR="$PWD"
           cd "$RUNNER_TEMP"
-          test "$("$VENV_DIR/bin/vesper" --version)" = "vesper 0.0.13"
+          test "$("$VENV_DIR/bin/vesper" --version)" = "vesper 0.0.14"
           "$VENV_DIR/bin/vesper" doctor --json > "$RUNNER_TEMP/pkg_doctor.json"
           VESPER_RUST_BIN=disabled VESPER_STATE_DIR="$VENV_DIR/empty-state" \
             "$VENV_DIR/bin/vesper" gain --json > "$VENV_DIR/gain.json"
@@ -148,7 +148,7 @@ jobs:
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_doctor.json"), encoding="utf-8"))
           assert d["ok"] is True, d
           assert d["activation_status"] == "INACTIVE", d
-          assert d["version"] == "0.0.13", d
+          assert d["version"] == "0.0.14", d
           scanned = d["checks"]["privacy_lint"]["scanned_files"]
           assert scanned == 61, f"Unexpected scanned_files={scanned}"
           print(f"Installed wheel doctor OK (scanned_files={scanned})")
@@ -223,6 +223,7 @@ jobs:
               if hits:
                   violations.append((p.as_posix(), len(hits)))
           import argparse
+          sys.path.insert(0, str((root / "python").resolve()))
           import vesper
 
           def command_paths(parser, prefix=()):
@@ -234,13 +235,13 @@ jobs:
 
           for sub in command_paths(vesper.build_parser()):
               proc = subprocess.run(
-                  [sys.executable, "-B", "vesper.py", *sub, "--help"],
+                  [sys.executable, "-B", "python/vesper.py", *sub, "--help"],
                   capture_output=True, text=True, check=True,
               )
               hits = cjk_re.findall(proc.stdout + proc.stderr)
               if hits:
                   label = " ".join(sub)
-                  violations.append((f"vesper.py {label} --help", len(hits)))
+                  violations.append((f"python/vesper.py {label} --help", len(hits)))
           assert not violations, f"Non-English CJK violations: {violations}"
           print("English-only gate passed (0 CJK violations)")
           PYEOF
@@ -252,7 +253,7 @@ jobs:
         run: |
           UNIT_DIR="$RUNNER_TEMP/vesper-systemd"
           STATE_DIR="$RUNNER_TEMP/vesper-state"
-          python -B vesper.py emit-timer --target systemd --state-dir "$STATE_DIR" --output "$UNIT_DIR" --json
+          python -B python/vesper.py emit-timer --target systemd --state-dir "$STATE_DIR" --output "$UNIT_DIR" --json
           python -B - << 'PYEOF'
           import os, pathlib
           unit_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "vesper-systemd"

@@ -1,6 +1,18 @@
 # Changelog
 
-All notable changes to **VesperOS** are documented in this file using slow-cadence `0.0.x` pre-1.0 SemVer (`0.0.1` through `0.0.13`).
+All notable changes to **VesperOS** are documented in this file using slow-cadence `0.0.x` pre-1.0 SemVer (`0.0.1` through `0.0.14`).
+
+## [0.0.14] - 2027-01-01
+
+### Added & Improved
+- **Standardized Repository Root & `python/` Control-Plane Layout (`python/`, `pyproject.toml`, `python/_vesper_build.py`, `python/README.md`)**:
+  - Consolidated all 9 Python control-plane layer directories (`python/00_constitution` through `python/08_evolve`), the PEP 562 lazy CLI router (`python/vesper.py`), and the pure-stdlib PEP 517/660 wheel build backend (`python/_vesper_build.py`, `backend-path = ["python"]`) under a single top-level `python/` directory, reducing the repository root from `27` entries to `17` standard open-source entries while keeping `python/07_context/*` (`1,476` LOC) and `python/03_guards/redline_guard.py` 100% byte-identical and preserving the exact `61`-file `vesper_os/` wheel namespace.
+- **macOS Loopback Cockpit Zero-DNS Bind & Stalled-Socket Teardown (`python/04_cockpit/cockpit_server.py`)**:
+  - Overrode `CockpitHTTPServer.server_bind` to bypass `socket.getfqdn("127.0.0.1")` (eliminating `35 s` mDNS/reverse-DNS stalls on macOS CI runners) and added active client-socket tracking with bounded per-request timeouts and `SHUT_RDWR` teardown on `server_close()` so silent half-open TCP connections never block `--idle-timeout` auto-shutdown while keeping all 5 security locks intact (`<= 620` LOC).
+- **Capability-Descriptive Test Suite Hygiene & Mechanical Layout Gate (`tests/`, `contrib/labs/tests/`, `python/03_guards/doc_parity_lint.py`, `python/03_guards/fast_verify.py`)**:
+  - Renamed all `28` legacy version-prefixed `test_v*` test modules to capability-descriptive pure-ASCII names, updated `SERIAL_TAIL_ORDER` and `python/` incremental target mapping in `python/03_guards/fast_verify.py`, and enforced `FORBIDDEN_ROOT_LAYER_DIR`, `FORBIDDEN_ROOT_PYTHON_ENTRY`, and `LEGACY_VERSION_PREFIXED_TEST` mechanically in `python/03_guards/doc_parity_lint.py`.
+- **Localized `v0.0.14` Retina Architecture Blueprints (`docs/architecture-*.png`, `docs/diagram_manifest.json`)**:
+  - Bumped SemVer to `0.0.14` across all 7 Python/Cargo manifests and re-rendered all 4 localized English and Simplified Chinese Retina Layer 2.5 blueprints offline with `python/` layer paths and updated SHA-256 locks.
 
 ## [0.0.13] - 2027-01-01
 

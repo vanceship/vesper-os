@@ -17,9 +17,9 @@ from tests._loader import REPO_ROOT, load_vesper_module
 
 rg = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
 rc = load_vesper_module("vesper_rule_crystallizer", "05_engines/rule_crystallizer.py")
-GUARD_SCRIPT = REPO_ROOT / "03_guards" / "redline_guard.py"
-SCHEMA_PATH = REPO_ROOT / "01_contracts" / "protected_paths.schema.json"
-ENVELOPE_SCHEMA_PATH = REPO_ROOT / "01_contracts" / "envelope.schema.json"
+GUARD_SCRIPT = REPO_ROOT / "python" / "03_guards" / "redline_guard.py"
+SCHEMA_PATH = REPO_ROOT / "python" / "01_contracts" / "protected_paths.schema.json"
+ENVELOPE_SCHEMA_PATH = REPO_ROOT / "python" / "01_contracts" / "envelope.schema.json"
 NOW = 1_800_000_000.0
 HMAC_KEY = "vesper-v17-test-hmac-key"
 

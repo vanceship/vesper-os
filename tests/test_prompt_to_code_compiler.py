@@ -15,7 +15,7 @@ from tests._loader import REPO_ROOT, load_vesper_module
 rc = load_vesper_module("vesper_rule_crystallizer", "05_engines/rule_crystallizer.py")
 mt = load_vesper_module("vesper_mutation_tester", "05_engines/mutation_tester.py")
 rg = load_vesper_module("vesper_redline_guard", "03_guards/redline_guard.py")
-VESPER_CLI = REPO_ROOT / "vesper.py"
+VESPER_CLI = REPO_ROOT / "python" / "vesper.py"
 
 
 class TestPromptToCodeCompiler(unittest.TestCase):

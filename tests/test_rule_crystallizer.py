@@ -14,8 +14,8 @@ import unittest
 from tests._loader import REPO_ROOT, load_vesper_module
 
 rc = load_vesper_module("vesper_rule_crystallizer", "05_engines/rule_crystallizer.py")
-SCHEMA_PATH = REPO_ROOT / "01_contracts" / "rule_ledger.schema.json"
-VESPER_CLI = REPO_ROOT / "vesper.py"
+SCHEMA_PATH = REPO_ROOT / "python" / "01_contracts" / "rule_ledger.schema.json"
+VESPER_CLI = REPO_ROOT / "python" / "vesper.py"
 
 
 class TestRuleCrystallizer(unittest.TestCase):

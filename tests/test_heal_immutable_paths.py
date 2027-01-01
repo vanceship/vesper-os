@@ -13,9 +13,9 @@ import unittest
 from tests._loader import REPO_ROOT, load_vesper_module
 
 heal_arbiter = load_vesper_module("vesper_heal_arbiter", "03_guards/heal_arbiter.py")
-FINDING_SCHEMA_PATH = REPO_ROOT / "01_contracts" / "finding.schema.json"
-HEAL_CLI = REPO_ROOT / "03_guards" / "heal_arbiter.py"
-VESPER_CLI = REPO_ROOT / "vesper.py"
+FINDING_SCHEMA_PATH = REPO_ROOT / "python" / "01_contracts" / "finding.schema.json"
+HEAL_CLI = REPO_ROOT / "python" / "03_guards" / "heal_arbiter.py"
+VESPER_CLI = REPO_ROOT / "python" / "vesper.py"
 
 
 class TestHealImmutablePaths(unittest.TestCase):

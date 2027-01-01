@@ -1,6 +1,6 @@
-# VesperOS Client-Neutral Hook Protocol (`--protocol generic`, `v0.0.13`)
+# VesperOS Client-Neutral Hook Protocol (`--protocol generic`, `v0.0.14`)
 
-VesperOS `03_guards/redline_guard.py` (`<= 19.0 ms` Python stdlib) and the `v0.0.13` native Rust hook binary (`target/release/vesper hook <host>`, `<= 2.5 ms` cold start, `68/68` strict conformance parity) are host-agnostic. In addition to native **Claude Code** (`--protocol claude-code` / `vesper hook claude`), **Codex** (`vesper hook codex`), **Cursor** (`vesper hook cursor`, plus seamless cross-host camelCase compatibility when Cursor loads `~/.claude/settings.json`), and **Antigravity** (`--protocol antigravity` / `vesper hook antigravity`) adapters, `v0.0.3+` ships a documented, client-neutral JSON stdin/stdout protocol (`--protocol generic` / `vesper hook generic`, `schema_version: "1.0"`) backed by [`01_contracts/hook_protocol.schema.json`](../01_contracts/hook_protocol.schema.json).
+VesperOS `python/03_guards/redline_guard.py` (`<= 19.0 ms` Python stdlib) and the `v0.0.14` native Rust hook binary (`target/release/vesper hook <host>`, `<= 2.5 ms` cold start, `68/68` strict conformance parity) are host-agnostic. In addition to native **Claude Code** (`--protocol claude-code` / `vesper hook claude`), **Codex** (`vesper hook codex`), **Cursor** (`vesper hook cursor`, plus seamless cross-host camelCase compatibility when Cursor loads `~/.claude/settings.json`), and **Antigravity** (`--protocol antigravity` / `vesper hook antigravity`) adapters, `v0.0.3+` ships a documented, client-neutral JSON stdin/stdout protocol (`--protocol generic` / `vesper hook generic`, `schema_version: "1.0"`) backed by [`python/01_contracts/hook_protocol.schema.json`](../python/01_contracts/hook_protocol.schema.json).
 
 Any coding agent, IDE extension, or custom orchestrator (Cursor, Codex CLI, Windsurf, OpenHands, or bespoke local runners) can integrate all G1-G8 red-line guardrails by piping one JSON object to stdin and reading one JSON object from stdout.
 
@@ -11,7 +11,7 @@ Any coding agent, IDE extension, or custom orchestrator (Cursor, Codex CLI, Wind
 1. **Transport**: Single JSON object on `stdin` -> single JSON object on `stdout`.
 2. **Exit Code**: Always `0`. Never infer allow/deny from process exit codes; always parse `decision`.
 3. **Fail-Closed Guarantee**: Empty input, malformed JSON, non-object root, blank `tool`, non-object `tool_input`, unknown `event`, invalid custom G6 policy, or any internal exception returns `decision: "deny"` inside a valid generic envelope.
-4. **Fast Cold Start**: Invoke with `PYTHONDONTWRITEBYTECODE=1 python3 -B -S 03_guards/redline_guard.py --protocol generic`.
+4. **Fast Cold Start**: Invoke with `PYTHONDONTWRITEBYTECODE=1 python3 -B -S python/03_guards/redline_guard.py --protocol generic`.
 5. **Auto-Detection (`--protocol auto`)**: When `--protocol auto` is used, `redline_guard.py` deterministically selects `"generic"` if the payload sets `"protocol": "generic"` OR provides the neutral `"event"` key without native Claude Code or Antigravity identification keys.
 
 ---
@@ -230,9 +230,9 @@ vesper install-hooks --client generic --dry-run
 
 # Evaluate a single generic hook payload directly with fast Python -B -S startup (<= 19.0 ms)
 printf '%s\n' '{"protocol":"generic","event":"PreToolUse","tool":"shell","tool_input":{"command":"git status"}}' \
-  | PYTHONDONTWRITEBYTECODE=1 python3 -B -S 03_guards/redline_guard.py --protocol generic --mode unattended
+  | PYTHONDONTWRITEBYTECODE=1 python3 -B -S python/03_guards/redline_guard.py --protocol generic --mode unattended
 
-# Or evaluate with the offline v0.0.13 native Rust hook binary (<= 2.5 ms, 68/68 strict parity, zero command mangling)
+# Or evaluate with the offline v0.0.14 native Rust hook binary (<= 2.5 ms, 68/68 strict parity, zero command mangling)
 printf '%s\n' '{"protocol":"generic","event":"PreToolUse","tool":"shell","tool_input":{"command":"git status"}}' \
   | target/release/vesper hook generic
 ```
@@ -246,7 +246,7 @@ printf '%s\n' '{"protocol":"generic","event":"PreToolUse","tool":"shell","tool_i
 - **Analyzed statically**: inline `python -c` code, shell heredocs (`<<` / `<<-`), here-strings (`<<<`), input redirections (`<`), nested `sh -c` / `bash -lc` / `eval`, and literal pipes (`printf | python3`, `echo | sh`, `curl | sh`, `base64 -d | bash`).
 - **Not traced at runtime**: external script files already sitting on disk (for example `python3 scripts/promote.py` or `./deploy.sh`) are **not** executed or traced dynamically by the hook guard.
 
-To govern sensitive external scripts without adding fast-path overhead, declare `guarded_script_patterns` in `.vesper/protected_paths.json` (or `VESPER_PROTECTED_PATHS_FILE`; schema in `01_contracts/protected_paths.schema.json`):
+To govern sensitive external scripts without adding fast-path overhead, declare `guarded_script_patterns` in `.vesper/protected_paths.json` (or `VESPER_PROTECTED_PATHS_FILE`; schema in `python/01_contracts/protected_paths.schema.json`):
 
 ```json
 {
@@ -283,7 +283,7 @@ export PATH="/path/to/vesper-shims:$PATH"
 
 ## Write Your Own `HookProtocolAdapter`
 
-To integrate a new agent host natively—or wrap `redline_guard.py` from another language—implement four small pure functions matching `HookProtocolAdapter` in `03_guards/redline_guard.py`:
+To integrate a new agent host natively—or wrap `redline_guard.py` from another language—implement four small pure functions matching `HookProtocolAdapter` in `python/03_guards/redline_guard.py`:
 
 1. **`detect_protocol(parsed, explicit_protocol)`**: Return your protocol name when explicitly requested or when unique top-level keys appear in `parsed` without overlapping `antigravity`, `claude-code`, or `generic`.
 2. **`normalize_input(parsed, protocol, event_override)`**: Translate your host's payload into `(canonical_event, raw_event, canonical_payload, original_tool_input)`:
@@ -367,7 +367,7 @@ vesper deactivate --json
 
 ### 5. Monotonic Prompt-Budget Ceiling (`allow_flat_rewrite`, `closure_scan_roots`, XDG Bounce State & Global Keys)
 
-VesperOS `v0.0.7+` adds strict optional policy fields in `01_contracts/protected_paths.schema.json`:
+VesperOS `v0.0.7+` adds strict optional policy fields in `python/01_contracts/protected_paths.schema.json`:
 
 - **`allow_flat_rewrite`** (`boolean`, default `false`): Allows content-changing equal-byte edits (`N == O` with `new_sha != old_sha`) ONLY when `O == B` (at exact budget). Over-budget flat edits (`O > B`) are ALWAYS denied even when `allow_flat_rewrite: true`. True no-ops (`new_sha == old_sha`) and strict shrinks (`N < O`) are always allowed without deadlocking legacy files.
 - **`closure_scan_roots`** (`string[]`, optional): Bounds recursive `**` glob expansion inside `prompt_closure_files` (single-level globs use literal-prefix `os.scandir`, never full-tree `os.walk`). Explicitly setting `prompt_closure_files` (including `[]`) disables `DEFAULT_CLOSURE_BASENAMES` fallback.
@@ -383,7 +383,7 @@ When `vesper activate --state-file <custom-path>` commits a non-default state fi
 
 ### 7. VesperOS `v0.0.8+`: G8 Zero-ACE Declarative IR, 13-Command Preset, Inline SHA Drift Gate, Hardening & Audit
 
-- **G8 Zero-ACE Declarative IR (`03_guards/_redline_g8.py`)**: `vesper rules compile` / `apply` emit canonical pure-data IR (`{"schema_version": "1.0", "kind": ..., "params": ...}`) and `ir_sha256`. The runtime guard evaluates ONLY `status == "verified"` IR entries directly—it NEVER imports, `exec`s, `eval`s, or subprocesses `validators/*.py`. `vesper rules gate` is strictly read-only and emits a bound `gate_receipt` whose freshness is cryptographically hash-bound to the current spec, IR, validator, and ledger digests (no wall-clock expiration window); explicit `vesper rules promote` requires interactive TTY confirmation, a signed `promote_rule` G6 unlock envelope, or a read-only CI approval token file bound to `ir_sha256`. Violations emit `[G8:CRYSTALLIZED_RULE_VIOLATION]`. When a rule ledger is active, verified `forbid_command_pattern` rules are also checked on fast-path read-only shell commands, while `[G8:INTEGRITY_DRIFT]` fails closed on mutating operations and remains non-bricking for read-only shell commands.
+- **G8 Zero-ACE Declarative IR (`python/03_guards/_redline_g8.py`)**: `vesper rules compile` / `apply` emit canonical pure-data IR (`{"schema_version": "1.0", "kind": ..., "params": ...}`) and `ir_sha256`. The runtime guard evaluates ONLY `status == "verified"` IR entries directly—it NEVER imports, `exec`s, `eval`s, or subprocesses `validators/*.py`. `vesper rules gate` is strictly read-only and emits a bound `gate_receipt` whose freshness is cryptographically hash-bound to the current spec, IR, validator, and ledger digests (no wall-clock expiration window); explicit `vesper rules promote` requires interactive TTY confirmation, a signed `promote_rule` G6 unlock envelope, or a read-only CI approval token file bound to `ir_sha256`. Violations emit `[G8:CRYSTALLIZED_RULE_VIOLATION]`. When a rule ledger is active, verified `forbid_command_pattern` rules are also checked on fast-path read-only shell commands, while `[G8:INTEGRITY_DRIFT]` fails closed on mutating operations and remains non-bricking for read-only shell commands.
 - **Sourceless Pure-Spec Mode**: `vesper rules apply --no-source` (or `--pure-spec`, or `"source_file": null` / `"source_mode": "pure_spec"` in spec JSON) registers rules without a source prompt file (`origin: "pure_spec"`, `evaporation_check: "skipped"`) and never grants prompt-budget ceiling clause-evaporation exemptions.
 - **13-Command Write Shim Preset & Inline SHA Drift Gate**: `vesper activate --preset recommended` (alias `--preset writes`) wraps `rm`, `mv`, `cp`, `dd`, `truncate`, `sed`, `tee`, `ln`, `install`, `rsync`, `patch`, `tar`, and `unzip`, writing XDG `0600` `defense_manifest.json` and pinning `VESPER_POLICY_SHA256` / `VESPER_DEFENSE_MANIFEST` into shims. Every shim and mutating guard invocation hashes the exact policy buffer read from a single `O_NOFOLLOW` file descriptor and verifies sibling defense entries (`lstat` fast path + `O_NOFOLLOW` fallback), failing closed with `[G6:DEFENSE_DRIFT]` (exit `126`) on any byte tamper while preserving `<= 19.0 ms` cold start on benign read-only fast paths.
 - **Reversible Hardening & One-Shot Audit**: `vesper harden --level standard|immutable` writes an XDG `0600` WAL (`harden_state.json`) before locking static defense files only (never `bounce/`, never `schg`; auto-probes macOS `chflags uchg` / Linux `chattr +i` with honest `L1_CHMOD_ONLY` degradation). `vesper unharden [--recover] [--for-envelope <path>]` restores flags then modes in reverse order verifying `(st_dev, st_ino)` even when `policy.json` is corrupt or missing. `vesper audit --json` runs one-shot zero-daemon checks returning exit codes `0` (healthy), `10` (defense drift), `11` (harden lapsed), `12` (G8 integrity / PATH shadow), `13` (expired unlock envelope), or `2` (usage / corrupt config).

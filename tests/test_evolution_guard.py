@@ -48,7 +48,7 @@ class TestEvolutionGuard(unittest.TestCase):
         return base
 
     def test_council_schema_contract(self) -> None:
-        schema_path = REPO_ROOT / "01_contracts" / "council.schema.json"
+        schema_path = REPO_ROOT / "python" / "01_contracts" / "council.schema.json"
         doc = json.loads(schema_path.read_text(encoding="utf-8"))
         defs = set(doc["$defs"].keys())
         self.assertTrue({"CouncilReceipt", "EvolutionGateVerdict", "MorningDigest", "TournamentVerdict"} <= defs)
@@ -255,7 +255,7 @@ class TestEvolutionGuard(unittest.TestCase):
             [
                 sys.executable,
                 "-B",
-                str(REPO_ROOT / "vesper.py"),
+                str(REPO_ROOT / "python" / "vesper.py"),
                 "evolve",
                 "digest",
                 "--crystallized",
