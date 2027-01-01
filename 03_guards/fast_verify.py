@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import dataclasses
+import hashlib
 import importlib.util
 import json
 import os
@@ -170,6 +171,7 @@ def _run_single_unittest_module(
     python_bin: str,
     rel_posix: str,
     worker_tag: str,
+    extra_env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Execute one unittest module inside its own isolated auto-cleaned TMPDIR."""
     dotted = _rel_test_to_dotted(rel_posix)
@@ -178,6 +180,7 @@ def _run_single_unittest_module(
         tmp_str = str(Path(isolated_tmp).resolve())
         env = {
             **os.environ,
+            **(extra_env or {}),
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONPATH": str(root),
             "TMPDIR": tmp_str,
@@ -215,20 +218,15 @@ def _run_single_unittest_module(
     return res
 
 
-def _discover_test_modules(root: Path) -> Tuple[List[str], List[str]]:
-    """Partition `tests/test_*.py` and `contrib/labs/tests/test_*.py` into parallel + serial tail."""
-    discovered: List[str] = []
-    for sub_dir in ("tests", "contrib/labs/tests"):
-        dpath = root / sub_dir
-        if not dpath.is_dir():
-            continue
-        for p in sorted(dpath.glob("test_*.py")):
-            if p.is_file() and not p.is_symlink():
-                discovered.append(p.relative_to(root).as_posix())
-
+def _partition_test_modules(modules: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """Deterministically split relative test paths into parallel pool + ordered serial tail."""
+    seen: set[str] = set()
     parallel: List[str] = []
     serial_by_name: Dict[str, List[str]] = {}
-    for rel in discovered:
+    for rel in modules:
+        if rel in seen:
+            continue
+        seen.add(rel)
         fname = Path(rel).name
         if fname in SERIAL_TAIL_SET:
             serial_by_name.setdefault(fname, []).append(rel)
@@ -241,22 +239,463 @@ def _discover_test_modules(root: Path) -> Tuple[List[str], List[str]]:
     return parallel, serial_ordered
 
 
+def _discover_test_modules(root: Path) -> Tuple[List[str], List[str]]:
+    """Partition `tests/test_*.py` and `contrib/labs/tests/test_*.py` into parallel + serial tail."""
+    discovered: List[str] = []
+    for sub_dir in ("tests", "contrib/labs/tests"):
+        dpath = root / sub_dir
+        if not dpath.is_dir():
+            continue
+        for p in sorted(dpath.glob("test_*.py")):
+            if p.is_file() and not p.is_symlink():
+                discovered.append(p.relative_to(root).as_posix())
+
+    return _partition_test_modules(discovered)
+
+
+_CORE_SPINE_EXACT: frozenset[str] = frozenset(
+    {
+        "vesper.py",
+        "pyproject.toml",
+        "_vesper_build.py",
+        "tests/_loader.py",
+    }
+)
+_CORE_SPINE_PREFIXES: Tuple[str, ...] = (
+    "01_contracts/",
+    "crates/vesper-core/",
+    ".github/workflows/",
+)
+_COHESIVE_DOMAIN_DIRS: frozenset[str] = frozenset(
+    {
+        "00_constitution",
+        "04_cockpit",
+        "06_playbooks",
+        "07_context",
+        "08_evolve",
+    }
+)
+_GENERIC_STEMS: frozenset[str] = frozenset({"__init__", "README", "lib", "main", "mod"})
+
+
+def _normalize_rel_posix(raw_path: str) -> str:
+    cleaned = raw_path.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.strip("/")
+
+
+def _is_doc_or_diagram_only_path(rel: str) -> bool:
+    name = Path(rel).name
+    return (
+        rel.endswith(".md")
+        or rel.startswith("docs/")
+        or name.startswith("LICENSE")
+        or name == ".gitignore"
+    )
+
+
+def _is_core_spine_path(rel: str) -> bool:
+    if rel in _CORE_SPINE_EXACT:
+        return True
+    return any(rel.startswith(prefix) for prefix in _CORE_SPINE_PREFIXES)
+
+
+def _is_rust_path(rel: str) -> bool:
+    return rel.startswith("crates/") or rel in {"Cargo.toml", "Cargo.lock", "deny.toml"}
+
+
+def _parse_nul_porcelain(raw: bytes) -> List[str]:
+    entries = raw.split(b"\x00")
+    out: List[str] = []
+    idx = 0
+    while idx < len(entries):
+        item = entries[idx]
+        idx += 1
+        if len(item) < 4:
+            continue
+        status_xy = item[:2].decode("utf-8", errors="replace")
+        path_str = item[3:].decode("utf-8", errors="replace")
+        norm = _normalize_rel_posix(path_str)
+        if norm:
+            out.append(norm)
+        if ("R" in status_xy or "C" in status_xy) and idx < len(entries):
+            orig = _normalize_rel_posix(entries[idx].decode("utf-8", errors="replace"))
+            idx += 1
+            if orig:
+                out.append(orig)
+    return out
+
+
+def _parse_nul_names(raw: bytes) -> List[str]:
+    out: List[str] = []
+    for chunk in raw.split(b"\x00"):
+        if not chunk:
+            continue
+        norm = _normalize_rel_posix(chunk.decode("utf-8", errors="replace"))
+        if norm:
+            out.append(norm)
+    return out
+
+
+def collect_git_changed_files(
+    root: Path,
+    *,
+    changed: bool = False,
+    changed_since: Optional[str] = None,
+) -> Tuple[str, List[str]]:
+    """Collect changed/untracked repo-relative POSIX paths from git working tree or base ref."""
+    st_proc = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain", "-uall", "-z"],
+        capture_output=True,
+        check=False,
+    )
+    if st_proc.returncode != 0:
+        err_msg = st_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git status failed in {root}: {err_msg}")
+    working_set = set(_parse_nul_porcelain(st_proc.stdout))
+
+    diff_head = subprocess.run(
+        ["git", "-C", str(root), "diff", "--name-only", "-z", "HEAD"],
+        capture_output=True,
+        check=False,
+    )
+    if diff_head.returncode == 0:
+        working_set.update(_parse_nul_names(diff_head.stdout))
+
+    if changed_since:
+        ref = changed_since.strip()
+        verify_proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", f"{ref}^{{commit}}"],
+            capture_output=True,
+            check=False,
+        )
+        if verify_proc.returncode != 0:
+            err_msg = verify_proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"Invalid --changed-since git ref {ref!r}: {err_msg}")
+        diff_ref_head = subprocess.run(
+            ["git", "-C", str(root), "diff", "--name-only", "-z", f"{ref}..HEAD"],
+            capture_output=True,
+            check=False,
+        )
+        if diff_ref_head.returncode != 0:
+            err_msg = diff_ref_head.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git diff {ref}..HEAD failed: {err_msg}")
+        combined = set(working_set)
+        combined.update(_parse_nul_names(diff_ref_head.stdout))
+        diff_ref_wt = subprocess.run(
+            ["git", "-C", str(root), "diff", "--name-only", "-z", ref],
+            capture_output=True,
+            check=False,
+        )
+        if diff_ref_wt.returncode == 0:
+            combined.update(_parse_nul_names(diff_ref_wt.stdout))
+        return ref, sorted(combined)
+
+    if not changed:
+        return "", []
+
+    if working_set:
+        return "HEAD", sorted(working_set)
+
+    prev_verify = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--verify", "HEAD~1^{commit}"],
+        capture_output=True,
+        check=False,
+    )
+    if prev_verify.returncode == 0:
+        diff_prev = subprocess.run(
+            ["git", "-C", str(root), "diff", "--name-only", "-z", "HEAD~1..HEAD"],
+            capture_output=True,
+            check=False,
+        )
+        if diff_prev.returncode == 0:
+            return "HEAD~1", sorted(set(_parse_nul_names(diff_prev.stdout)))
+
+    tree_proc = subprocess.run(
+        ["git", "-C", str(root), "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"],
+        capture_output=True,
+        check=False,
+    )
+    if tree_proc.returncode == 0:
+        return "HEAD", sorted(set(_parse_nul_names(tree_proc.stdout)))
+    return "HEAD", []
+
+
+def resolve_incremental_plan(
+    root: Path,
+    changed_files: Sequence[str],
+    *,
+    base_ref: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Deterministically resolve targeted test modules, Cargo build flag, and Oracle flag."""
+    all_parallel, all_serial = _discover_test_modules(root)
+    all_modules = all_parallel + all_serial
+    all_set = set(all_modules)
+    norm_changed = sorted({p for p in (_normalize_rel_posix(c) for c in changed_files) if p})
+
+    if not norm_changed:
+        return {
+            "enabled": True,
+            "base_ref": base_ref,
+            "changed_files": [],
+            "selected_modules": [],
+            "parallel_modules": [],
+            "serial_modules": [],
+            "skipped_modules_count": len(all_modules),
+            "scope_escalated": False,
+            "docs_only": True,
+            "rust_changed": False,
+            "run_cargo": False,
+            "run_oracle": False,
+        }
+
+    rust_changed = any(_is_rust_path(p) for p in norm_changed)
+
+    # 1. Core Shared Spine Escalation -> full Tier 1 test matrix
+    if any(_is_core_spine_path(p) for p in norm_changed):
+        return {
+            "enabled": True,
+            "base_ref": base_ref,
+            "changed_files": norm_changed,
+            "selected_modules": list(all_modules),
+            "parallel_modules": list(all_parallel),
+            "serial_modules": list(all_serial),
+            "skipped_modules_count": 0,
+            "scope_escalated": True,
+            "docs_only": False,
+            "rust_changed": rust_changed,
+            "run_cargo": rust_changed,
+            "run_oracle": True,
+        }
+
+    # 2. Docs / Diagrams Only fast lane (< 1.5s: Tier 0 + test_doc_parity_gate.py only)
+    if all(_is_doc_or_diagram_only_path(p) for p in norm_changed):
+        doc_selected = ["tests/test_doc_parity_gate.py"] if "tests/test_doc_parity_gate.py" in all_set else []
+        p_mods, s_mods = _partition_test_modules(doc_selected)
+        ordered = p_mods + s_mods
+        return {
+            "enabled": True,
+            "base_ref": base_ref,
+            "changed_files": norm_changed,
+            "selected_modules": ordered,
+            "parallel_modules": p_mods,
+            "serial_modules": s_mods,
+            "skipped_modules_count": len(all_modules) - len(ordered),
+            "scope_escalated": False,
+            "docs_only": True,
+            "rust_changed": False,
+            "run_cargo": False,
+            "run_oracle": False,
+        }
+
+    # 3. Targeted Module Selection
+    labs_changed = any(p.startswith("contrib/labs/") for p in norm_changed)
+    candidate_tests = [
+        m for m in all_modules if m.startswith("tests/") or (labs_changed and m.startswith("contrib/labs/tests/"))
+    ]
+    test_contents: Dict[str, str] = {}
+    for mod_rel in candidate_tests:
+        mod_path = root / mod_rel
+        if mod_path.is_file():
+            test_contents[mod_rel] = mod_path.read_text(encoding="utf-8", errors="replace")
+
+    selected_set: set[str] = set()
+    unmatched_code = False
+
+    for rel in norm_changed:
+        if _is_doc_or_diagram_only_path(rel):
+            if "tests/test_doc_parity_gate.py" in all_set:
+                selected_set.add("tests/test_doc_parity_gate.py")
+            continue
+
+        if rel in all_set:
+            selected_set.add(rel)
+            stem = Path(rel).stem
+            stem_re = re.compile(rf"\b{re.escape(stem)}\b")
+            for mod_rel, content in test_contents.items():
+                if rel in content or stem_re.search(content):
+                    selected_set.add(mod_rel)
+            continue
+
+        if rel == "contrib/labs/tests/_loader.py":
+            for mod_rel in all_modules:
+                if mod_rel.startswith("contrib/labs/tests/"):
+                    selected_set.add(mod_rel)
+            continue
+
+        if _is_rust_path(rel):
+            rust_re = re.compile(r"\bcrates/|\bCargo\.toml\b|target/release/vesper|\bvesper-(?:core|guard|pager|cli)\b")
+            rust_matches = {mod_rel for mod_rel, content in test_contents.items() if rust_re.search(content)}
+            selected_set.update(rust_matches)
+            unmatched_code |= not rust_matches
+            continue
+
+        parts = Path(rel).parts
+        top_dir = parts[0] if len(parts) > 1 else ""
+        stem = Path(rel).stem
+
+        search_stems: List[str] = []
+        if stem and stem not in _GENERIC_STEMS and len(stem) >= 3:
+            search_stems.append(stem)
+        if top_dir == "03_guards" and stem.startswith("_redline_"):
+            search_stems.append("redline_guard")
+        elif top_dir == "05_engines" and stem == "_rule_lexicon":
+            search_stems.append("rule_crystallizer")
+
+        stem_patterns = [re.compile(rf"\b{re.escape(s)}\b") for s in search_stems]
+        matched_for_file: set[str] = set()
+        for mod_rel, content in test_contents.items():
+            if rel in content or any(pat.search(content) for pat in stem_patterns):
+                matched_for_file.add(mod_rel)
+
+        if top_dir in _COHESIVE_DOMAIN_DIRS:
+            folder_re = re.compile(rf"\b{re.escape(top_dir)}\b")
+            for mod_rel, content in test_contents.items():
+                if folder_re.search(content):
+                    matched_for_file.add(mod_rel)
+        elif not matched_for_file and top_dir:
+            folder_path_re = re.compile(rf"(?:['\"/]|^){re.escape(top_dir)}/")
+            for mod_rel, content in test_contents.items():
+                if folder_path_re.search(content):
+                    matched_for_file.add(mod_rel)
+
+        selected_set.update(matched_for_file)
+        unmatched_code |= not matched_for_file
+
+    scope_escalated = False
+    if unmatched_code:
+        if "tests/test_e2e_vesper.py" in all_set:
+            selected_set.add("tests/test_e2e_vesper.py")
+        elif all_modules:
+            selected_set.update(all_modules)
+            scope_escalated = True
+
+    p_mods, s_mods = _partition_test_modules([m for m in all_modules if m in selected_set])
+    ordered_selected = p_mods + s_mods
+
+    run_oracle = bool(
+        rust_changed
+        or scope_escalated
+        or any(
+            p.startswith("conformance/")
+            or p == "02_kernel/output_pager.py"
+            or p.startswith("03_guards/")
+            or p.startswith("04_cockpit/")
+            or p.startswith("05_engines/")
+            or p.startswith("08_evolve/")
+            for p in norm_changed
+        )
+    )
+
+    return {
+        "enabled": True,
+        "base_ref": base_ref,
+        "changed_files": norm_changed,
+        "selected_modules": ordered_selected,
+        "parallel_modules": p_mods,
+        "serial_modules": s_mods,
+        "skipped_modules_count": len(all_modules) - len(ordered_selected),
+        "scope_escalated": scope_escalated,
+        "docs_only": False,
+        "rust_changed": rust_changed,
+        "run_cargo": rust_changed,
+        "run_oracle": run_oracle,
+    }
+
+
+def _resolve_prebuilt_rust_bin(rust_bin: Optional[Path]) -> Optional[Path]:
+    if rust_bin is not None:
+        cand = Path(rust_bin).expanduser()
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return cand.resolve()
+        return None
+    env_raw = os.environ.get("VESPER_PREBUILT_RUST_BIN", "").strip()
+    if env_raw:
+        cand = Path(env_raw).expanduser()
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return cand.resolve()
+    return None
+
+
+def _compute_rust_tree_fingerprint(root: Path) -> Optional[str]:
+    cargo_toml = root / "Cargo.toml"
+    crates_dir = root / "crates"
+    if not cargo_toml.is_file() or not crates_dir.is_dir():
+        return None
+    digest = hashlib.sha256()
+    tracked: List[Path] = [cargo_toml]
+    cargo_lock = root / "Cargo.lock"
+    if cargo_lock.is_file():
+        tracked.append(cargo_lock)
+    for sub in sorted(crates_dir.rglob("*")):
+        if sub.is_file() and not sub.is_symlink() and (sub.suffix == ".rs" or sub.name == "Cargo.toml"):
+            tracked.append(sub)
+    for fpath in tracked:
+        rel = fpath.relative_to(root).as_posix()
+        digest.update(rel.encode("ascii", errors="replace") + b"\x00")
+        digest.update(fpath.read_bytes() + b"\x00")
+    return digest.hexdigest()
+
+
+def _rust_cache_binary_path(root: Path) -> Optional[Path]:
+    override = os.environ.get("VESPER_FAST_VERIFY_CACHE_DIR", "").strip()
+    if override.lower() in {"0", "none", "disable", "disabled"}:
+        return None
+    fp = _compute_rust_tree_fingerprint(root)
+    if not fp:
+        return None
+    if override:
+        base_dir = Path(override).expanduser()
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        base_dir = (Path(xdg).expanduser() if xdg else (Path.home() / ".cache")) / "vesper-fast-verify"
+    bin_name = "vesper.exe" if os.name == "nt" else "vesper"
+    return base_dir / f"rust-{fp[:20]}" / bin_name
+
+
+def _store_rust_cache_binary(root: Path, built_bin: Path) -> Optional[Path]:
+    if not built_bin.is_file():
+        return None
+    dest = _rust_cache_binary_path(root)
+    if dest is None:
+        return None
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(str(dest.parent), 0o700)
+        tmp_dest = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+        shutil.copy2(built_bin, tmp_dest)
+        os.chmod(str(tmp_dest), 0o700)
+        os.replace(str(tmp_dest), str(dest))
+        return dest.resolve()
+    except OSError:
+        return None
+
+
 def _run_python_test_matrix(
     root: Path,
     python_bin: str,
     workers: int,
     label: str,
-) -> StepResult:
+    selected_partition: Optional[Tuple[List[str], List[str]]] = None,
+    extra_env: Optional[Dict[str, str]] = None,
+    concurrent_side_task: Optional[Any] = None,
+) -> Tuple[StepResult, Optional[StepResult]]:
     t0 = time.perf_counter()
-    parallel_mods, serial_mods = _discover_test_modules(root)
+    parallel_mods, serial_mods = (
+        selected_partition if selected_partition is not None else _discover_test_modules(root)
+    )
     eff_workers = max(1, workers)
+    side_result: Optional[StepResult] = None
 
     parallel_results: List[Dict[str, Any]] = []
     t_par0 = time.perf_counter()
-    if parallel_mods:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(eff_workers, len(parallel_mods))) as pool:
+    if parallel_mods or concurrent_side_task is not None:
+        max_pool = min(eff_workers, len(parallel_mods)) + (1 if concurrent_side_task is not None else 0)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_pool)) as pool:
+            side_fut = pool.submit(concurrent_side_task) if concurrent_side_task is not None else None
             fut_map = {
-                pool.submit(_run_single_unittest_module, root, python_bin, rel, f"p{idx}"): rel
+                pool.submit(_run_single_unittest_module, root, python_bin, rel, f"p{idx}", extra_env): rel
                 for idx, rel in enumerate(parallel_mods)
             }
             by_rel: Dict[str, Dict[str, Any]] = {}
@@ -264,15 +703,17 @@ def _run_python_test_matrix(
                 rel = fut_map[fut]
                 by_rel[rel] = fut.result()
             parallel_results = [by_rel[r] for r in parallel_mods]
+            if side_fut is not None:
+                side_result = side_fut.result()
     parallel_wall_s = time.perf_counter() - t_par0
 
-    if parallel_mods and serial_mods:
+    if (parallel_mods or side_result is not None) and serial_mods:
         time.sleep(0.2)
 
     t_ser0 = time.perf_counter()
     serial_results: List[Dict[str, Any]] = []
     for idx, rel in enumerate(serial_mods):
-        serial_results.append(_run_single_unittest_module(root, python_bin, rel, f"s{idx}"))
+        serial_results.append(_run_single_unittest_module(root, python_bin, rel, f"s{idx}", extra_env))
     serial_wall_s = time.perf_counter() - t_ser0
 
     all_results = parallel_results + serial_results
@@ -281,7 +722,7 @@ def _run_python_test_matrix(
     all_cleaned = all(bool(r.get("isolated_tmp_cleaned", False)) for r in all_results)
     elapsed = time.perf_counter() - t0
 
-    return StepResult(
+    matrix_step = StepResult(
         name=label,
         ok=len(failures) == 0 and all_cleaned,
         elapsed_s=elapsed,
@@ -300,6 +741,7 @@ def _run_python_test_matrix(
             ],
         },
     )
+    return matrix_step, side_result
 
 
 def _find_offline_cargo(root: Path) -> Optional[Path]:
@@ -388,7 +830,13 @@ def _run_cargo_prebuild_and_test(root: Path, cargo_bin: Path) -> StepResult:
     )
 
 
-def _run_conformance_oracle(root: Path, python_bin: str, use_rust_bin: bool) -> StepResult:
+def _run_conformance_oracle(
+    root: Path,
+    python_bin: str,
+    use_rust_bin: bool,
+    rust_bin_override: Optional[Path] = None,
+    extra_env: Optional[Dict[str, str]] = None,
+) -> StepResult:
     t0 = time.perf_counter()
     oracle_py = root / "conformance" / "run_oracle.py"
     if not oracle_py.is_file():
@@ -400,19 +848,27 @@ def _run_conformance_oracle(root: Path, python_bin: str, use_rust_bin: bool) -> 
         )
 
     cmd = [python_bin, "-B", str(oracle_py), "--json"]
-    rust_bin = root / "target" / "release" / "vesper"
-    strict_rust = bool(use_rust_bin and rust_bin.is_file())
-    if strict_rust:
-        cmd.extend(["--rust-bin", str(rust_bin), "--strict-rust-decisions", "--rust-pager"])
+    local_rust_bin = root / "target" / "release" / "vesper"
+    candidate_rust_bin = (
+        rust_bin_override
+        if (rust_bin_override is not None and rust_bin_override.is_file())
+        else (local_rust_bin if local_rust_bin.is_file() else None)
+    )
+    strict_rust = bool(use_rust_bin and candidate_rust_bin is not None)
+    if strict_rust and candidate_rust_bin is not None:
+        cmd.extend(["--rust-bin", str(candidate_rust_bin), "--strict-rust-decisions", "--rust-pager"])
 
     with tempfile.TemporaryDirectory(prefix="vfv_oracle_") as tmp_dir:
         env = {
             **os.environ,
+            **(extra_env or {}),
             "PYTHONDONTWRITEBYTECODE": "1",
             "TMPDIR": tmp_dir,
             "TEMP": tmp_dir,
             "TMP": tmp_dir,
         }
+        if not strict_rust:
+            env.pop("VESPER_PREBUILT_RUST_BIN", None)
         proc = subprocess.run(
             cmd,
             cwd=str(root),
@@ -729,55 +1185,145 @@ def run_verification(
     workers: int = 0,
     no_rust: bool = False,
     secondary_python: Optional[str] = None,
+    changed: bool = False,
+    changed_since: Optional[str] = None,
+    rust_bin: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run Tier 0, Tier 1, or Tier 2 verification and return a structured report."""
     t_total0 = time.perf_counter()
     root_resolved = Path(root).resolve()
     primary_py = sys.executable
     eff_workers = workers if workers > 0 else min(os.cpu_count() or 4, 8)
+    incremental_active = bool(changed or changed_since)
 
     steps, version, wheel_scanned = run_tier0(root_resolved, primary_py, standalone=tier == 0)
     tier0_elapsed = time.perf_counter() - t_total0
     tier1_elapsed: Optional[float] = None
     tier2_elapsed: Optional[float] = None
 
+    inc_plan: Optional[Dict[str, Any]] = None
+    if incremental_active:
+        try:
+            base_ref, git_changed = collect_git_changed_files(
+                root_resolved,
+                changed=bool(changed),
+                changed_since=changed_since,
+            )
+            inc_plan = resolve_incremental_plan(root_resolved, git_changed, base_ref=base_ref)
+        except Exception as exc:
+            steps.append(
+                StepResult(
+                    name="incremental_plan",
+                    ok=False,
+                    elapsed_s=0.0,
+                    details={"error": str(exc)},
+                )
+            )
+
+    incremental_meta: Dict[str, Any] = (
+        {
+            "enabled": True,
+            "base_ref": inc_plan["base_ref"],
+            "changed_files": inc_plan["changed_files"],
+            "selected_modules": inc_plan["selected_modules"],
+            "skipped_modules_count": inc_plan["skipped_modules_count"],
+            "scope_escalated": inc_plan["scope_escalated"],
+        }
+        if inc_plan is not None
+        else {
+            "enabled": False,
+            "base_ref": None,
+            "changed_files": [],
+            "selected_modules": [],
+            "skipped_modules_count": 0,
+            "scope_escalated": False,
+        }
+    )
+
     if tier >= 1 and all(s.ok for s in steps):
-        cargo_bin = None if no_rust else _find_offline_cargo(root_resolved)
+        rust_changed = bool(inc_plan and inc_plan.get("rust_changed"))
+        explicit_prebuilt = None if no_rust else _resolve_prebuilt_rust_bin(rust_bin)
+        effective_rust_bin: Optional[Path] = None
+        if not no_rust and not rust_changed:
+            if explicit_prebuilt is not None:
+                effective_rust_bin = explicit_prebuilt
+            elif inc_plan is not None:
+                cached_cand = _rust_cache_binary_path(root_resolved)
+                if cached_cand is not None and cached_cand.is_file() and os.access(str(cached_cand), os.X_OK):
+                    effective_rust_bin = cached_cand.resolve()
+
+        should_run_cargo = False
+        if not no_rust:
+            if inc_plan is not None:
+                should_run_cargo = bool(inc_plan["run_cargo"])
+            elif effective_rust_bin is None:
+                should_run_cargo = True
+
+        cargo_bin = _find_offline_cargo(root_resolved) if should_run_cargo else None
         had_preexisting_target = (root_resolved / "target").exists()
         try:
             if cargo_bin is not None:
                 rust_step = _run_cargo_prebuild_and_test(root_resolved, cargo_bin)
                 steps.append(rust_step)
+                if rust_step.ok:
+                    built_bin = root_resolved / "target" / "release" / "vesper"
+                    cached_saved = _store_rust_cache_binary(root_resolved, built_bin)
+                    effective_rust_bin = cached_saved if cached_saved is not None else built_bin.resolve()
+
+            child_extra_env: Dict[str, str] = {}
+            if effective_rust_bin is not None and effective_rust_bin.is_file():
+                child_extra_env["VESPER_PREBUILT_RUST_BIN"] = str(effective_rust_bin)
+
+            selected_partition: Optional[Tuple[List[str], List[str]]] = (
+                (inc_plan["parallel_modules"], inc_plan["serial_modules"]) if inc_plan is not None else None
+            )
+            should_run_matrix = inc_plan is None or len(inc_plan["selected_modules"]) > 0
+            should_run_oracle = inc_plan is None or bool(inc_plan["run_oracle"])
 
             if all(s.ok for s in steps):
-                steps.append(
-                    _run_python_test_matrix(
+                use_oracle_rust = (not no_rust) and (effective_rust_bin is not None or cargo_bin is not None)
+                oracle_fn = (
+                    (
+                        lambda: _run_conformance_oracle(
+                            root=root_resolved,
+                            python_bin=primary_py,
+                            use_rust_bin=use_oracle_rust,
+                            rust_bin_override=effective_rust_bin,
+                            extra_env=child_extra_env,
+                        )
+                    )
+                    if should_run_oracle
+                    else None
+                )
+                if should_run_matrix:
+                    matrix_step, oracle_step = _run_python_test_matrix(
                         root=root_resolved,
                         python_bin=primary_py,
                         workers=eff_workers,
                         label="python_primary_tests",
+                        selected_partition=selected_partition,
+                        extra_env=child_extra_env,
+                        concurrent_side_task=oracle_fn,
                     )
-                )
-                steps.append(
-                    _run_conformance_oracle(
-                        root=root_resolved,
-                        python_bin=primary_py,
-                        use_rust_bin=cargo_bin is not None,
-                    )
-                )
+                    steps.append(matrix_step)
+                    if oracle_step is not None:
+                        steps.append(oracle_step)
+                elif oracle_fn is not None:
+                    steps.append(oracle_fn())
             tier1_elapsed = time.perf_counter() - t_total0
 
             if tier >= 2 and all(s.ok for s in steps):
                 sec_py = _resolve_secondary_python(primary_py, secondary_python)
-                if sec_py is not None:
-                    steps.append(
-                        _run_python_test_matrix(
-                            root=root_resolved,
-                            python_bin=sec_py,
-                            workers=eff_workers,
-                            label="python_secondary_tests",
-                        )
+                if sec_py is not None and should_run_matrix:
+                    sec_step, _ = _run_python_test_matrix(
+                        root=root_resolved,
+                        python_bin=sec_py,
+                        workers=eff_workers,
+                        label="python_secondary_tests",
+                        selected_partition=selected_partition,
+                        extra_env=child_extra_env,
                     )
+                    steps.append(sec_step)
                 steps.append(
                     _run_cold_wheel_smoke(
                         root=root_resolved,
@@ -800,6 +1346,7 @@ def run_verification(
         "version": version,
         "workers": eff_workers,
         "no_rust": bool(no_rust),
+        "incremental": incremental_meta,
         "tier0_elapsed_s": round(tier0_elapsed, 3),
         "tier1_elapsed_s": round(tier1_elapsed, 3) if tier1_elapsed is not None else None,
         "tier2_elapsed_s": round(tier2_elapsed, 3) if tier2_elapsed is not None else None,
@@ -838,6 +1385,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Skip offline Cargo test/build and run Python-only conformance vectors.",
     )
     parser.add_argument(
+        "--changed",
+        action="store_true",
+        help="Run incremental target selection for changed/untracked git files (or HEAD~1..HEAD when clean).",
+    )
+    parser.add_argument(
+        "--changed-since",
+        type=str,
+        default=None,
+        metavar="GIT_REF",
+        help="Run incremental target selection for files changed in <git_ref>..HEAD unioned with working tree.",
+    )
+    parser.add_argument(
+        "--rust-bin",
+        type=Path,
+        default=None,
+        help="Optional prebuilt vesper Rust executable (falls back to VESPER_PREBUILT_RUST_BIN).",
+    )
+    parser.add_argument(
         "--secondary-python",
         type=str,
         default=None,
@@ -854,6 +1419,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.root.is_dir():
         print(f"error: repository root does not exist: {args.root}", file=sys.stderr)
         return 2
+    if args.rust_bin is not None:
+        cand_rust = args.rust_bin.expanduser()
+        if not (cand_rust.is_file() and os.access(str(cand_rust), os.X_OK)):
+            print(f"error: --rust-bin is not an executable file: {args.rust_bin}", file=sys.stderr)
+            return 2
 
     report = run_verification(
         root=args.root,
@@ -861,6 +1431,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         workers=args.workers,
         no_rust=bool(args.no_rust),
         secondary_python=args.secondary_python,
+        changed=bool(args.changed),
+        changed_since=args.changed_since,
+        rust_bin=args.rust_bin,
     )
     if args.as_json:
         print(json.dumps(report, ensure_ascii=True, indent=2))

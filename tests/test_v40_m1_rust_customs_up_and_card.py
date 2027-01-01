@@ -194,6 +194,11 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
             self.assertEqual(s_doc["hits"][0]["ref_id"], digest)
 
     def _resolve_or_build_rust_vesper(self) -> Path:
+        env_bin = os.environ.get("VESPER_PREBUILT_RUST_BIN", "").strip()
+        if env_bin:
+            env_path = Path(env_bin).expanduser()
+            if env_path.is_file() and os.access(str(env_path), os.X_OK):
+                return env_path.resolve()
         prebuilt = REPO_ROOT / "target" / "release" / "vesper"
         if prebuilt.is_file():
             return prebuilt

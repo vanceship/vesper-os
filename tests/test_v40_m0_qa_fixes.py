@@ -188,21 +188,23 @@ class TestV40M0QaFixes(unittest.TestCase):
         self.assertIn("reports remaining parity differences", changelog)
 
     def test_16_live_rust_cli_qa_probes_when_offline_cargo_cache_available(self) -> None:
-        cargo_bin = Path.home() / ".cargo" / "bin" / "cargo"
-        if not cargo_bin.is_file():
-            found = shutil.which("cargo")
-            if not found:
-                raise unittest.SkipTest("Cargo binary not installed on this runner")
-            cargo_bin = Path(found)
-        cache_dir = Path.home() / ".cargo" / "registry" / "cache"
-        if not cache_dir.is_dir() or not any(cache_dir.rglob("*.crate")):
-            raise unittest.SkipTest("Offline Cargo crate cache not populated on this runner")
-
+        env_bin = os.environ.get("VESPER_PREBUILT_RUST_BIN", "").strip()
         prebuilt = REPO_ROOT / "target" / "release" / "vesper"
         tmp_target_dir = None
-        if prebuilt.is_file():
+        if env_bin and Path(env_bin).expanduser().is_file() and os.access(str(Path(env_bin).expanduser()), os.X_OK):
+            vesper_bin = Path(env_bin).expanduser().resolve()
+        elif prebuilt.is_file():
             vesper_bin = prebuilt
         else:
+            cargo_bin = Path.home() / ".cargo" / "bin" / "cargo"
+            if not cargo_bin.is_file():
+                found = shutil.which("cargo")
+                if not found:
+                    raise unittest.SkipTest("Cargo binary not installed on this runner")
+                cargo_bin = Path(found)
+            cache_dir = Path.home() / ".cargo" / "registry" / "cache"
+            if not cache_dir.is_dir() or not any(cache_dir.rglob("*.crate")):
+                raise unittest.SkipTest("Offline Cargo crate cache not populated on this runner")
             tmp_target_dir = tempfile.TemporaryDirectory(prefix="vesper_qa_rust_target_")
             self.addCleanup(tmp_target_dir.cleanup)
             tpath = Path(tmp_target_dir.name)

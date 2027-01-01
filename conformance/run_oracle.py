@@ -1323,18 +1323,42 @@ def run_all_suites(
     }
 
 
+def _resolve_cli_rust_bin(cli_rust_bin: Optional[Path]) -> Optional[Path]:
+    if cli_rust_bin is not None:
+        return cli_rust_bin.resolve()
+    local_bin = REPO_ROOT / "target" / "release" / "vesper"
+    if local_bin.is_file() and os.access(str(local_bin), os.X_OK):
+        return local_bin.resolve()
+    env_raw = os.environ.get("VESPER_PREBUILT_RUST_BIN", "").strip()
+    if env_raw:
+        env_bin = Path(env_raw).expanduser()
+        if env_bin.is_file() and os.access(str(env_bin), os.X_OK):
+            return env_bin.resolve()
+    return None
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run VesperOS black-box conformance vector suites against Python Oracle.")
-    parser.add_argument("--rust-bin", type=Path, default=None, help="Optional compiled Rust vesper binary for differential verification.")
+    parser.add_argument(
+        "--rust-bin",
+        type=Path,
+        default=None,
+        help="Optional compiled Rust vesper binary for differential verification (falls back to VESPER_PREBUILT_RUST_BIN).",
+    )
     parser.add_argument("--strict-rust-decisions", action="store_true", help="Enforce 100%% strict Rust hook decision parity across all 68 hook vectors.")
     parser.add_argument("--rust-pager", action="store_true", help="Also run all 22 pager/exec vectors against the compiled Rust vesper binary.")
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
     args = parser.parse_args(argv)
 
+    resolved_rust_bin: Optional[Path] = None
+    if args.rust_bin is not None or args.strict_rust_decisions or args.rust_pager or os.environ.get("VESPER_PREBUILT_RUST_BIN", "").strip():
+        resolved_rust_bin = _resolve_cli_rust_bin(args.rust_bin)
+    use_rust_pager = bool(args.rust_pager or (args.rust_bin is None and resolved_rust_bin is not None))
+
     report = run_all_suites(
-        rust_bin=args.rust_bin.resolve() if args.rust_bin else None,
+        rust_bin=resolved_rust_bin,
         strict_rust_decisions=True,
-        rust_pager=bool(args.rust_pager),
+        rust_pager=use_rust_pager,
     )
     if args.json:
         print(json.dumps(report, indent=2))
