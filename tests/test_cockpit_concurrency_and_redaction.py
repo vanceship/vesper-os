@@ -143,7 +143,7 @@ class TestV30M3QaFixes(unittest.TestCase):
 
             with ThreadPoolExecutor(max_workers=n_workers) as pool:
                 results = list(pool.map(_hit, sockets))
-            self.assertEqual(results, [(200, "0.0.14")] * n_workers)
+            self.assertEqual(results, [(200, "0.0.15")] * n_workers)
         finally:
             srv.shutdown()
             srv.server_close()
@@ -315,7 +315,7 @@ class TestV30M3QaFixes(unittest.TestCase):
                 f"GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Vesper-Token: {token}\r\n\r\n".encode("ascii"),
             )
             self.assertEqual(code, 200)
-            self.assertEqual(json.loads(body.decode("utf-8"))["version"], "0.0.14")
+            self.assertEqual(json.loads(body.decode("utf-8"))["version"], "0.0.15")
         finally:
             srv.shutdown()
             srv.server_close()

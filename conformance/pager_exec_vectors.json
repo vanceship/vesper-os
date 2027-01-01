@@ -1,8 +1,8 @@
 {
   "suite": "pager_exec_vectors",
   "schema_version": "1.0",
-  "description": "Lossless output paging, pinned diagnostics, gap framing, 4 unconditional passthrough locks, and 3rd-identical-failure retry breaker vectors.",
-  "vector_count": 22,
+  "description": "Lossless output paging, pinned diagnostics, gap framing, 4 unconditional passthrough locks, 3rd-identical-failure retry breaker, cross-backend --verify integrity, --state-dir equivalence, and upgrade fallback vectors.",
+  "vector_count": 30,
   "vectors": [
     {
       "id": "PG-001",
@@ -409,6 +409,101 @@
       "page_id": "../traversal_attempt",
       "expect": {
         "raises": "ValueError"
+      }
+    },
+    {
+      "id": "PG-023",
+      "category": "readback_verify_intact_pass",
+      "kind": "verify_intact",
+      "script": "import sys\nfor i in range(1, 121):\n    print('Retry-After: 45' if i == 60 else f'row_{i:03d}_payload')\nprint('ERROR: HTTP 429 Too Many Requests')\nsys.exit(1)",
+      "expect": {
+        "exit_code": 1,
+        "grep_pattern": "Retry-After",
+        "grep_contains": "60: Retry-After: 45",
+        "lines_range": "59:61",
+        "lines_contains": "Retry-After: 45"
+      }
+    },
+    {
+      "id": "PG-024",
+      "category": "readback_verify_missing_blob_wrong_state_and_unknown_id",
+      "kind": "verify_wrong_state_or_unknown",
+      "script": "for i in range(100): print(f'intact_line_{i:03d}')",
+      "unknown_hex_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "unknown_pg_id": "pg-20261231000000-deadbeef",
+      "expect": {
+        "error_contains": "[VESPER INTEGRITY ERROR]"
+      }
+    },
+    {
+      "id": "PG-025",
+      "category": "readback_verify_corrupt_db_and_missing_digest_record",
+      "kind": "verify_corrupt_storage",
+      "script": "for i in range(100): print(f'db_row_{i:03d}')",
+      "expect": {
+        "error_contains": "[VESPER INTEGRITY ERROR]"
+      }
+    },
+    {
+      "id": "PG-026",
+      "category": "cli_root_vs_subcommand_state_dir_equivalence",
+      "kind": "state_dir_placement_equivalence",
+      "script": "for i in range(1, 110): print('MARKER_EQ_77' if i == 55 else f'eq_row_{i:03d}')",
+      "expect": {
+        "exit_code": 0,
+        "grep_pattern": "MARKER_EQ_77",
+        "grep_contains": "55: MARKER_EQ_77"
+      }
+    },
+    {
+      "id": "PG-027",
+      "category": "cross_backend_historical_readback",
+      "kind": "cross_backend_historical_readback",
+      "script": "import sys\nfor i in range(1, 105): print('HIST_TOKEN_99' if i == 42 else f'hist_row_{i:03d}')\nsys.exit(1)",
+      "expect": {
+        "exit_code": 1,
+        "grep_pattern": "HIST_TOKEN_99",
+        "grep_contains": "42: HIST_TOKEN_99",
+        "lines_range": "41:43",
+        "lines_contains": "HIST_TOKEN_99"
+      }
+    },
+    {
+      "id": "PG-028",
+      "category": "exit_code_zero_and_nonzero_preservation",
+      "kind": "exit_code_preservation",
+      "cases": [
+        {
+          "exit_code": 0,
+          "script": "for i in range(95): print(f'ok_exit0_{i:03d}')"
+        },
+        {
+          "exit_code": 1,
+          "script": "import sys\nfor i in range(95): print(f'fail_exit1_{i:03d}')\nsys.exit(1)"
+        },
+        {
+          "exit_code": 17,
+          "script": "import sys\nfor i in range(95): print(f'fail_exit17_{i:03d}')\nsys.exit(17)"
+        }
+      ]
+    },
+    {
+      "id": "PG-029",
+      "category": "single_execution_counter_dedup_and_upgrade_fallback",
+      "kind": "single_execution_counter_and_fallback",
+      "expect": {
+        "expected_counter": 1,
+        "exit_code": 1
+      }
+    },
+    {
+      "id": "PG-030",
+      "category": "passthrough_tty_pure_json_and_binary_boundaries",
+      "kind": "passthrough_boundaries_preserved",
+      "expect": {
+        "tty_folded": false,
+        "json_folded": false,
+        "binary_folded": false
       }
     }
   ]

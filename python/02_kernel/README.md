@@ -17,7 +17,7 @@ This layer abstracts host VCS and OS sandboxing differences behind pure-stdlib c
 
 - **`_cli_handlers.py`**: Unified subcommand dispatcher lazily loaded by `vesper.py`.
 - **`ledger_spine.py`**: Symlink-refusing `0700`/`0600` append-only `<state_dir>/ledger.jsonl` event spine plus `vesper up` (2-drill onboarding) and `vesper down`.
-- **`output_pager.py`**: Process-boundary output folding (`vesper exec` / `vesper page`), consecutive-failure retry circuit breaker (exit `125`), and reversible `vesper slim skills|rules`.
+- **`output_pager.py`**: Process-boundary output folding (`vesper exec` / `vesper page --verify`), cross-backend SHA-256 CAS & `pg-*` readback, consecutive-failure retry circuit breaker (exit `125`), and reversible `vesper slim skills|rules`.
 - **`constitution_compiler.py`**: Compiles a single-source JSON constitution into thin multi-client rule shells with hard byte budgets, deterministic `manifest.json`, and 1-byte drift detection.
 - **`fast_scan_cache.py`**: SQLite WAL content-addressed incremental scan cache with 5-key anti-false-green validation.
 

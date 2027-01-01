@@ -930,7 +930,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vesper"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "clap",
  "regex",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "vesper-core"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "hex",
  "libc",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "vesper-ctx"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "regex",
  "serde",
@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "vesper-guard"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "hex",
  "libc",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "vesper-hud"
-version = "0.0.14"
+version = "0.0.15"
 dependencies = [
  "crossterm",
  "ratatui",

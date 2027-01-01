@@ -1,6 +1,6 @@
 # Contributing to VesperOS
 
-Thank you for contributing to **VesperOS** (`v0.0.14`). This repository adheres to **Local-First, Zero-Dependency Python Stdlib + Zero-Network Rust, Day-0 Zero Privacy, and Deterministic Gates First**. Please review the requirements below before opening an Issue or Pull Request.
+Thank you for contributing to **VesperOS** (`v0.0.15`). This repository adheres to **Local-First, Zero-Dependency Python Stdlib + Zero-Network Rust, Day-0 Zero Privacy, and Deterministic Gates First**. Please review the requirements below before opening an Issue or Pull Request.
 
 ## 1. Zero-Dependency Environment Requirements
 
@@ -30,7 +30,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B python/vesper.py doctor --json
 ## 3. Four Hard PR Merge Gates
 
 1. **Zero Dependencies in Python Core & Zero Network Crates in Rust**: `python/00_constitution/` through `python/08_evolve/`, `python/vesper.py`, and `python/_vesper_build.py` must stay 100% Python stdlib (`requires = []`, `dependencies = []`), with network stdlib imports restricted strictly to `python/04_cockpit/`. The Rust workspace (`Cargo.toml`, `crates/`) must build offline with zero banned network/TLS crates under `deny.toml`. Optional external host tools (such as `srt` or future `jj` integrations) must sit behind pluggable contracts in `python/02_kernel/adapters.py`.
-2. **All Tests & Conformance Vectors Passing**: Every bug fix or feature must ship with deterministic offline unit tests. `python/03_guards/fast_verify.py --tier 1` (covering `unittest discover -s tests`, `unittest discover -s contrib/labs/tests`, `conformance/run_oracle.py` `153/153` vectors, and offline Cargo unit tests when touching `crates/`) must pass cleanly across Python `3.9` and `3.12`.
+2. **All Tests & Conformance Vectors Passing**: Every bug fix or feature must ship with deterministic offline unit tests. `python/03_guards/fast_verify.py --tier 1` (covering `unittest discover -s tests`, `unittest discover -s contrib/labs/tests`, `conformance/run_oracle.py` `161/161` vectors, and offline Cargo unit tests when touching `crates/`) must pass cleanly across Python `3.9` and `3.12`.
 3. **Zero Privacy Violations, Zero Doc Drift & Zero Residue**: Both `python/03_guards/privacy_lint.py --root . --json` and `python/03_guards/doc_parity_lint.py --root . --json` must report `ok: true` and `violation_count: 0`. Never commit personal absolute paths, real emails/accounts, secrets, `.pyc`/`__pycache__`/`.egg-info`/`target/` artifacts, or runtime state files (keep `state.sqlite`, `ledger.jsonl`, `brain.db`, and `undo_journal` outside the repository via `--state-dir` or `$VESPER_STATE_DIR`).
 4. **Constructive Self-Healing Verification (Recommended)**: For bug fixes or guardrail changes, run the built-in 4-gate arbiter to prove the patch fixes the root cause rather than producing a false green:
 

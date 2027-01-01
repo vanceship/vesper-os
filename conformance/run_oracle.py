@@ -448,6 +448,281 @@ def _run_rust_pager_vector(
     return f"{vid} [rust-pager]: unknown kind {kind!r}"
 
 
+def _extract_any_page_id(stdout_text: str) -> Optional[str]:
+    m_ref = re.search(r"ref:\s*([0-9a-f]{64})", stdout_text)
+    if m_ref:
+        return m_ref.group(1)
+    m_pg = re.search(r"page=(pg-[A-Za-z0-9-]+)", stdout_text)
+    if m_pg:
+        return m_pg.group(1)
+    return None
+
+
+def _run_extended_pager_cli_vector(
+    vec: Dict[str, Any],
+    tmp: Path,
+    rust_bin: Optional[Path],
+    rust_pager: bool,
+) -> Optional[str]:
+    vid = vec["id"]
+    kind = vec["kind"]
+    exp = vec.get("expect", {})
+    vesper_py = REPO_ROOT / "python" / "vesper.py"
+    py_cmd_base = [sys.executable, "-B", str(vesper_py)]
+    base_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "VESPER_PASSTHROUGH": "0"}
+    base_env.pop("VESPER_STATE_DIR", None)
+    base_env.pop("VESPER_STRICT_RUST", None)
+    ws = tmp / "ws"
+    ws.mkdir(exist_ok=True)
+
+    clis: List[Tuple[str, List[str]]] = [("py", py_cmd_base)]
+    if rust_bin is not None and rust_pager:
+        clis.append(("rust", [str(rust_bin)]))
+
+    if kind == "verify_intact":
+        for label, cli in clis:
+            st = tmp / f"st_{label}"
+            ep = subprocess.run(
+                [*cli, "--state-dir", str(st), "exec", "--", sys.executable, "-B", "-c", vec["script"]],
+                cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if ep.returncode != exp["exit_code"]:
+                return f"{vid} [{label}]: expected exit {exp['exit_code']}, got {ep.returncode}"
+            pid = _extract_any_page_id(ep.stdout)
+            if not pid:
+                return f"{vid} [{label}]: missing page id in {ep.stdout!r}"
+            vp = subprocess.run(
+                [*cli, "--state-dir", str(st), "page", pid, "--verify"],
+                cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if vp.returncode != 0:
+                return f"{vid} [{label}]: --verify failed rc={vp.returncode} err={vp.stderr!r}"
+            gp = subprocess.run(
+                [*cli, "page", "--state-dir", str(st), pid, "--grep", exp["grep_pattern"], "--verify"],
+                cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if gp.returncode != 0 or exp["grep_contains"] not in gp.stdout:
+                return f"{vid} [{label}]: grep mismatch rc={gp.returncode} out={gp.stdout!r}"
+            lp = subprocess.run(
+                [*cli, "page", f"--state-dir={st}", pid, "--lines", exp["lines_range"], "--verify"],
+                cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if lp.returncode != 0 or exp["lines_contains"] not in lp.stdout:
+                return f"{vid} [{label}]: lines mismatch rc={lp.returncode} out={lp.stdout!r}"
+        return None
+
+    if kind == "verify_wrong_state_or_unknown":
+        for label, cli in clis:
+            st = tmp / f"st_{label}"
+            wrong_st = tmp / f"wrong_{label}"
+            wrong_st.mkdir(exist_ok=True)
+            ep = subprocess.run(
+                [*cli, "--state-dir", str(st), "exec", "--", sys.executable, "-B", "-c", vec["script"]],
+                cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            pid = _extract_any_page_id(ep.stdout)
+            if not pid:
+                return f"{vid} [{label}]: missing page id"
+            for bad_case, target_st, target_pid in (
+                ("wrong_state_dir", wrong_st, pid),
+                ("unknown_hex", st, vec["unknown_hex_id"]),
+                ("unknown_pg", st, vec["unknown_pg_id"]),
+            ):
+                bp = subprocess.run(
+                    [*cli, "--state-dir", str(target_st), "page", target_pid, "--verify"],
+                    cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+                )
+                if bp.returncode == 0 or exp["error_contains"] not in (bp.stderr + bp.stdout):
+                    return f"{vid} [{label}/{bad_case}]: expected fail-closed error, got rc={bp.returncode} err={bp.stderr!r}"
+            # Also delete the underlying blob/log and verify missing-blob failure
+            if len(pid) == 64:
+                (st / "blobs" / "sha256" / pid[:2] / pid).unlink()
+            else:
+                (st / "pages" / f"{pid}.log").unlink()
+            mp = subprocess.run(
+                [*cli, "--state-dir", str(st), "page", pid, "--verify"],
+                cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if mp.returncode == 0 or exp["error_contains"] not in (mp.stderr + mp.stdout):
+                return f"{vid} [{label}/missing_blob]: expected fail-closed error, got rc={mp.returncode}"
+        return None
+
+    if kind == "verify_corrupt_storage":
+        hex_id = hashlib.sha256(b"corrupt_db_probe\n").hexdigest()
+        for label, cli in clis:
+            # 1. Corrupt state.sqlite with a 64-hex page query
+            st_sql = tmp / f"corrupt_sql_{label}"
+            blob_p = st_sql / "blobs" / "sha256" / hex_id[:2] / hex_id
+            blob_p.parent.mkdir(parents=True, exist_ok=True)
+            blob_p.write_bytes(b"corrupt_db_probe\n")
+            (st_sql / "state.sqlite").write_bytes(b"NOT_A_VALID_SQLITE_HEADER_CORRUPT_BYTES")
+            cp = subprocess.run(
+                [*cli, "--state-dir", str(st_sql), "page", hex_id, "--verify"],
+                cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if cp.returncode == 0 or exp["error_contains"] not in (cp.stderr + cp.stdout):
+                return f"{vid} [{label}/corrupt_sqlite]: expected non-zero integrity error, got rc={cp.returncode} err={cp.stderr!r}"
+
+            # 2. Legacy pg-* record missing "sha256" digest field
+            st_leg = tmp / f"legacy_nodigest_{label}"
+            pdir = st_leg / "pages"
+            pdir.mkdir(parents=True, exist_ok=True)
+            leg_id = "pg-20261231010101-abcdef12"
+            (pdir / f"{leg_id}.log").write_bytes(b"legacy content\n")
+            (pdir / f"{leg_id}.json").write_text(json.dumps({"page_id": leg_id, "raw_bytes": 15}), encoding="ascii")
+            lp = subprocess.run(
+                [*cli, "--state-dir", str(st_leg), "page", leg_id, "--verify"],
+                cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if lp.returncode == 0 or exp["error_contains"] not in (lp.stderr + lp.stdout):
+                return f"{vid} [{label}/missing_digest]: expected non-zero integrity error, got rc={lp.returncode} err={lp.stderr!r}"
+        return None
+
+    if kind == "state_dir_placement_equivalence":
+        for label, cli in clis:
+            st = tmp / f"eq_{label}"
+            ep = subprocess.run(
+                [*cli, f"--state-dir={st}", "exec", "--", sys.executable, "-B", "-c", vec["script"]],
+                cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            pid = _extract_any_page_id(ep.stdout)
+            if ep.returncode != exp["exit_code"] or not pid:
+                return f"{vid} [{label}]: exec failed rc={ep.returncode}"
+            variants = [
+                [*cli, "--state-dir", str(st), "page", pid, "--grep", exp["grep_pattern"], "--verify"],
+                [*cli, f"--state-dir={st}", "page", pid, "--grep", exp["grep_pattern"], "--verify"],
+                [*cli, "page", "--state-dir", str(st), pid, "--grep", exp["grep_pattern"], "--verify"],
+                [*cli, "page", pid, f"--state-dir={st}", "--grep", exp["grep_pattern"], "--verify"],
+            ]
+            outputs = []
+            for v_argv in variants:
+                vp = subprocess.run(v_argv, cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15)
+                if vp.returncode != 0 or exp["grep_contains"] not in vp.stdout:
+                    return f"{vid} [{label}]: variant failed {v_argv} rc={vp.returncode} err={vp.stderr!r}"
+                outputs.append(vp.stdout)
+            if len(set(outputs)) != 1:
+                return f"{vid} [{label}]: flag placement output drift {outputs!r}"
+        return None
+
+    if kind == "cross_backend_historical_readback":
+        st_py = tmp / "hist_py"
+        ep_py = subprocess.run(
+            [*py_cmd_base, "--state-dir", str(st_py), "exec", "--", sys.executable, "-B", "-c", vec["script"]],
+            cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+        )
+        py_pid = _extract_any_page_id(ep_py.stdout)
+        if ep_py.returncode != exp["exit_code"] or not py_pid:
+            return f"{vid}: py exec failed rc={ep_py.returncode}"
+        if rust_bin is not None and rust_pager:
+            # Rust reading Python pg-* record
+            rp = subprocess.run(
+                [str(rust_bin), "--state-dir", str(st_py), "page", py_pid, "--grep", exp["grep_pattern"], "--verify"],
+                cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if rp.returncode != 0 or exp["grep_contains"] not in rp.stdout:
+                return f"{vid}: Rust failed reading Python page {py_pid}: rc={rp.returncode} err={rp.stderr!r}"
+            # Rust exec -> Python reading 64-hex CAS record
+            st_rs = tmp / "hist_rs"
+            ep_rs = subprocess.run(
+                [str(rust_bin), "--state-dir", str(st_rs), "exec", "--", sys.executable, "-B", "-c", vec["script"]],
+                cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            rs_pid = _extract_any_page_id(ep_rs.stdout)
+            if ep_rs.returncode != exp["exit_code"] or not rs_pid:
+                return f"{vid}: rust exec failed rc={ep_rs.returncode}"
+            pp = subprocess.run(
+                [*py_cmd_base, "--state-dir", str(st_rs), "page", rs_pid, "--lines", exp["lines_range"], "--verify"],
+                cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if pp.returncode != 0 or exp["lines_contains"] not in pp.stdout:
+                return f"{vid}: Python failed reading Rust CAS page {rs_pid}: rc={pp.returncode} err={pp.stderr!r}"
+        return None
+
+    if kind == "exit_code_preservation":
+        for label, cli in clis:
+            st = tmp / f"ec_{label}"
+            for c_idx, c_item in enumerate(vec["cases"]):
+                ep = subprocess.run(
+                    [*cli, "--state-dir", str(st), "exec", "--", sys.executable, "-B", "-c", c_item["script"]],
+                    cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+                )
+                pid = _extract_any_page_id(ep.stdout)
+                if ep.returncode != c_item["exit_code"] or not pid:
+                    return f"{vid} [{label}/case{c_idx}]: expected exit {c_item['exit_code']}, got {ep.returncode}"
+                vp = subprocess.run(
+                    [*cli, "--state-dir", str(st), "page", pid, "--verify"],
+                    cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+                )
+                if vp.returncode != 0:
+                    return f"{vid} [{label}/case{c_idx}]: verify failed rc={vp.returncode}"
+        return None
+
+    if kind == "single_execution_counter_and_fallback":
+        for label, cli in clis:
+            st = tmp / f"cnt_{label}"
+            cnt_file = tmp / f"counter_{label}.txt"
+            mock_script = (
+                "import pathlib, sys\n"
+                f"p = pathlib.Path({str(cnt_file)!r})\n"
+                "n = int(p.read_text()) if p.exists() else 0\n"
+                "p.write_text(str(n + 1))\n"
+                "for i in range(1, 120): print('Retry-After: 30' if i == 50 else f'line_{i:03d}')\n"
+                "print('HTTP 429 Too Many Requests')\n"
+                "sys.exit(1)\n"
+            )
+            ep = subprocess.run(
+                [*cli, "--state-dir", str(st), "exec", "--", sys.executable, "-B", "-c", mock_script],
+                cwd=str(ws), env=base_env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            pid = _extract_any_page_id(ep.stdout)
+            if ep.returncode != exp["exit_code"] or not pid:
+                return f"{vid} [{label}]: exec failed rc={ep.returncode}"
+            # Query via broken VESPER_RUST_BIN fallback in Python on the exact same state_dir!
+            broken_bin = tmp / "corrupt_vesper_rust"
+            broken_bin.write_text("#!/bin/sh\nexit 127\n", encoding="ascii")
+            broken_bin.chmod(0o700)
+            fb_env = {**base_env, "VESPER_RUST_BIN": str(broken_bin)}
+            for extra in (["--grep", "Retry-After", "--verify"], ["--lines", "49:51", "--verify"], ["--verify"]):
+                qp = subprocess.run(
+                    [*py_cmd_base, "--state-dir", str(st), "page", pid, *extra],
+                    cwd=str(ws), env=fb_env, capture_output=True, text=True, check=False, timeout=15,
+                )
+                if qp.returncode != 0:
+                    return f"{vid} [{label}]: broken-Rust fallback page failed rc={qp.returncode} err={qp.stderr!r}"
+            actual_cnt = int(cnt_file.read_text(encoding="ascii"))
+            if actual_cnt != exp["expected_counter"]:
+                return f"{vid} [{label}]: counter expected {exp['expected_counter']}, got {actual_cnt}"
+        return None
+
+    if kind == "passthrough_boundaries_preserved":
+        big_script = "for i in range(120): print(f'pt_line_{i:03d}_' + 'x'*50)"
+        bin_script = "import sys; sys.stdout.buffer.write(b'ELF\\x00' + b'Z'*6000)"
+        for label, cli in clis:
+            st = tmp / f"pt_{label}"
+            if label == "rust":
+                tty_p = subprocess.run(
+                    [*cli, "--state-dir", str(st), "exec", "--", sys.executable, "-B", "-c", big_script],
+                    cwd=str(ws), env={**base_env, "VESPER_TEST_STDOUT_ISATTY": "1"}, capture_output=True, text=True, check=False, timeout=15,
+                )
+                if "[...elided" in tty_p.stdout:
+                    return f"{vid} [rust]: TTY output unexpectedly folded"
+            json_p = subprocess.run(
+                [*cli, "--state-dir", str(st), "exec", "--", sys.executable, "-B", "-c", big_script, "--json"],
+                cwd=str(ws), env={**base_env, "VESPER_SHIM_WRAP": "1", "CLAUDECODE": "1"}, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if "[...elided" in json_p.stdout or "[VESPER FOLDED]" in json_p.stdout:
+                return f"{vid} [{label}]: pure --json child command unexpectedly folded"
+            bin_p = subprocess.run(
+                [*cli, "--state-dir", str(st), "exec", "--force-fold", "--", sys.executable, "-B", "-c", bin_script],
+                cwd=str(ws), env=base_env, capture_output=True, check=False, timeout=15,
+            )
+            if b"\x00" not in bin_p.stdout or b"[...elided" in bin_p.stdout or b"[VESPER FOLDED]" in bin_p.stdout:
+                return f"{vid} [{label}]: binary NUL output unexpectedly folded"
+        return None
+
+    return f"{vid}: unknown extended kind {kind!r}"
+
+
 def _run_pager_exec_suite(
     doc: Dict[str, Any],
     rust_bin: Optional[Path] = None,
@@ -633,6 +908,23 @@ def _run_pager_exec_suite(
                         if r_err is not None:
                             failures.append(r_err)
                             continue
+                    passed += 1
+                continue
+
+            if kind in (
+                "verify_intact",
+                "verify_wrong_state_or_unknown",
+                "verify_corrupt_storage",
+                "state_dir_placement_equivalence",
+                "cross_backend_historical_readback",
+                "exit_code_preservation",
+                "single_execution_counter_and_fallback",
+                "passthrough_boundaries_preserved",
+            ):
+                ext_err = _run_extended_pager_cli_vector(vec, tmp, rust_bin, rust_pager)
+                if ext_err is not None:
+                    failures.append(ext_err)
+                else:
                     passed += 1
                 continue
 
@@ -1349,7 +1641,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Optional compiled Rust vesper binary for differential verification (falls back to VESPER_PREBUILT_RUST_BIN).",
     )
     parser.add_argument("--strict-rust-decisions", action="store_true", help="Enforce 100%% strict Rust hook decision parity across all 68 hook vectors.")
-    parser.add_argument("--rust-pager", action="store_true", help="Also run all 22 pager/exec vectors against the compiled Rust vesper binary.")
+    parser.add_argument("--rust-pager", action="store_true", help="Also run all 30 pager/exec vectors against the compiled Rust vesper binary.")
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
     args = parser.parse_args(argv)
 

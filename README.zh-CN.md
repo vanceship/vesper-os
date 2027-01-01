@@ -2,12 +2,12 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v0.0.14` · `第 2.5 层本地双向咽喉海关` · `100% Python 标准库 + 零网络 Rust 工作区` · `Python 运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可（Python）` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
+`v0.0.15` · `第 2.5 层本地双向咽喉海关` · `100% Python 标准库 + 零网络 Rust 工作区` · `Python 运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可（Python）` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
 
-> VesperOS v0.0.14 定位于 **第 2.5 层本地双向咽喉海关（Layer 2.5 Bidirectional Chokepoint Customs）**，卡在 **第 2 层（自主编程智能体宿主：Claude Code、Codex、Cursor、Antigravity 或任意通用 JSON 钩子/CLI 客户端）** 与 **第 3 层（本机操作系统进程、文件系统与模型上下文窗口）** 之间。采用 Python 3.9+ 标准库实现 `<= 19.0 ms` 确定性物理护栏，并配套零网络 Rust `0.0.14` 单二进制（`<= 2.5 ms` G1-G8 零篡改去程海关钩子并原生兼容 Claude Code 与 Cursor camelCase 跨宿主钩子、SHA-256 CAS + 双 FTS5 无损回程分页检索与三次连败熔断、`< 5 s` 7 天真实浪费与险情审计 `vesper up`，以及缓存诚实抵扣的 `vesper card`/`gain` 战术勋章 SVG），内置开箱即用 `38` 锁机械置换收据（`vesper rules`），整合无损上下文瘦身、Poteto 自进化闭环、零密钥防递归多模型会诊与 `127.0.0.1` 五锁只读驾驶舱。
+> VesperOS v0.0.15 定位于 **第 2.5 层本地双向咽喉海关（Layer 2.5 Bidirectional Chokepoint Customs）**，卡在 **第 2 层（自主编程智能体宿主：Claude Code、Codex、Cursor、Antigravity 或任意通用 JSON 钩子/CLI 客户端）** 与 **第 3 层（本机操作系统进程、文件系统与模型上下文窗口）** 之间。采用 Python 3.9+ 标准库实现 `<= 19.0 ms` 确定性物理护栏，并配套零网络 Rust `0.0.15` 单二进制（`<= 2.5 ms` G1-G8 零篡改去程海关钩子并原生兼容 Claude Code 与 Cursor camelCase 跨宿主钩子、SHA-256 CAS + 双 FTS5 无损回程分页检索与三次连败熔断、`< 5 s` 7 天真实浪费与险情审计 `vesper up`，以及缓存诚实抵扣的 `vesper card`/`gain` 战术勋章 SVG），内置开箱即用 `38` 锁机械置换收据（`vesper rules`），整合无损上下文瘦身、Poteto 自进化闭环、零密钥防递归多模型会诊与 `127.0.0.1` 五锁只读驾驶舱。
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.14
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.15
 # 1. 运行 5 秒只读上下文体检 + 2 项安全与日志折叠实景演练（加 --activate 启用写垫片）：
 vesper up
 # 2. 打开 127.0.0.1 五锁只读驾驶舱（或离线导出 0600 单文件 HTML 快照）：
@@ -38,7 +38,7 @@ vesper council review --diff patch.diff --author-vendor anthropic --require-hete
 
 ---
 
-## 7 大核心工作流（`v0.0.14`）
+## 7 大核心工作流（`v0.0.15`）
 
 直接执行 `vesper` 会输出 12 行零写入状态卡（已检测本地 CLI、静态启动规则字节数与护栏激活态）。`vesper --help` 将常用命令收口为 7 条工作流（完整 70+ 底层命令见 `vesper --help-all`）：
 
@@ -56,7 +56,7 @@ vesper council review --diff patch.diff --author-vendor anthropic --require-hete
 
 ## 5 步 Poteto 自进化工程闭环
 
-避免提示词越叠越长却无人验证有效，VesperOS v0.0.14 提供可审计的 5 步闭环：
+避免提示词越叠越长却无人验证有效，VesperOS v0.0.15 提供可审计的 5 步闭环：
 
 1. **反刍挖坑（`vesper evolve ruminate`）**：只读扫描本地会话 JSONL，配对助手输出与用户纠偏，脱敏密钥与 `/Users/<name>` 路径，仅提炼在 `>= 2` 个不同会话中重复出现的摩擦指纹，绝不直接改用户规则文件。
 2. **原则与目标门禁（`vesper evolve init` / `vesper evolve principles`）**：要求 `PRINCIPLES.md` 每条明确写清二元取舍（`A over B`），要求 `GOALS.md` 齐备 `Baseline` / `Target` / `Metric` / `Guardrail` 四要素且禁止 `TBD`/`TODO`/`N/A`，两份文件硬卡 `<= 100` 行、`<= 6000 B`。
@@ -112,7 +112,7 @@ VesperOS 全部安全锁以纯标准库代码落实，并明确标出覆盖范�
 - **第 2 层（编程智能体宿主：Claude Code、Codex CLI、Cursor、Antigravity、通用钩子）**= 方向盘与车壳（完整保留宿主原生审批与 Auto Mode，零厂商绑定）
 - **第 2.5 层（VesperOS —— 本地双向咽喉海关）**：
   - **向下（去程出境海关 `vesper-guard` / `python/03_guards`，`<= 2.5 ms` Rust，`68/68` 严格等价）**：在落到操作系统执行前完成 G1-G8 与 `Stop` 确定性安检，严守 **零命令篡改（Zero Command Mangling）**（`Allow` 与 `Neutral` 零 `updatedInput` 改写，绝不破坏宿主原生审批流），拦截 13 个写工具、PAX/ZIP Zip-Slip 与软链逃逸，并执行单调提示词字节上限。
-  - **向上（回程入境海关 `vesper-ctx` / `python/02_kernel`，`22/22` 严格等价，`< 1.0 ms` 双 FTS5）**：在进程边界无损折叠超长输出（`>= 4 KB` 或 `>= 80` 行 -> `<= 1.4 KB` 高信号报错摘要 + `[...elided Lx-Ly...]`），将 `exit 0` 与非零输出统一落盘 SHA-256 CAS，支持 `< 1.0 ms` `porter`+`trigram` RRF `vesper search` 检索、`vesper page` 精确回读、4 把无条件透传锁，以及工作区未改连续第 3 次同类失败 `exit 125` 重试熔断。
+  - **向上（回程入境海关 `vesper-ctx` / `python/02_kernel`，`30/30` 严格等价，`< 1.0 ms` 双 FTS5）**：在进程边界无损折叠超长输出（`>= 4 KB` 或 `>= 80` 行 -> `<= 1.4 KB` 高信号报错摘要 + `[...elided Lx-Ly...]`），将 `exit 0` 与非零输出统一落盘 SHA-256 CAS，支持 `< 1.0 ms` `porter`+`trigram` RRF `vesper search` 检索、`vesper page` 精确回读、4 把无条件透传锁，以及工作区未改连续第 3 次同类失败 `exit 125` 重试熔断。
   - **共享 `vesper-core` 底座 + 免疫与战术面（`python/07_context`、`python/08_evolve`、`vesper-hud`、`python/04_cockpit`）**：`O_NOFOLLOW` `0600` 原子文件 I/O、SHA-256 CAS `blobs/`、SQLite WAL `state.sqlite`、`events.jsonl`、零代码执行 `PolicyIR`、`vesper up`（`< 5 s` 7 天真实浪费与脱敏险情审计 + 3 项隔离沙箱演练）、`vesper card`/`gain`（`1.0x`/`0.10x` 缓存诚实暗色工业 SVG 账本）、`vesper xray`/`slim`、`vesper ui`（`127.0.0.1` 五锁只读驾驶舱）与 `vesper evolve`/`council`。
 - **第 3 层（本机操作系统进程、文件系统与模型上下文窗口）**= macOS / Linux 进程与 PATH 垫片、Git 工作区与受保护文件、零网络 Cargo 锁（`deny.toml`），以及模型上下文与 5 小时额度预算。
 
@@ -126,7 +126,7 @@ VesperOS 全部安全锁以纯标准库代码落实，并明确标出覆盖范�
 | **自进化与多模型会诊** | `python/08_evolve/` | `poteto_loop`（`ruminate`、`ablate`、`principles`、`init`）与零密钥防递归 `model_council`（`models`、`ask`、`review`） |
 | **驾驶舱** | `python/04_cockpit/` | `cockpit_server`（127.0.0.1 五锁只读 UI 与 `--export-html`） |
 | **宪法源与引擎** | `python/00_constitution/`、`python/05_engines/`、`python/06_playbooks/` | `redlines.json`；提示词转代码 `rule_receipt`、`rule_crystallizer`、`_rule_lexicon`、`mutation_tester`；`prompt_to_code_extraction.md` |
-| **Rust 工作区与一致性套件** | `crates/`、`conformance/`、`contrib/labs/` | 零网络单二进制 Rust `0.0.14` 工作区（`vesper-core`、`vesper-guard`、`vesper-ctx`、`vesper-hud`、`vesper` 与 `deny.toml`）；5 套黑盒一致性测试（`153/153` 向量全量通过：`68` 条 `hook_guard` Rust G1-G8 钩子严格对拍、`22` 条 `pager_exec` `--rust-pager` 对拍、`32` 条 `policy_ir`、`17` 条 `cockpit_http`、`14` 条 `ablate_scoring`）；归档早期实验原型（`contrib/labs/`） |
+| **Rust 工作区与一致性套件** | `crates/`、`conformance/`、`contrib/labs/` | 零网络单二进制 Rust `0.0.15` 工作区（`vesper-core`、`vesper-guard`、`vesper-ctx`、`vesper-hud`、`vesper` 与 `deny.toml`）；5 套黑盒一致性测试（`161/161` 向量全量通过：`68` 条 `hook_guard` Rust G1-G8 钩子严格对拍、`30` 条 `pager_exec` `--rust-pager` 对拍、`32` 条 `policy_ir`、`17` 条 `cockpit_http`、`14` 条 `ablate_scoring`）；归档早期实验原型（`contrib/labs/`） |
 
 ---
 
@@ -143,8 +143,8 @@ target/release/vesper up --sessions-dir /path/to/sessions --days 7 --json
 ```
 
 ```sh
-# 方式 A：使用 uv 安装锁定版本 v0.0.14
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.14
+# 方式 A：使用 uv 安装锁定版本 v0.0.15
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.15
 
 # 方式 B：克隆后离线安装
 git clone https://github.com/vanceship/vesper-os.git

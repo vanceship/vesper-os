@@ -5,7 +5,7 @@ backend-path = ["python"]
 
 [project]
 name = "vesper-os"
-version = "0.0.14"
+version = "0.0.15"
 description = "Host-agnostic, zero-dependency safety guardrail, 4-gate verification, and zero-idle event exoskeleton for autonomous local AI agents"
 readme = "README.md"
 requires-python = ">=3.9"

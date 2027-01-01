@@ -1,4 +1,4 @@
-"""Council 3-Gate regression suite for `v0.0.14` Mechanical Displacement Receipt & Cursor/Claude hooks."""
+"""Council 3-Gate regression suite for `v0.0.15` Mechanical Displacement Receipt & Cursor/Claude hooks."""
 
 from __future__ import annotations
 
@@ -121,7 +121,7 @@ class TestMechanicalDisplacementReceiptAndCursorHooks(unittest.TestCase):
         self.assertEqual(jproc.returncode, 0, msg=jproc.stderr)
         doc = json.loads(jproc.stdout)
         self.assertTrue(doc["ok"])
-        self.assertEqual(doc["version"], "0.0.14")
+        self.assertEqual(doc["version"], "0.0.15")
         self.assertEqual(doc["badge_state"], "CLEAN_ROOM")
         self.assertEqual(doc["badge_label"], "38 LOCKS ARMED // CLEAN ROOM")
 

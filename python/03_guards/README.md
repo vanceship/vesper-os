@@ -12,7 +12,7 @@ This directory contains the 11 pure-stdlib guardrail, lifecycle, lint, and verif
    - **`_redline_prompt_budget.py`**: Enforces per-file and transitive SHA-256-deduplicated prompt-closure byte ceilings, rule conservation against `rule_ledger.json` (`[G5:RULE_EVAPORATION_BLOCKED]`), and workspace-isolated XDG bounce circuit breaking (`COOLDOWN_DEFER`).
    - **`_redline_g8.py`**: Evaluates `status == "verified"` declarative G8 Zero-ACE `PolicyIR` rules directly without importing or executing `validators/*.py` (`[G8:CRYSTALLIZED_RULE_VIOLATION]`, `[G8:INTEGRITY_DRIFT]`).
 2. **`activation_manager.py`**
-   - Implements transactional `vesper activate`, `vesper deactivate`, `vesper doctor` (`--require-active`), and one-shot `vesper audit` (exit codes `0`, `10`..`13`, `2`), managing idempotent shell profile sentinels, `defense_manifest.json`, and `activation.pointer.json` custom `--state-file` propagation.
+   - Implements transactional `vesper activate`, `vesper deactivate`, `vesper doctor` (`--require-active`, plus honest per-host `takeover_scope` probing and canonical dual-install `render_hybrid_cli_router`), and one-shot `vesper audit` (exit codes `0`, `10`..`13`, `2`), managing idempotent shell profile sentinels, `defense_manifest.json`, and `activation.pointer.json` custom `--state-file` propagation.
 3. **`shim_generator.py`**
    - Generates fail-closed `0755` POSIX `/bin/sh` wrapper shims (`vesper install-shims` and `--preset recommended` 13-command write shims) that route PATH-resolved commands through `redline_guard.py -B -S --protocol generic`.
 4. **`hardening_manager.py`**

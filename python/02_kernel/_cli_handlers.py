@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-__version__ = "0.0.14"
+__version__ = "0.0.15"
 
 
 def _workspace_root() -> Path:

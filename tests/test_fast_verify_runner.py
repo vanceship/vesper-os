@@ -541,7 +541,7 @@ class TestFastVerifyRunner(unittest.TestCase):
             root = Path(tmp)
             (root / "crates").mkdir()
             manifest = root / "Cargo.toml"
-            manifest.write_text('[workspace.package]\nversion = "0.0.14"\n', encoding="ascii")
+            manifest.write_text('[workspace.package]\nversion = "0.0.15"\n', encoding="ascii")
             with patch.dict(os.environ, {"VESPER_FAST_VERIFY_CACHE_DIR": str(root / "cache")}):
                 cached = fast_verify._rust_cache_binary_path(root)
                 self.assertIsNotNone(cached)
@@ -557,7 +557,7 @@ class TestFastVerifyRunner(unittest.TestCase):
                     with self.subTest(paths=paths), patch.object(
                         fast_verify, "collect_git_changed_files", return_value=("HEAD", paths),
                     ), patch.object(
-                        fast_verify, "run_tier0", return_value=([], "0.0.14", 61),
+                        fast_verify, "run_tier0", return_value=([], "0.0.15", 61),
                     ), patch.object(
                         fast_verify, "_find_offline_cargo", return_value=None,
                     ) as find_cargo:

@@ -1,6 +1,18 @@
 # Changelog
 
-All notable changes to **VesperOS** are documented in this file using slow-cadence `0.0.x` pre-1.0 SemVer (`0.0.1` through `0.0.14`).
+All notable changes to **VesperOS** are documented in this file using slow-cadence `0.0.x` pre-1.0 SemVer (`0.0.1` through `0.0.15`).
+
+## [0.0.15] - 2027-01-01
+
+### Added & Improved
+- **Unified `--state-dir` Routing, Cross-Backend `exec`/`page --verify` Parity & Upgrade Fallback (`crates/vesper/src/main.rs`, `crates/vesper-core/src/db.rs`, `python/02_kernel/_cli_handlers.py`, `python/02_kernel/output_pager.py`, `python/03_guards/activation_manager.py`)**:
+  - Unified root-level (`vesper --state-dir <dir> <cmd>` / `--state-dir=<dir>`) and subcommand-level (`vesper <cmd> --state-dir <dir>` / `--state-dir=<dir>`) state directory resolution across Rust `vesper`, Python `vesper`, and a canonical POSIX `/bin/sh` dual-install router (`render_hybrid_cli_router`), eliminating silent Rust-to-Python backend flipping and child-command flag misparsing.
+  - Closed the storage split between Rust CAS (`blobs/sha256/` + `state.sqlite`) and Python page artifacts (`pages/pg-*.{log,json}` + `ledger.jsonl`) so pages folded by `exec` in either engine (`exit 0` or non-zero) are readable, sliceable (`--lines START:END` or `START-END`), searchable (`--grep`), and cryptographically verifiable (`--verify`) by `page` in both Rust and Python (including historical `v0.0.14` state directories), failing closed (`exit 1`, `[VESPER INTEGRITY ERROR]`) on tampered bytes, missing blobs, corrupt SQLite/JSON records, legacy records missing digests, or wrong state directories.
+  - Added Rust-first `PATH` delegation for Python control-plane verbs (`vesper rules`, `vesper up --activate`, `vesper doctor --require-active`), explicit Rust-only diagnostics when the Python package is absent, and clean Python fallback when `VESPER_RUST_BIN` is missing or broken during an upgrade (with `VESPER_STRICT_RUST=1` opt-in fail-closed enforcement), keeping `python/07_context/*` (`1,476` LOC) and `python/03_guards/redline_guard.py` byte-identical.
+- **Honest `vesper doctor` Engine, Version Skew, Policy & Takeover Scope Introspection (`crates/vesper/src/main.rs`, `python/02_kernel/_cli_handlers.py`, `python/03_guards/activation_manager.py`)**:
+  - Upgraded `vesper doctor` across both Python and Rust (text and `--json` modes) to report `engine` (`entrypoint`, `topology` across `python-only` / `rust-only` / `dual`, `degraded_fallback`), `version_detail` (flagging Rust/Python `version_skew`), `policy` (constitution/redlines load status, `38` built-in locks + enforced G8 locks, read-only `resolved_state_dir`), and per-host `takeover_scope` (`claude_code`, `cursor`, `codex`, `antigravity` separating `outbound_guard` and `inbound_folding`, explicitly reporting `"unknown"` wherever a host's internal inbound tool-output replacement cannot be proven locally).
+- **161-Vector Conformance Contract, 30,000-Line HTTP 429 Regression & `v0.0.15` Retina Blueprints (`conformance/pager_exec_vectors.json`, `conformance/run_oracle.py`, `tests/test_cli_contract_and_30k_demo.py`, `docs/architecture-*.png`, `docs/diagram_manifest.json`)**:
+  - Preserved all `153` existing conformance vectors untouched and added `8` cross-engine `pager_exec` vectors (`30/30` suite, `161/161` total), locked the internal 30,000-line `HTTP 429 Too Many Requests` (`exit 1`, single-execution counter `== 1`, OS-entropy randomized `Retry-After` trials, and `4`-topology x `3`-flag matrix) regression suite without adding a public `vesper demo` subcommand, and re-rendered all 4 localized English and Simplified Chinese `v0.0.15` Retina Layer 2.5 diagrams offline.
 
 ## [0.0.14] - 2027-01-01
 
