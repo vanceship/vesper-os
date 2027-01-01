@@ -3,25 +3,31 @@
 //! so cold-start hook invocations complete in `< 2.5 ms` without initializing `clap`, SQLite, or TUI.
 
 use std::env;
+use std::ffi::OsString;
+use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use regex::RegexBuilder;
-use serde_json::json;
-use vesper_core::cas::sha256_hex;
+use serde_json::{json, Value};
+use vesper_core::cas::{sha256_hex, validate_sha256_digest};
 use vesper_core::db::{PageRecord, RetryBreakerEntry, StateDb};
 use vesper_core::events::EventLog;
+use vesper_core::fs_safe::{atomic_write_0600, ensure_no_symlink_components, read_bytes_nofollow};
 use vesper_core::policy::{
     estimate_tokens_from_bytes, NetSavedBreakdown, RETRY_PENALTY_WINDOW_MS,
 };
+use vesper_core::CoreError;
 use vesper_ctx::{
     check_shim_wrap_passthrough, chunk_output_for_fts, compute_error_signature,
-    compute_workspace_fingerprint, has_machine_output_flag, is_already_sliced_command, redact_secrets_in_text,
-    skeletonize_output, PassthroughContext, PassthroughReason, SkeletonConfig, AGENT_ENV_MARKERS,
-    RETRY_BLOCK_EXIT_CODE,
+    compute_workspace_fingerprint, count_lines_bytes, has_machine_output_flag,
+    is_already_sliced_command, redact_secrets_in_text, skeletonize_output, PassthroughContext,
+    PassthroughReason, SkeletonConfig, AGENT_ENV_MARKERS, DEFAULT_THRESHOLD_BYTES,
+    DEFAULT_THRESHOLD_LINES, RETRY_BLOCK_EXIT_CODE,
 };
 use vesper_guard::{evaluate_hook_bytes_safe, HostProtocol};
 use vesper_hud::{
@@ -31,12 +37,57 @@ use vesper_hud::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+static STATE_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+fn normalize_state_root_preserving_symlinks(raw: PathBuf) -> PathBuf {
+    use std::path::Component;
+    if !raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        return raw;
+    }
+    let comps: Vec<Component<'_>> = raw.components().collect();
+    let mut acc = if raw.is_absolute() {
+        PathBuf::new()
+    } else {
+        env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    };
+    let last_idx = comps.len().saturating_sub(1);
+    for (idx, comp) in comps.into_iter().enumerate() {
+        match comp {
+            Component::RootDir => acc.push(Path::new("/")),
+            Component::Prefix(p) => acc.push(p.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if fs::symlink_metadata(&acc).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return acc;
+                }
+                acc.pop();
+            }
+            Component::Normal(seg) => {
+                acc.push(seg);
+                if fs::symlink_metadata(&acc).is_ok_and(|m| m.file_type().is_symlink()) {
+                    #[cfg(target_os = "macos")]
+                    if idx < last_idx && (acc == Path::new("/tmp") || acc == Path::new("/var")) {
+                        continue;
+                    }
+                    return acc;
+                }
+            }
+        }
+    }
+    acc
+}
+
 fn resolve_state_root() -> PathBuf {
-    PathBuf::from(
-        env::var_os("VESPER_STATE_DIR")
-            .filter(|root| !root.is_empty())
-            .unwrap_or_else(|| ".vesper".into()),
-    )
+    let raw = if let Some(ov) = STATE_DIR_OVERRIDE.get() {
+        ov.clone()
+    } else {
+        PathBuf::from(
+            env::var_os("VESPER_STATE_DIR")
+                .filter(|root| !root.is_empty())
+                .unwrap_or_else(|| ".vesper".into()),
+        )
+    };
+    normalize_state_root_preserving_symlinks(raw)
 }
 
 fn now_epoch_ms() -> i64 {
@@ -50,6 +101,39 @@ fn pager_store() -> Result<vesper_core::cas::CasStore, vesper_core::CoreError> {
     vesper_core::cas::CasStore::new(resolve_state_root())
 }
 
+fn scrub_personal_path(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for (prefix, replacement) in [
+        ("/Users/", "/Users/<user>"),
+        ("/Volumes/", "/Volumes/<vol>"),
+        ("/home/", "/home/<user>"),
+    ] {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let Some(rel_pos) = out[search_from..].find(prefix) else {
+                break;
+            };
+            let pos = search_from + rel_pos;
+            let after = &out[pos + prefix.len()..];
+            if after.starts_with("<user>") || after.starts_with("<vol>") {
+                search_from = pos + prefix.len() + 6;
+                continue;
+            }
+            let seg_len = after
+                .find(|c: char| matches!(c, '/' | '\'' | '"' | ':' | ';' | ',' | ')'))
+                .unwrap_or(after.len());
+            if seg_len == 0 {
+                search_from = pos + prefix.len();
+                continue;
+            }
+            let end = pos + prefix.len() + seg_len;
+            out.replace_range(pos..end, replacement);
+            search_from = pos + replacement.len();
+        }
+    }
+    out
+}
+
 fn parse_line_range_spec(spec: &str) -> Result<std::ops::RangeInclusive<usize>, String> {
     let trimmed = spec.trim();
     if let Some((s, e)) = trimmed.split_once(':').or_else(|| trimmed.split_once('-')) {
@@ -58,13 +142,19 @@ fn parse_line_range_spec(spec: &str) -> Result<std::ops::RangeInclusive<usize>, 
         } else {
             s.trim().parse::<usize>().map_err(|_| "invalid start line")?
         };
-        let end = e.trim().parse::<usize>().map_err(|_| "invalid end line")?;
+        let end = if e.trim().is_empty() {
+            usize::MAX
+        } else {
+            e.trim().parse::<usize>().map_err(|_| "invalid end line")?
+        };
         if start == 0 || end < start {
             return Err("expected a positive, increasing line range".into());
         }
         Ok(start..=end)
     } else {
-        let single = trimmed.parse::<usize>().map_err(|_| "expected --lines START-END or START:END")?;
+        let single = trimmed
+            .parse::<usize>()
+            .map_err(|_| "expected --lines START-END or START:END")?;
         if single == 0 {
             return Err("expected a positive, 1-based line number".into());
         }
@@ -72,13 +162,236 @@ fn parse_line_range_spec(spec: &str) -> Result<std::ops::RangeInclusive<usize>, 
     }
 }
 
+fn is_valid_python_pg_id(page_id: &str) -> bool {
+    if page_id.len() < 4 || page_id.len() > 64 {
+        return false;
+    }
+    let mut chars = page_id.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    if page_id.len() == 64 && !page_id.starts_with("pg-") {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+enum LoadedPageSource {
+    RustCas {
+        raw_bytes: Vec<u8>,
+        sha256: String,
+    },
+    PythonPages {
+        raw_bytes: Vec<u8>,
+        sha256: String,
+        meta_path: PathBuf,
+        meta_doc: Value,
+    },
+}
+
+fn load_verified_page_source(
+    state_root: &Path,
+    page_id: &str,
+    verify: bool,
+) -> Result<LoadedPageSource, String> {
+    ensure_no_symlink_components(state_root).map_err(|e| e.to_string())?;
+    let pages_dir = state_root.join("pages");
+    if fs::symlink_metadata(&pages_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "[VESPER INTEGRITY ERROR] Refusing symlink pages directory: {}",
+            pages_dir.display()
+        ));
+    }
+
+    if validate_sha256_digest(page_id).is_ok() {
+        let sqlite_path = state_root.join("state.sqlite");
+        if let Ok(meta) = fs::symlink_metadata(&sqlite_path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "[VESPER INTEGRITY ERROR] Refusing symlink SQLite state database: {}",
+                    sqlite_path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "[VESPER INTEGRITY ERROR] Invalid SQLite state database path: {}",
+                    sqlite_path.display()
+                ));
+            }
+            let db = StateDb::open_readonly_fast(&sqlite_path).map_err(|e| {
+                format!("[VESPER INTEGRITY ERROR] Corrupt SQLite state database: {e}")
+            })?;
+            let row = db
+                .verify_page_digest_readonly(page_id, verify)
+                .map_err(|e| {
+                    format!("[VESPER INTEGRITY ERROR] Corrupt SQLite state database: {e}")
+                })?;
+            if let Some((rec_sha, _)) = row {
+                if validate_sha256_digest(&rec_sha).is_err() || rec_sha != page_id {
+                    return Err(format!(
+                        "[VESPER INTEGRITY ERROR] SQLite page SHA-256 digest mismatch for {page_id}"
+                    ));
+                }
+            }
+        }
+
+        let blob_path = state_root
+            .join("blobs")
+            .join("sha256")
+            .join(&page_id[..2])
+            .join(page_id);
+        ensure_no_symlink_components(&blob_path).map_err(|e| e.to_string())?;
+        if blob_path.is_file() {
+            let data = read_bytes_nofollow(&blob_path).map_err(|e| e.to_string())?;
+            let actual = sha256_hex(&data);
+            if actual != page_id {
+                return Err(CoreError::IntegrityMismatch {
+                    expected: page_id.to_string(),
+                    actual,
+                }
+                .to_string());
+            }
+            return Ok(LoadedPageSource::RustCas {
+                raw_bytes: data,
+                sha256: actual,
+            });
+        }
+
+        if pages_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&pages_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let Ok(mbytes) = read_bytes_nofollow(&p) else {
+                        continue;
+                    };
+                    let Ok(mdoc) = serde_json::from_slice::<Value>(&mbytes) else {
+                        continue;
+                    };
+                    if mdoc.get("sha256").and_then(Value::as_str) == Some(page_id) {
+                        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                        let log_p = pages_dir.join(format!("{stem}.log"));
+                        let data = read_bytes_nofollow(&log_p).map_err(|e| {
+                            format!("[VESPER INTEGRITY ERROR] Missing log for {page_id}: {e}")
+                        })?;
+                        let actual = sha256_hex(&data);
+                        if actual != page_id {
+                            return Err(CoreError::IntegrityMismatch {
+                                expected: page_id.to_string(),
+                                actual,
+                            }
+                            .to_string());
+                        }
+                        return Ok(LoadedPageSource::PythonPages {
+                            raw_bytes: data,
+                            sha256: actual,
+                            meta_path: p,
+                            meta_doc: mdoc,
+                        });
+                    }
+                }
+            }
+        }
+
+        return Err(format!(
+            "[VESPER INTEGRITY ERROR] Page artifact not found in {}: {page_id}",
+            state_root.display()
+        ));
+    }
+
+    if !is_valid_python_pg_id(page_id) {
+        return Err(CoreError::InvalidDigest(page_id.to_string()).to_string());
+    }
+
+    let meta_path = pages_dir.join(format!("{page_id}.json"));
+    let log_path = pages_dir.join(format!("{page_id}.log"));
+    ensure_no_symlink_components(&meta_path).map_err(|e| e.to_string())?;
+    ensure_no_symlink_components(&log_path).map_err(|e| e.to_string())?;
+    if !meta_path.exists() || !log_path.exists() {
+        return Err(format!(
+            "[VESPER INTEGRITY ERROR] Page artifact not found in {}: {page_id}",
+            state_root.display()
+        ));
+    }
+    let meta_bytes = read_bytes_nofollow(&meta_path)
+        .map_err(|e| format!("[VESPER INTEGRITY ERROR] Unreadable page metadata: {e}"))?;
+    let meta_doc: Value = serde_json::from_slice(&meta_bytes)
+        .map_err(|e| format!("[VESPER INTEGRITY ERROR] Corrupt page metadata JSON: {e}"))?;
+    if meta_doc.get("page_id").and_then(Value::as_str) != Some(page_id) {
+        return Err(format!(
+            "[VESPER INTEGRITY ERROR] Corrupt page metadata page_id for {page_id}"
+        ));
+    }
+    let expected_sha = meta_doc
+        .get("sha256")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if validate_sha256_digest(expected_sha).is_err() {
+        return Err(format!(
+            "[VESPER INTEGRITY ERROR] Legacy or corrupt page metadata missing valid SHA-256 digest for {page_id}"
+        ));
+    }
+    if verify {
+        let ledger_p = state_root.join("ledger.jsonl");
+        if ledger_p.exists() {
+            let lbytes = read_bytes_nofollow(&ledger_p)
+                .map_err(|e| format!("[VESPER INTEGRITY ERROR] Unreadable ledger.jsonl: {e}"))?;
+            for line in lbytes.split(|&b| b == b'\n') {
+                if line.iter().all(|b| b.is_ascii_whitespace()) {
+                    continue;
+                }
+                let ldoc: Value = serde_json::from_slice(line)
+                    .map_err(|e| format!("[VESPER INTEGRITY ERROR] Corrupt ledger.jsonl: {e}"))?;
+                let pl = ldoc.get("payload");
+                if pl.and_then(|p| p.get("page_id")).and_then(Value::as_str) == Some(page_id) {
+                    if let Some(lsha) = pl.and_then(|p| p.get("sha256")).and_then(Value::as_str) {
+                        if lsha != expected_sha {
+                            return Err(format!(
+                                "[VESPER INTEGRITY ERROR] Ledger SHA-256 mismatch for {page_id}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_bytes = read_bytes_nofollow(&log_path)
+        .map_err(|e| format!("[VESPER INTEGRITY ERROR] Unreadable page log: {e}"))?;
+    let actual_sha = sha256_hex(&raw_bytes);
+    if actual_sha != expected_sha {
+        return Err(CoreError::IntegrityMismatch {
+            expected: expected_sha.to_string(),
+            actual: actual_sha,
+        }
+        .to_string());
+    }
+    Ok(LoadedPageSource::PythonPages {
+        raw_bytes,
+        sha256: actual_sha,
+        meta_path,
+        meta_doc,
+    })
+}
+
+struct RenderedPageOutput {
+    stdout_bytes: Vec<u8>,
+    json_payload: Value,
+}
+
 fn page_output(
     page_id: &str,
     lines: Option<&str>,
     grep: Option<&str>,
     raw: bool,
-    _verify: bool,
-) -> Result<Vec<u8>, String> {
+    verify: bool,
+    max_bytes: usize,
+) -> Result<RenderedPageOutput, String> {
     if raw && (lines.is_some() || grep.is_some()) {
         return Err("--raw cannot be combined with --lines or --grep".into());
     }
@@ -97,56 +410,183 @@ fn page_output(
         .transpose()
         .map_err(|err| err.to_string())?;
 
-    // `CasStore::get` cryptographically verifies the full blob's SHA-256 against `page_id`.
-    let bytes = pager_store()
-        .and_then(|store| store.get(page_id))
-        .map_err(|err| err.to_string())?;
-
-    let out = if range.is_none() && pattern.is_none() {
-        bytes
+    let state_root = resolve_state_root();
+    let loaded = load_verified_page_source(&state_root, page_id, verify)?;
+    let (raw_bytes, actual_sha) = match &loaded {
+        LoadedPageSource::RustCas { raw_bytes, sha256 } => (raw_bytes.as_slice(), sha256.clone()),
+        LoadedPageSource::PythonPages {
+            raw_bytes, sha256, ..
+        } => (raw_bytes.as_slice(), sha256.clone()),
+    };
+    let raw_len = raw_bytes.len();
+    let raw_lines = count_lines_bytes(raw_bytes);
+    let mode = if lines.is_some() {
+        "lines"
+    } else if grep.is_some() {
+        "grep"
     } else {
-        let text = std::str::from_utf8(&bytes).map_err(|_| "non-UTF-8 page; use --raw")?;
+        "raw"
+    };
+
+    let mut out = if range.is_none() && pattern.is_none() {
+        raw_bytes.to_vec()
+    } else {
+        let text = std::str::from_utf8(raw_bytes).map_err(|_| "non-UTF-8 page; use --raw")?;
         let mut buf = Vec::new();
+        let prefix_lineno = pattern.is_some();
         for (idx, line) in text.split_inclusive('\n').enumerate() {
             let line_no = idx + 1;
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if range.as_ref().is_none_or(|r| r.contains(&line_no))
                 && pattern.as_ref().is_none_or(|rx| rx.is_match(trimmed))
             {
-                buf.extend_from_slice(line.as_bytes());
-                if !line.ends_with('\n') {
-                    buf.push(b'\n');
+                if prefix_lineno {
+                    let _ = writeln!(buf, "{line_no}: {trimmed}");
+                } else {
+                    buf.extend_from_slice(line.as_bytes());
+                    if !line.ends_with('\n') {
+                        buf.push(b'\n');
+                    }
                 }
             }
         }
         buf
     };
 
-    // Deduct recall token overhead honestly in `state.sqlite` + `events.jsonl`.
-    record_recall_accounting(page_id, &out);
-    Ok(out)
+    let mut truncated = false;
+    if max_bytes > 0 && out.len() > max_bytes {
+        truncated = true;
+        let orig_len = out.len();
+        out.truncate(max_bytes);
+        if !raw {
+            while std::str::from_utf8(&out).is_err() && !out.is_empty() {
+                out.pop();
+            }
+            let suffix = format!(
+                "\n[VESPER PAGE TRUNCATED] Showing first {max_bytes} of {orig_len} bytes; use --lines START:END, --grep PATTERN, or --max-bytes 0.\n"
+            );
+            out.extend_from_slice(suffix.as_bytes());
+        } else {
+            let suffix = format!(
+                "\n[VESPER PAGE TRUNCATED] Showing first {max_bytes} of {raw_len} bytes.\n"
+            );
+            out.extend_from_slice(suffix.as_bytes());
+        }
+    }
+
+    let readback_count = match loaded {
+        LoadedPageSource::RustCas { .. } => record_recall_accounting(page_id, &out),
+        LoadedPageSource::PythonPages {
+            meta_path,
+            mut meta_doc,
+            ..
+        } => record_python_page_recall(&state_root, page_id, &meta_path, &mut meta_doc, mode, out.len(), truncated),
+    };
+
+    let content_str = String::from_utf8_lossy(&out).into_owned();
+    let json_payload = json!({
+        "ok": true,
+        "schema_version": "1.0",
+        "page_id": page_id,
+        "mode": mode,
+        "sha256": actual_sha,
+        "sha256_verified": true,
+        "raw_bytes": raw_len,
+        "raw_lines": raw_lines,
+        "readback_count": readback_count,
+        "truncated": truncated,
+        "content": content_str,
+    });
+
+    Ok(RenderedPageOutput {
+        stdout_bytes: out,
+        json_payload,
+    })
 }
 
-fn record_recall_accounting(page_id: &str, returned: &[u8]) {
+fn record_recall_accounting(page_id: &str, returned: &[u8]) -> i64 {
     let state_root = resolve_state_root();
     let ts_ms = now_epoch_ms();
     let recall_tokens = estimate_tokens_from_bytes(returned);
-    if let Ok(db) = StateDb::open(state_root.join("state.sqlite")) {
-        let _ = db.record_page_recall(page_id, ts_ms, recall_tokens);
-        if let Ok(mut ev_log) = EventLog::open(state_root.join("events.jsonl")) {
-            if let Ok(ev) = ev_log.append(
-                ts_ms,
-                "pager.recall",
-                json!({
-                    "page_id": page_id,
-                    "returned_bytes": returned.len(),
-                    "recall_spent_tokens": recall_tokens,
-                }),
-            ) {
-                let _ = db.record_event_index(ev.seq, ts_ms, "pager.recall", None, Some(page_id));
+    let mut rb_cnt = 1i64;
+    let sqlite_p = state_root.join("state.sqlite");
+    if sqlite_p.is_file() {
+        if let Ok(db) = StateDb::open(&sqlite_p) {
+            let _ = db.record_page_recall(page_id, ts_ms, recall_tokens);
+            if let Ok(Some((_, cnt))) = db.verify_page_digest_readonly(page_id, false) {
+                rb_cnt = cnt.max(1);
+            }
+            if let Ok(mut ev_log) = EventLog::open(state_root.join("events.jsonl")) {
+                if let Ok(ev) = ev_log.append(
+                    ts_ms,
+                    "pager.recall",
+                    json!({
+                        "page_id": page_id,
+                        "returned_bytes": returned.len(),
+                        "recall_spent_tokens": recall_tokens,
+                    }),
+                ) {
+                    let _ = db.record_event_index(ev.seq, ts_ms, "pager.recall", None, Some(page_id));
+                }
             }
         }
     }
+    rb_cnt
+}
+
+fn record_python_page_recall(
+    state_root: &Path,
+    page_id: &str,
+    meta_path: &Path,
+    meta_doc: &mut Value,
+    mode: &str,
+    returned_bytes: usize,
+    truncated: bool,
+) -> i64 {
+    let next_cnt = meta_doc
+        .get("readback_count")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        + 1;
+    let is_drill = meta_doc
+        .get("is_drill")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let rec_pid = meta_doc
+        .get("page_id")
+        .and_then(Value::as_str)
+        .unwrap_or(page_id)
+        .to_string();
+    if let Some(obj) = meta_doc.as_object_mut() {
+        obj.insert("readback_count".to_string(), json!(next_cnt));
+    }
+    if let Ok(pretty) = serde_json::to_string_pretty(meta_doc) {
+        let _ = atomic_write_0600(meta_path, format!("{pretty}\n").as_bytes());
+    }
+    let ledger_p = state_root.join("ledger.jsonl");
+    if !fs::symlink_metadata(&ledger_p).is_ok_and(|m| m.file_type().is_symlink()) {
+        let ev_line = json!({
+            "schema_version": "1.0",
+            "ts_us": now_epoch_ms() * 1000,
+            "kind": "page_read",
+            "is_drill": is_drill,
+            "payload": {
+                "page_id": rec_pid,
+                "mode": mode,
+                "returned_bytes": returned_bytes,
+                "readback_count": next_cnt,
+                "truncated": truncated,
+            }
+        });
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&ledger_p)
+        {
+            let _ = writeln!(f, "{ev_line}");
+        }
+    }
+    next_cnt
 }
 
 #[derive(Debug, Parser)]
@@ -156,6 +596,10 @@ fn record_recall_accounting(page_id: &str, returned: &[u8]) {
     about = "Fast local-first safety guardrails, lossless output pager, and cache-honest HUD for AI coding agents"
 )]
 struct Cli {
+    /// Override runtime state directory (defaults to `$VESPER_STATE_DIR` or `.vesper`)
+    #[arg(long = "state-dir", global = true, value_name = "PATH")]
+    state_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -196,6 +640,7 @@ enum Commands {
         json: bool,
     },
     /// Execute a command through the lossless gap-marked output pager and 3-strike retry breaker
+    #[command(visible_alias = "run")]
     Exec {
         /// Force folding even below the 4096B / 80-line threshold (binary NUL still passes through)
         #[arg(long)]
@@ -203,13 +648,25 @@ enum Commands {
         /// Bypass the 3rd-identical-failure retry circuit breaker for this invocation
         #[arg(long)]
         allow_retry: bool,
+        /// Minimum bytes before folding output (default: 4096)
+        #[arg(long, default_value_t = DEFAULT_THRESHOLD_BYTES)]
+        threshold_bytes: usize,
+        /// Minimum lines before folding output (default: 80)
+        #[arg(long, default_value_t = DEFAULT_THRESHOLD_LINES)]
+        threshold_lines: usize,
+        /// Emit structured JSON execution metadata instead of terminal text
+        #[arg(long)]
+        json: bool,
+        /// Alias for `--json` structured execution metadata
+        #[arg(long)]
+        json_meta: bool,
         /// Command and arguments to execute
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
-    /// Read back a losslessly stored output page by SHA-256 reference ID
+    /// Read back a losslessly stored output page by SHA-256 reference ID or `pg-*` ID
     Page {
-        /// Page SHA-256 identifier
+        /// Page SHA-256 or `pg-*` identifier
         page_id: String,
         /// Optional 1-based line range (`START-END` or `START:END`)
         #[arg(long)]
@@ -220,9 +677,15 @@ enum Commands {
         /// Emit raw bytes
         #[arg(long)]
         raw: bool,
-        /// Explicitly assert CAS SHA-256 verification before printing
+        /// Explicitly assert CAS / ledger SHA-256 verification before printing
         #[arg(long)]
         verify: bool,
+        /// Optional maximum bytes to emit (`0` for unbounded)
+        #[arg(long, default_value_t = 0)]
+        max_bytes: usize,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Sub-2ms Dual-FTS5 (`porter` + `trigram`) Reciprocal Rank Fusion (`k=60`) recall search
     Search {
@@ -244,12 +707,517 @@ enum Commands {
         #[arg(long)]
         list: bool,
     },
-    /// Run offline SQLite WAL + FTS5 (`porter` + `trigram`) and guardrail self-checks
+    /// Run offline SQLite WAL + FTS5 (`porter` + `trigram`), engine, policy, and takeover self-checks
     Doctor {
         /// Emit structured JSON output
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Clone)]
+enum PythonControlPlane {
+    DirectScript(PathBuf),
+    PythonModule { python_bin: PathBuf, vesper_py: PathBuf },
+}
+
+impl PythonControlPlane {
+    fn display_path(&self) -> String {
+        match self {
+            Self::DirectScript(p) => scrub_personal_path(&p.display().to_string()),
+            Self::PythonModule { vesper_py, .. } => scrub_personal_path(&vesper_py.display().to_string()),
+        }
+    }
+
+    fn probe_version(&self) -> Option<String> {
+        let mut cmd = match self {
+            Self::DirectScript(p) => {
+                let mut c = Command::new(p);
+                c.arg("--version");
+                c
+            }
+            Self::PythonModule {
+                python_bin,
+                vesper_py,
+            } => {
+                let mut c = Command::new(python_bin);
+                c.args(["-B", &vesper_py.display().to_string(), "--version"]);
+                c
+            }
+        };
+        cmd.env("VESPER_DELEGATED_FROM_RUST", "1");
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        let trimmed = s.trim();
+        let rest = trimmed.strip_prefix("vesper ")?;
+        Some(rest.split_whitespace().next()?.to_string())
+    }
+
+    fn delegate(&self, forward_args: &[OsString], resolved_state: Option<&Path>) -> ExitCode {
+        let mut cmd = match self {
+            Self::DirectScript(p) => {
+                let mut c = Command::new(p);
+                c.args(forward_args);
+                c
+            }
+            Self::PythonModule {
+                python_bin,
+                vesper_py,
+            } => {
+                let mut c = Command::new(python_bin);
+                c.arg("-B");
+                c.arg(vesper_py);
+                c.args(forward_args);
+                c
+            }
+        };
+        cmd.env("VESPER_DELEGATED_FROM_RUST", "1");
+        if let Ok(self_exe) = env::current_exe() {
+            if env::var_os("VESPER_RUST_BIN").is_none() {
+                cmd.env("VESPER_RUST_BIN", &self_exe);
+            }
+        }
+        if let Some(sd) = resolved_state {
+            cmd.env("VESPER_STATE_DIR", sd);
+        }
+        match cmd.status() {
+            Ok(st) => ExitCode::from((normalize_child_exit_code(st).clamp(0, 255)) as u8),
+            Err(err) => {
+                eprintln!("error: failed to invoke Python control plane: {err}");
+                ExitCode::from(1)
+            }
+        }
+    }
+}
+
+fn is_python_script_entrypoint(cand: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(cand) else {
+        return false;
+    };
+    let mut head = [0u8; 192];
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    if n < 4 || &head[..2] != b"#!" {
+        return false;
+    }
+    let first_line_end = head[..n]
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+        .unwrap_or(n);
+    let shebang = String::from_utf8_lossy(&head[..first_line_end]).to_ascii_lowercase();
+    shebang.contains("python")
+}
+
+fn find_python3_in_path() -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        for name in ["python3.12", "python3", "python"] {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn discover_python_control_plane() -> Option<PythonControlPlane> {
+    if env::var("VESPER_DELEGATED_FROM_RUST").as_deref() == Ok("1") {
+        return None;
+    }
+    if let Ok(ov) = env::var("VESPER_PYTHON_BIN") {
+        let t = ov.trim();
+        if !t.is_empty() {
+            if matches!(
+                t.to_ascii_lowercase().as_str(),
+                "0" | "none" | "disable" | "disabled"
+            ) {
+                return None;
+            }
+            let p = PathBuf::from(t);
+            if p.is_file() {
+                if p.extension().and_then(|s| s.to_str()) == Some("py") {
+                    if let Some(py) = find_python3_in_path() {
+                        return Some(PythonControlPlane::PythonModule {
+                            python_bin: py,
+                            vesper_py: p,
+                        });
+                    }
+                }
+                return Some(PythonControlPlane::DirectScript(p));
+            }
+            return None;
+        }
+    }
+
+    let self_canon = env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok());
+
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let cand = dir.join("vesper");
+            if !cand.is_file() {
+                continue;
+            }
+            if let (Some(sc), Ok(cc)) = (&self_canon, fs::canonicalize(&cand)) {
+                if sc == &cc {
+                    continue;
+                }
+            }
+            if is_python_script_entrypoint(&cand) {
+                return Some(PythonControlPlane::DirectScript(cand));
+            }
+        }
+    }
+
+    if let Ok(self_exe) = env::current_exe() {
+        if let Some(bin_dir) = self_exe.parent() {
+            let sib_venv = bin_dir.join("..").join("venv").join("bin").join("vesper");
+            if sib_venv.is_file() && is_python_script_entrypoint(&sib_venv) {
+                return Some(PythonControlPlane::DirectScript(sib_venv));
+            }
+            let repo_py = bin_dir
+                .join("..")
+                .join("..")
+                .join("python")
+                .join("vesper.py");
+            if repo_py.is_file() {
+                if let Some(py) = find_python3_in_path() {
+                    return Some(PythonControlPlane::PythonModule {
+                        python_bin: py,
+                        vesper_py: repo_py,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_python_only_subcommand(sub: &str) -> bool {
+    matches!(
+        sub,
+        "rules"
+            | "down"
+            | "ui"
+            | "xray"
+            | "slim"
+            | "evolve"
+            | "ruminate"
+            | "ablate"
+            | "principles"
+            | "council"
+            | "activate"
+            | "deactivate"
+            | "harden"
+            | "unharden"
+            | "audit"
+            | "status"
+            | "init-db"
+            | "index-atoms"
+            | "intent"
+            | "undo"
+            | "arbitrate"
+            | "heal"
+            | "nightwatch-demo"
+            | "privacy-lint"
+            | "triage"
+            | "compile-rules"
+            | "scan-cache-bench"
+            | "event-tick"
+            | "sign-envelope"
+            | "install-hooks"
+            | "install-shims"
+            | "emit-timer"
+            | "jit"
+            | "tournament"
+            | "policy"
+    )
+}
+
+fn up_has_python_control_flags(tail: &[OsString]) -> bool {
+    for tok in tail {
+        let Some(s) = tok.to_str() else {
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if matches!(
+            s,
+            "--activate"
+                | "--workspace"
+                | "--preset"
+                | "--policy"
+                | "--mode"
+                | "--bin-dir"
+                | "--state-file"
+                | "--profile"
+                | "--no-profile"
+                | "--force"
+        ) || s.starts_with("--workspace=")
+            || s.starts_with("--preset=")
+            || s.starts_with("--policy=")
+            || s.starts_with("--mode=")
+            || s.starts_with("--bin-dir=")
+            || s.starts_with("--state-file=")
+            || s.starts_with("--profile=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn doctor_has_python_control_flags(tail: &[OsString]) -> bool {
+    for tok in tail {
+        let Some(s) = tok.to_str() else {
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if matches!(s, "--require-active" | "--state-file") || s.starts_with("--state-file=") {
+            return true;
+        }
+    }
+    false
+}
+
+enum PreDispatchOutcome {
+    ProceedClap(Vec<OsString>),
+    ExitNow(ExitCode),
+}
+
+fn emit_state_dir_arg_error(want_json: bool, msg: &str) -> PreDispatchOutcome {
+    if want_json {
+        println!(
+            "{}",
+            json!({
+                "ok": false,
+                "error": msg,
+                "error_type": "ArgumentError",
+            })
+        );
+    } else {
+        eprintln!("error: {msg}");
+    }
+    PreDispatchOutcome::ExitNow(ExitCode::from(2))
+}
+
+fn preprocess_and_maybe_delegate(raw_args: Vec<OsString>) -> PreDispatchOutcome {
+    if raw_args.len() <= 1 {
+        return PreDispatchOutcome::ProceedClap(raw_args);
+    }
+
+    let want_json = raw_args
+        .iter()
+        .take_while(|a| a.to_str() != Some("--"))
+        .any(|a| a.to_str() == Some("--json"));
+
+    let mut cleaned: Vec<OsString> = Vec::with_capacity(raw_args.len());
+    cleaned.push(raw_args[0].clone());
+
+    let mut root_state: Option<PathBuf> = None;
+    let mut sub_state: Option<PathBuf> = None;
+    let mut root_json = false;
+    let mut help_all = false;
+    let mut subcmd: Option<String> = None;
+    let mut subcmd_raw_idx: usize = 0;
+
+    let mut i = 1usize;
+    while i < raw_args.len() {
+        let tok_str = raw_args[i].to_str();
+        if tok_str == Some("--") {
+            cleaned.extend_from_slice(&raw_args[i..]);
+            i = raw_args.len();
+            break;
+        }
+        if tok_str == Some("--state-dir") {
+            if i + 1 >= raw_args.len() || raw_args[i + 1].to_str() == Some("--") {
+                return emit_state_dir_arg_error(
+                    want_json,
+                    "a value is required for '--state-dir <PATH>' but none was supplied",
+                );
+            }
+            let val = PathBuf::from(&raw_args[i + 1]);
+            if val.as_os_str().is_empty() {
+                return emit_state_dir_arg_error(
+                    want_json,
+                    "'--state-dir <PATH>' requires a non-empty path",
+                );
+            }
+            root_state = Some(val);
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = tok_str.and_then(|s| s.strip_prefix("--state-dir=")) {
+            if rest.is_empty() {
+                return emit_state_dir_arg_error(
+                    want_json,
+                    "'--state-dir=<PATH>' requires a non-empty path",
+                );
+            }
+            root_state = Some(PathBuf::from(rest));
+            i += 1;
+            continue;
+        }
+        if tok_str == Some("--help-all") {
+            help_all = true;
+            i += 1;
+            continue;
+        }
+        if tok_str == Some("--json") && subcmd.is_none() {
+            root_json = true;
+            i += 1;
+            continue;
+        }
+        if let Some(s) = tok_str {
+            if !s.starts_with('-') {
+                subcmd = Some(s.to_string());
+                subcmd_raw_idx = i;
+                cleaned.push(raw_args[i].clone());
+                i += 1;
+                break;
+            }
+        }
+        cleaned.push(raw_args[i].clone());
+        i += 1;
+    }
+
+    let mut exec_opt_end: Option<usize> = None;
+    let is_exec = matches!(subcmd.as_deref(), Some("exec" | "run"));
+    while i < raw_args.len() {
+        let tok_str = raw_args[i].to_str();
+        if tok_str == Some("--") {
+            exec_opt_end = Some(cleaned.len());
+            cleaned.extend_from_slice(&raw_args[i..]);
+            break;
+        }
+        if tok_str == Some("--state-dir") {
+            if i + 1 >= raw_args.len() || raw_args[i + 1].to_str() == Some("--") {
+                return emit_state_dir_arg_error(
+                    want_json,
+                    "a value is required for '--state-dir <PATH>' but none was supplied",
+                );
+            }
+            let val = PathBuf::from(&raw_args[i + 1]);
+            if val.as_os_str().is_empty() {
+                return emit_state_dir_arg_error(
+                    want_json,
+                    "'--state-dir <PATH>' requires a non-empty path",
+                );
+            }
+            sub_state = Some(val);
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = tok_str.and_then(|s| s.strip_prefix("--state-dir=")) {
+            if rest.is_empty() {
+                return emit_state_dir_arg_error(
+                    want_json,
+                    "'--state-dir=<PATH>' requires a non-empty path",
+                );
+            }
+            sub_state = Some(PathBuf::from(rest));
+            i += 1;
+            continue;
+        }
+        if is_exec {
+            if matches!(tok_str, Some("--threshold-bytes" | "--threshold-lines")) {
+                cleaned.push(raw_args[i].clone());
+                if i + 1 < raw_args.len() {
+                    cleaned.push(raw_args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            if let Some(s) = tok_str {
+                if !s.starts_with('-') {
+                    // Reached the child command executable: stop scanning flags so child `--state-dir` is untouched!
+                    exec_opt_end = Some(cleaned.len());
+                    cleaned.extend_from_slice(&raw_args[i..]);
+                    break;
+                }
+            }
+        }
+        cleaned.push(raw_args[i].clone());
+        i += 1;
+    }
+
+    let opt_scan_limit = exec_opt_end.unwrap_or(cleaned.len());
+    let sub_already_has_json = cleaned
+        .iter()
+        .take(opt_scan_limit)
+        .skip(2)
+        .any(|a| matches!(a.to_str(), Some("--json" | "--json-meta")));
+
+    if root_json
+        && matches!(
+            subcmd.as_deref(),
+            Some("up" | "card" | "gain" | "exec" | "run" | "page" | "search" | "doctor")
+        )
+        && !sub_already_has_json
+    {
+        if is_exec {
+            cleaned.insert(2, OsString::from("--json"));
+        } else {
+            cleaned.push(OsString::from("--json"));
+        }
+    }
+
+    let eff_explicit_state = sub_state.or(root_state);
+    if let Some(ref sd) = eff_explicit_state {
+        let _ = STATE_DIR_OVERRIDE.set(sd.clone());
+    }
+
+    let tail_after_sub = if subcmd.is_some() && subcmd_raw_idx + 1 <= raw_args.len() {
+        &raw_args[subcmd_raw_idx + 1..]
+    } else {
+        &[]
+    };
+    let needs_python = help_all
+        || subcmd
+            .as_deref()
+            .is_some_and(|s| is_python_only_subcommand(s))
+        || (subcmd.as_deref() == Some("up") && up_has_python_control_flags(tail_after_sub))
+        || (subcmd.as_deref() == Some("doctor")
+            && doctor_has_python_control_flags(tail_after_sub));
+
+    if needs_python {
+        let label = if help_all {
+            "--help-all"
+        } else {
+            subcmd.as_deref().unwrap_or("command")
+        };
+        if let Some(py_cp) = discover_python_control_plane() {
+            return PreDispatchOutcome::ExitNow(
+                py_cp.delegate(&raw_args[1..], eff_explicit_state.as_deref()),
+            );
+        }
+        let msg = format!(
+            "subcommand '{label}' requires the VesperOS Python control plane (not installed in this Rust-only topology). Install the 'vesper-os' Python package or use native Rust commands (hook, exec, page, search, card, gain, up, top, doctor)."
+        );
+        if want_json {
+            println!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "error": msg,
+                    "error_type": "PythonControlPlaneUnavailable",
+                    "topology": "rust-only",
+                })
+            );
+        } else {
+            eprintln!("error: {msg}");
+        }
+        return PreDispatchOutcome::ExitNow(ExitCode::from(2));
+    }
+
+    PreDispatchOutcome::ProceedClap(cleaned)
 }
 
 fn try_fast_hook_dispatch() -> Option<ExitCode> {
@@ -370,7 +1338,15 @@ fn normalize_child_exit_code(status: std::process::ExitStatus) -> i32 {
     1
 }
 
-fn run_exec_command(mut argv: Vec<String>, force_fold: bool, allow_retry: bool) -> ExitCode {
+#[allow(clippy::too_many_arguments)]
+fn run_exec_command(
+    mut argv: Vec<String>,
+    force_fold: bool,
+    allow_retry: bool,
+    threshold_bytes: usize,
+    threshold_lines: usize,
+    emit_json: bool,
+) -> ExitCode {
     if argv.first().is_some_and(|s| s == "--") {
         argv.remove(0);
     }
@@ -382,25 +1358,31 @@ fn run_exec_command(mut argv: Vec<String>, force_fold: bool, allow_retry: bool) 
 
     let vesper_passthrough_env = env::var_os("VESPER_PASSTHROUGH").is_some_and(|v| v == "1");
     let is_shim_wrap = env::var_os("VESPER_SHIM_WRAP").is_some_and(|v| v == "1");
-    let stdout_isatty = effective_stdout_isatty();
+    let stdout_isatty = if emit_json {
+        false
+    } else {
+        effective_stdout_isatty()
+    };
 
-    // Pre-spawn unconditional passthrough checks (`VESPER_PASSTHROUGH=1`, `VESPER_SHIM_WRAP=1`, `head`/`tail`).
-    if vesper_passthrough_env {
-        return run_direct_child(&program, &rest_vec, Some("env_passthrough"));
-    }
-    if is_shim_wrap {
-        let has_agent_marker = AGENT_ENV_MARKERS
-            .iter()
-            .any(|k| env::var_os(k).is_some_and(|v| !v.to_string_lossy().trim().is_empty()));
-        if let Some(reason) = check_shim_wrap_passthrough(&argv, stdout_isatty, has_agent_marker) {
-            return run_direct_child(&program, &rest_vec, Some(reason.as_oracle_str()));
+    if !emit_json {
+        if vesper_passthrough_env {
+            return run_direct_child(&program, &rest_vec, Some("env_passthrough"));
         }
-    }
-    if stdout_isatty {
-        return run_direct_child(&program, &rest_vec, Some("interactive_tty"));
-    }
-    if has_machine_output_flag(&rest_vec) {
-        return run_direct_child(&program, &rest_vec, Some("machine_output_flag"));
+        if is_shim_wrap {
+            let has_agent_marker = AGENT_ENV_MARKERS
+                .iter()
+                .any(|k| env::var_os(k).is_some_and(|v| !v.to_string_lossy().trim().is_empty()));
+            if let Some(reason) = check_shim_wrap_passthrough(&argv, stdout_isatty, has_agent_marker)
+            {
+                return run_direct_child(&program, &rest_vec, Some(reason.as_oracle_str()));
+            }
+        }
+        if stdout_isatty {
+            return run_direct_child(&program, &rest_vec, Some("interactive_tty"));
+        }
+        if has_machine_output_flag(&rest_vec) {
+            return run_direct_child(&program, &rest_vec, Some("machine_output_flag"));
+        }
     }
     let already_sliced = is_already_sliced_command(&argv);
 
@@ -416,14 +1398,11 @@ fn run_exec_command(mut argv: Vec<String>, force_fold: bool, allow_retry: bool) 
         .join(" ");
     let ws_fp = compute_workspace_fingerprint(&cwd, Some(&state_root));
 
-    // Open `StateDb` only when `state_root` is safe (if symlink like `PG-016`, `StateDb::open`
-    // returns `Err(SymlinkRefused)` and we fall through gracefully without crashing!).
     let db_opt = StateDb::open(state_root.join("state.sqlite")).ok();
     let prev_retry = db_opt
         .as_ref()
         .and_then(|db| db.get_retry_entry(&cmd_hash).ok().flatten());
 
-    // 3rd-Identical-Failure Retry Circuit Breaker (`exit 125`, `PG-017..020`).
     if !allow_retry {
         if let Some(entry) = &prev_retry {
             if entry.consecutive_failures >= 2 && entry.last_ws_fingerprint == ws_fp {
@@ -449,16 +1428,33 @@ fn run_exec_command(mut argv: Vec<String>, force_fold: bool, allow_retry: bool) 
                         }
                     }
                 }
-                eprintln!(
+                let msg = format!(
                     "[VESPER RETRY BREAKER] [VESPER:RETRY_CIRCUIT_BREAKER] Blocked 3rd identical failing run with 0 workspace changes (last exit={}, page={}). Inspect the workspace or run vesper page {} before retrying.",
                     entry.last_exit_code, entry.last_page_id, entry.last_page_id
                 );
+                if emit_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": false,
+                            "exit_code": RETRY_BLOCK_EXIT_CODE,
+                            "folded": false,
+                            "retry_blocked": true,
+                            "passthrough_reason": Value::Null,
+                            "page_id": if entry.last_page_id == "none" { Value::Null } else { json!(entry.last_page_id) },
+                            "message": msg,
+                        }))
+                        .unwrap_or_else(|_| "{}".to_string())
+                    );
+                } else {
+                    eprintln!("{msg}");
+                }
                 return ExitCode::from(RETRY_BLOCK_EXIT_CODE);
             }
         }
     }
 
-    let output = match std::process::Command::new(&program).args(&rest_vec).output() {
+    let output = match Command::new(&program).args(&rest_vec).output() {
         Ok(o) => o,
         Err(err) => {
             let code = if err.kind() == io::ErrorKind::NotFound {
@@ -466,7 +1462,22 @@ fn run_exec_command(mut argv: Vec<String>, force_fold: bool, allow_retry: bool) 
             } else {
                 126
             };
-            eprintln!("error: failed to spawn {program}: {err}");
+            let msg = format!("error: failed to spawn {program}: {err}");
+            if emit_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": false,
+                        "exit_code": code,
+                        "folded": false,
+                        "retry_blocked": false,
+                        "error": msg,
+                    }))
+                    .unwrap_or_else(|_| "{}".to_string())
+                );
+            } else {
+                eprintln!("{msg}");
+            }
             return ExitCode::from(code);
         }
     };
@@ -490,6 +1501,8 @@ fn run_exec_command(mut argv: Vec<String>, force_fold: bool, allow_retry: bool) 
         raw_output: &combined,
     };
     let cfg = SkeletonConfig {
+        threshold_bytes,
+        threshold_lines,
         force_fold,
         ..SkeletonConfig::default()
     };
@@ -499,7 +1512,7 @@ fn run_exec_command(mut argv: Vec<String>, force_fold: bool, allow_retry: bool) 
             folded: false,
             passthrough_reason: Some(vesper_ctx::PassthroughReason::AlreadySliced),
             raw_bytes: combined.len(),
-            raw_lines: vesper_ctx::count_lines_bytes(&combined),
+            raw_lines: count_lines_bytes(&combined),
             rendered: String::new(),
             elided_gaps: Vec::new(),
         }
@@ -509,12 +1522,21 @@ fn run_exec_command(mut argv: Vec<String>, force_fold: bool, allow_retry: bool) 
 
     let ts_ms = now_epoch_ms();
     let mut stored_page_id: Option<String> = None;
+    let mut eff_folded = false;
+    let mut eff_reason: Option<String> = skel
+        .passthrough_reason
+        .as_ref()
+        .map(|r| r.as_oracle_str().to_string());
+    let mut returned_bytes = combined.len();
 
     if skel.folded {
         if let Ok(store) = pager_store() {
             if store.put(&combined).is_ok() {
                 stored_page_id = Some(page_id.clone());
+                eff_folded = true;
+                eff_reason = None;
                 let folded_bytes = skel.rendered.len() + 1;
+                returned_bytes = folded_bytes;
                 persist_folded_page_and_events(
                     &state_root,
                     db_opt.as_ref(),
@@ -527,19 +1549,49 @@ fn run_exec_command(mut argv: Vec<String>, force_fold: bool, allow_retry: bool) 
                     ts_ms,
                     prev_retry.as_ref(),
                 );
-                println!("{}", skel.rendered);
+                if !emit_json {
+                    println!("{}", skel.rendered);
+                }
             } else {
-                write_raw_stdio(&out_bytes, &err_bytes, Some("storage_fallback"));
+                eff_reason = Some("storage_fallback".to_string());
+                if !emit_json {
+                    write_raw_stdio(&out_bytes, &err_bytes, Some("storage_fallback"));
+                }
             }
         } else {
-            write_raw_stdio(&out_bytes, &err_bytes, Some("storage_fallback"));
+            eff_reason = Some("storage_fallback".to_string());
+            if !emit_json {
+                write_raw_stdio(&out_bytes, &err_bytes, Some("storage_fallback"));
+            }
         }
+    } else if !emit_json {
+        write_raw_stdio(&out_bytes, &err_bytes, eff_reason.as_deref());
     } else {
-        let reason_str = skel.passthrough_reason.as_ref().map(|r| r.as_oracle_str());
-        write_raw_stdio(&out_bytes, &err_bytes, reason_str);
+        maybe_record_passthrough_trace(eff_reason.as_deref());
     }
 
-    // Post-execution Retry Circuit Breaker state transition (`PG-017..020`).
+    if emit_json {
+        let jdoc = json!({
+            "ok": exit_code == 0,
+            "exit_code": exit_code,
+            "folded": eff_folded,
+            "retry_blocked": false,
+            "passthrough_reason": eff_reason,
+            "page_id": stored_page_id,
+            "sha256": if eff_folded { json!(page_id) } else { Value::Null },
+            "raw_bytes": combined.len(),
+            "raw_lines": skel.raw_lines,
+            "returned_bytes": returned_bytes,
+            "folded_text": if eff_folded { json!(format!("{}\n", skel.rendered)) } else { Value::Null },
+            "stdout_bytes_len": out_bytes.len(),
+            "stderr_bytes_len": err_bytes.len(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&jdoc).unwrap_or_else(|_| "{}".to_string())
+        );
+    }
+
     if let Some(db) = &db_opt {
         if exit_code == 0 || skel.passthrough_reason == Some(PassthroughReason::BinaryNul) {
             let _ = db.clear_retry_entry(&cmd_hash);
@@ -653,14 +1705,14 @@ fn write_raw_stdio(out_bytes: &[u8], err_bytes: &[u8], reason: Option<&str>) {
 fn maybe_record_passthrough_trace(reason: Option<&str>) {
     if let (Some(r), Ok(trace_p)) = (reason, env::var("VESPER_EXEC_TRACE_FILE")) {
         if !trace_p.trim().is_empty() {
-            let _ = std::fs::write(trace_p.trim(), format!("{r}\n"));
+            let _ = fs::write(trace_p.trim(), format!("{r}\n"));
         }
     }
 }
 
 fn run_direct_child(program: &str, rest: &[String], reason: Option<&str>) -> ExitCode {
     maybe_record_passthrough_trace(reason);
-    match std::process::Command::new(program).args(rest).status() {
+    match Command::new(program).args(rest).status() {
         Ok(st) => ExitCode::from((normalize_child_exit_code(st).clamp(0, 255)) as u8),
         Err(err) => {
             let code = if err.kind() == io::ErrorKind::NotFound {
@@ -674,12 +1726,430 @@ fn run_direct_child(program: &str, rest: &[String], reason: Option<&str>) -> Exi
     }
 }
 
+fn probe_json_hook_mentions_vesper(path: &Path) -> (bool, bool, bool) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return (false, false, false);
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 262_144 {
+        return (false, false, true);
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return (false, false, true);
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return (false, false, true);
+    };
+    let Some(obj) = doc.as_object() else {
+        return (false, false, true);
+    };
+    if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return (false, false, false);
+    }
+    let Some(hooks_obj) = obj.get("hooks").and_then(Value::as_object) else {
+        return (false, false, false);
+    };
+    let mut outbound_slices: Vec<&Value> = Vec::new();
+    for k in ["PreToolUse", "preToolUse", "pre_tool_use", "beforeShellExecution"] {
+        if let Some(v) = hooks_obj.get(k) {
+            outbound_slices.push(v);
+        }
+    }
+    if outbound_slices.is_empty() {
+        return (false, false, false);
+    }
+    let ser = serde_json::to_string(&outbound_slices).unwrap_or_default();
+    let has_py = ser.contains("redline_guard.py");
+    let has_rs = ser.contains("vesper hook") || ser.contains("vesper-rust hook");
+    (has_py || has_rs, has_py, false)
+}
+
+fn plugin_dir_has_active_manifest(plugin_dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(plugin_dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(plugin_dir) else {
+        return false;
+    };
+    let mut has_entry = false;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(em) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if em.file_type().is_symlink() || !em.is_file() {
+            continue;
+        };
+        let fname = entry.file_name();
+        let s = fname.to_string_lossy();
+        if s.ends_with(".json") || s.ends_with(".py") || s.ends_with(".toml") {
+            has_entry = true;
+            if matches!(s.as_ref(), "plugin.json" | "manifest.json" | "hooks.json") && em.len() <= 131_072 {
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+                        if doc.get("enabled").and_then(Value::as_bool) == Some(false) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    has_entry
+}
+
+fn scan_host_hook_candidates(paths: &[PathBuf]) -> (bool, bool, bool, Vec<String>) {
+    let mut active = false;
+    let mut py_hook = false;
+    let mut unreadable = false;
+    let mut found = Vec::new();
+    for p in paths {
+        let (hit, has_py, bad) = probe_json_hook_mentions_vesper(p);
+        if bad {
+            unreadable = true;
+        } else if hit {
+            active = true;
+            if has_py {
+                py_hook = true;
+            }
+            found.push(scrub_personal_path(&p.display().to_string()));
+        }
+    }
+    (active, py_hook, unreadable, found)
+}
+
+fn probe_rust_doctor_takeover_scope(cwd: &Path) -> Value {
+    let home = env::var_os("VESPER_DOCTOR_PROBE_HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("VESPER_UP_HOOK_PROBE_HOME").filter(|v| !v.is_empty()))
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from);
+
+    let mut fold_heavy = false;
+    let pol_p = cwd.join(".vesper").join("protected_paths.json");
+    if fs::symlink_metadata(&pol_p).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= 131_072) {
+        if let Ok(raw) = fs::read_to_string(&pol_p) {
+            if let Ok(pdoc) = serde_json::from_str::<Value>(&raw) {
+                if pdoc.get("fold_heavy_commands").and_then(Value::as_bool) == Some(true) {
+                    fold_heavy = true;
+                }
+            }
+        }
+    }
+
+    let mut cc_paths = vec![
+        cwd.join(".claude").join("settings.json"),
+        cwd.join(".claude").join("settings.local.json"),
+    ];
+    let mut cu_paths = vec![cwd.join(".cursor").join("hooks.json")];
+    let mut cx_paths = vec![cwd.join(".codex").join("hooks.json")];
+    let mut ag_paths = vec![cwd.join(".antigravity").join("hooks.json")];
+    if let Some(ref h) = home {
+        cc_paths.push(h.join(".claude").join("settings.json"));
+        cc_paths.push(h.join(".claude").join("settings.local.json"));
+        cu_paths.push(h.join(".cursor").join("hooks.json"));
+        cx_paths.push(h.join(".codex").join("hooks.json"));
+        ag_paths.push(h.join(".gemini").join("antigravity").join("hooks.json"));
+        ag_paths.push(h.join(".gemini").join("hooks.json"));
+    }
+
+    let (cc_act, cc_py, cc_bad, cc_cfg) = scan_host_hook_candidates(&cc_paths);
+    let cc_out = if cc_act {
+        "active"
+    } else if cc_bad {
+        "unknown"
+    } else {
+        "not_installed"
+    };
+    let (cc_in, cc_note) = if cc_bad && !cc_act {
+        ("unknown", "Claude Code settings file unreadable or malformed; takeover scope unknown.")
+    } else if cc_py && fold_heavy {
+        ("active", "Python PreToolUse heavy-command rewrite to vesper exec enabled; non-allowlisted tools fold via explicit vesper exec.")
+    } else {
+        ("explicit_exec_only", "Inbound output folding runs only when commands are explicitly invoked through 'vesper exec -- <cmd>'.")
+    };
+
+    let (cu_act, _cu_py, cu_bad, cu_cfg) = scan_host_hook_candidates(&cu_paths);
+    let cu_out = if cu_act {
+        "active"
+    } else if cu_bad {
+        "unknown"
+    } else {
+        "not_installed"
+    };
+
+    let (cx_act, _cx_py, cx_bad, cx_cfg) = scan_host_hook_candidates(&cx_paths);
+    let codex_dir_exists = cwd.join(".codex").is_dir()
+        || home.as_ref().is_some_and(|h| h.join(".codex").is_dir());
+    let (cx_out, cx_note) = if cx_act {
+        ("active", "Outbound hook config detected; Codex internal tool-return replacement cannot be proven locally.")
+    } else if cx_bad || codex_dir_exists {
+        ("unknown", "Codex directory present or unreadable, and Codex exposes no standard verifiable PreToolUse/inbound replacement manifest.")
+    } else {
+        ("not_installed", "No Codex installation or hook config detected; inbound replacement unproven.")
+    };
+
+    let (mut ag_act, _ag_py, ag_bad, mut ag_cfg) = scan_host_hook_candidates(&ag_paths);
+    if let Some(ref h) = home {
+        let plugin_dir = h
+            .join(".gemini")
+            .join("config")
+            .join("plugins")
+            .join("vesper-redline-guard");
+        if plugin_dir_has_active_manifest(&plugin_dir) {
+            ag_act = true;
+            ag_cfg.push(scrub_personal_path(&plugin_dir.display().to_string()));
+        }
+    }
+    let ag_out = if ag_act {
+        "active"
+    } else if ag_bad {
+        "unknown"
+    } else {
+        "not_installed"
+    };
+
+    json!({
+        "claude_code": {
+            "outbound_guard": cc_out,
+            "inbound_folding": cc_in,
+            "detected_configs": cc_cfg,
+            "note": cc_note,
+        },
+        "cursor": {
+            "outbound_guard": cu_out,
+            "inbound_folding": "unknown",
+            "detected_configs": cu_cfg,
+            "note": "Cursor internal tool-return replacement cannot be proven from local config; use explicit 'vesper exec -- <cmd>'.",
+        },
+        "codex": {
+            "outbound_guard": cx_out,
+            "inbound_folding": "unknown",
+            "detected_configs": cx_cfg,
+            "note": cx_note,
+        },
+        "antigravity": {
+            "outbound_guard": ag_out,
+            "inbound_folding": "unknown",
+            "detected_configs": ag_cfg,
+            "note": "Antigravity internal tool-return replacement cannot be proven from local config; use explicit 'vesper exec -- <cmd>'.",
+        },
+    })
+}
+
+fn run_rust_doctor(as_json: bool) -> ExitCode {
+    let fts5_ok = StateDb::open_in_memory()
+        .and_then(|db| {
+            db.index_chunk("doc-1", "self", "offline porter and trigram fts5 probe")?;
+            let p = db.search_porter("probing", 1)?;
+            let t = db.search_trigram("trigram", 1)?;
+            let r = db.search_rrf("probing trigram", Some("self"), 1)?;
+            Ok(p.len() == 1 && t.len() == 1 && r.len() == 1)
+        })
+        .unwrap_or(false);
+
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let state_root = resolve_state_root();
+    let resolved_sd = if state_root.is_absolute() {
+        state_root.display().to_string()
+    } else {
+        cwd.join(&state_root).display().to_string()
+    };
+    let scrubbed_sd = scrub_personal_path(&resolved_sd);
+    let self_bin = env::current_exe()
+        .ok()
+        .map(|p| scrub_personal_path(&p.display().to_string()));
+
+    let py_cp = discover_python_control_plane();
+    let py_ver = py_cp.as_ref().and_then(PythonControlPlane::probe_version);
+    let py_avail = py_cp.is_some() && py_ver.is_some();
+    let py_status = if py_avail {
+        "available"
+    } else if py_cp.is_some() {
+        "degraded"
+    } else {
+        "not_found"
+    };
+    let topo = if py_avail { "dual" } else { "rust-only" };
+    let ver_skew = py_ver.as_deref().is_some_and(|pv| pv != VERSION);
+    let skew_detail = if ver_skew {
+        Some(format!(
+            "Version skew detected: rust={VERSION} vs python={}",
+            py_ver.as_deref().unwrap_or("unknown")
+        ))
+    } else {
+        None
+    };
+
+    let mut redlines_status = "default_builtin";
+    let mut redlines_ok = true;
+    let red_p = cwd.join(".vesper").join("redlines.json");
+    if let Ok(rmeta) = fs::symlink_metadata(&red_p) {
+        if rmeta.file_type().is_symlink() || !rmeta.is_file() {
+            redlines_status = "invalid";
+            redlines_ok = false;
+        } else {
+            match fs::read_to_string(&red_p)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            {
+                Some(Value::Object(map))
+                    if map
+                        .get("redlines")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty()) =>
+                {
+                    redlines_status = "valid";
+                }
+                _ => {
+                    redlines_status = "invalid";
+                    redlines_ok = false;
+                }
+            }
+        }
+    }
+
+    let mut g8_enforced = 0usize;
+    let ledger_p = cwd.join(".vesper").join("rule_ledger.json");
+    if fs::symlink_metadata(&ledger_p).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+        if let Ok(raw) = fs::read_to_string(&ledger_p) {
+            if let Ok(ldoc) = serde_json::from_str::<Value>(&raw) {
+                if let Some(arr) = ldoc.get("rules").and_then(Value::as_array) {
+                    g8_enforced = arr
+                        .iter()
+                        .filter(|r| {
+                            r.get("status").and_then(Value::as_str) == Some("verified")
+                                || r.get("state").and_then(Value::as_str) == Some("enforced")
+                        })
+                        .count();
+                }
+            }
+        }
+    }
+    let builtin_locks = 38usize;
+    let active_locks = builtin_locks + g8_enforced;
+    let takeover = probe_rust_doctor_takeover_scope(&cwd);
+
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(ref sm) = skew_detail {
+        warnings.push(format!("WARN: {sm}"));
+    }
+    if py_status == "degraded" {
+        warnings.push("WARN: Python control-plane binary discovered but failed --version probe.".to_string());
+    }
+    if !redlines_ok {
+        warnings.push("WARN: .vesper/redlines.json is malformed.".to_string());
+    }
+
+    let overall_ok = fts5_ok && redlines_ok;
+    let doc = json!({
+        "ok": overall_ok,
+        "version": VERSION,
+        "version_detail": {
+            "cli_version": VERSION,
+            "rust_version": VERSION,
+            "python_version": py_ver,
+            "version_skew": ver_skew,
+            "skew_detail": skew_detail,
+        },
+        "engine": {
+            "entrypoint": "rust",
+            "topology": topo,
+            "degraded_fallback": false,
+            "version_skew": ver_skew,
+            "rust_engine": {
+                "available": true,
+                "status": "available",
+                "version": VERSION,
+                "binary": self_bin,
+                "detail": Value::Null,
+            },
+            "python_engine": {
+                "available": py_avail,
+                "status": py_status,
+                "version": py_ver,
+                "binary": py_cp.as_ref().map(PythonControlPlane::display_path),
+                "detail": Value::Null,
+            },
+        },
+        "policy": {
+            "constitution_loaded": true,
+            "constitution_status": "compiled_builtin",
+            "redlines_status": redlines_status,
+            "builtin_locks_count": builtin_locks,
+            "g8_enforced_locks_count": g8_enforced,
+            "active_locks_count": active_locks,
+            "resolved_state_dir": scrubbed_sd,
+        },
+        "takeover_scope": takeover,
+        "warnings": warnings,
+        "fts5_porter_and_trigram": fts5_ok,
+        "zero_network_binary": true,
+    });
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!(
+            "VesperOS Rust Doctor v{VERSION}: {}",
+            if overall_ok { "ALL GREEN" } else { "FAILED" }
+        );
+        println!(
+            "  Engine     : entrypoint=rust topology={topo} rust=available({VERSION}) python={py_status}({}) skew={}",
+            py_ver.as_deref().unwrap_or("n/a"),
+            if ver_skew { "YES" } else { "no" }
+        );
+        println!(
+            "  Policy     : constitution=compiled_builtin redlines={redlines_status} active_locks={active_locks} state_dir={}",
+            doc["policy"]["resolved_state_dir"].as_str().unwrap_or(".vesper")
+        );
+        let mut tk_parts = Vec::new();
+        for host in ["claude_code", "cursor", "codex", "antigravity"] {
+            let og = doc["takeover_scope"][host]["outbound_guard"]
+                .as_str()
+                .unwrap_or("unknown");
+            let inf = doc["takeover_scope"][host]["inbound_folding"]
+                .as_str()
+                .unwrap_or("unknown");
+            tk_parts.push(format!("{host}: guard={og}, folding={inf}"));
+        }
+        println!("  Takeover   : {}", tk_parts.join(" | "));
+        println!(
+            "  Self-Checks: sqlite_fts5={} zero_network_binary=PASS",
+            if fts5_ok { "PASS" } else { "FAIL" }
+        );
+        for w in &warnings {
+            println!("  {w}");
+        }
+    }
+
+    if overall_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 fn main() -> ExitCode {
     if let Some(code) = try_fast_hook_dispatch() {
         return code;
     }
 
-    let cli = Cli::parse();
+    let raw_args: Vec<OsString> = env::args_os().collect();
+    let cleaned_args = match preprocess_and_maybe_delegate(raw_args) {
+        PreDispatchOutcome::ProceedClap(args) => args,
+        PreDispatchOutcome::ExitNow(code) => return code,
+    };
+
+    let cli = Cli::parse_from(cleaned_args);
+    if let Some(sd) = cli.state_dir {
+        let _ = STATE_DIR_OVERRIDE.set(sd);
+    }
 
     match cli.command {
         None => {
@@ -726,7 +2196,10 @@ fn main() -> ExitCode {
             let card = load_card_report(&resolve_state_root(), VERSION);
             if let Some(svg_path) = &svg {
                 if let Err(err) = write_card_svg_0600(&card, svg_path) {
-                    eprintln!("error: failed to write SVG card {}: {err}", svg_path.display());
+                    eprintln!(
+                        "error: failed to write SVG card {}: {err}",
+                        svg_path.display()
+                    );
                     return ExitCode::from(1);
                 }
             }
@@ -772,21 +2245,63 @@ fn main() -> ExitCode {
         Some(Commands::Exec {
             force_fold,
             allow_retry,
+            threshold_bytes,
+            threshold_lines,
+            json,
+            json_meta,
             argv,
-        }) => run_exec_command(argv, force_fold, allow_retry),
+        }) => run_exec_command(
+            argv,
+            force_fold,
+            allow_retry,
+            threshold_bytes,
+            threshold_lines,
+            json || json_meta,
+        ),
         Some(Commands::Page {
             page_id,
             lines,
             grep,
             raw,
             verify,
-        }) => match page_output(&page_id, lines.as_deref(), grep.as_deref(), raw, verify) {
-            Ok(bytes) => match io::stdout().write_all(&bytes) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(_) => ExitCode::from(1),
-            },
+            max_bytes,
+            json: as_json,
+        }) => match page_output(
+            &page_id,
+            lines.as_deref(),
+            grep.as_deref(),
+            raw,
+            verify,
+            max_bytes,
+        ) {
+            Ok(rendered) => {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rendered.json_payload)
+                            .unwrap_or_else(|_| "{}".to_string())
+                    );
+                    ExitCode::SUCCESS
+                } else {
+                    match io::stdout().write_all(&rendered.stdout_bytes) {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(_) => ExitCode::from(1),
+                    }
+                }
+            }
             Err(err) => {
-                eprintln!("error: {err}");
+                if as_json {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": false,
+                            "error": err,
+                            "error_type": "PageError",
+                        })
+                    );
+                } else {
+                    eprintln!("error: {err}");
+                }
                 ExitCode::from(1)
             }
         },
@@ -808,38 +2323,6 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Some(Commands::Doctor { json: as_json }) => {
-            let fts5_ok = StateDb::open_in_memory()
-                .and_then(|db| {
-                    db.index_chunk("doc-1", "self", "offline porter and trigram fts5 probe")?;
-                    let p = db.search_porter("probing", 1)?;
-                    let t = db.search_trigram("trigram", 1)?;
-                    let r = db.search_rrf("probing trigram", Some("self"), 1)?;
-                    Ok(p.len() == 1 && t.len() == 1 && r.len() == 1)
-                })
-                .unwrap_or(false);
-            let doc = json!({
-                "ok": fts5_ok,
-                "version": VERSION,
-                "fts5_porter_and_trigram": fts5_ok,
-                "zero_network_binary": true,
-            });
-            if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
-                );
-            } else {
-                println!(
-                    "VesperOS Rust Doctor v{VERSION}: {}",
-                    if fts5_ok { "ALL GREEN" } else { "FAILED" }
-                );
-            }
-            if fts5_ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            }
-        }
+        Some(Commands::Doctor { json: as_json }) => run_rust_doctor(as_json),
     }
 }

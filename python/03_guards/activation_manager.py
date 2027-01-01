@@ -23,6 +23,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
@@ -486,6 +487,277 @@ def detect_native_hooks(
                 }
             )
     return detected
+
+
+def _scrub_personal_path(raw: str) -> str:
+    out = str(raw)
+    for prefix, rep in (("/Users/", "/Users/<user>"), ("/Volumes/", "/Volumes/<vol>"), ("/home/", "/home/<user>")):
+        out = re.sub(re.escape(prefix) + r"[^/\'\":;,)]+", rep, out)
+    return out
+
+
+def render_hybrid_cli_router(rust_bin: Union[str, Path], py_bin: Union[str, Path]) -> str:
+    """Render canonical POSIX /bin/sh dual-install CLI launcher without --state-dir backend flipping."""
+    r_q = shlex.quote(str(rust_bin))
+    p_q = shlex.quote(str(py_bin))
+    return "\n".join(
+        [
+            "#!/bin/sh",
+            f"# VesperOS v{VESPER_VERSION} canonical hybrid CLI dispatcher",
+            "# Preserves identical routing across root/subcommand --state-dir and falls back cleanly on broken Rust binary.",
+            "set -eu",
+            f"DEFAULT_RUST_BIN={r_q}",
+            'RUST_BIN="${VESPER_RUST_BIN:-$DEFAULT_RUST_BIN}"',
+            f"PY_BIN={p_q}",
+            'export VESPER_PREBUILT_RUST_BIN="$RUST_BIN"',
+            'export VESPER_RUST_BIN="$RUST_BIN"',
+            "export PYTHONDONTWRITEBYTECODE=1",
+            'if [ -z "${VESPER_STATE_DIR:-}" ] && [ -n "${VESPER_HOME:-}" ]; then',
+            '  export VESPER_STATE_DIR="$VESPER_HOME"',
+            "fi",
+            'if [ "$#" -eq 0 ]; then',
+            '  exec "$PY_BIN"',
+            "fi",
+            "# Locate first subcommand verb while skipping leading root flags (--state-dir, --json)",
+            'subcmd=""',
+            "skip_next=0",
+            'for tok in "$@"; do',
+            '  if [ "$skip_next" -eq 1 ]; then',
+            "    skip_next=0",
+            "    continue",
+            "  fi",
+            '  case "$tok" in',
+            "    --)",
+            "      break",
+            "      ;;",
+            "    --state-dir)",
+            "      skip_next=1",
+            "      ;;",
+            "    --state-dir=*|--json)",
+            "      ;;",
+            "    -V|--version|-h|--help|--help-all)",
+            '      subcmd="$tok"',
+            "      break",
+            "      ;;",
+            "    -*)",
+            "      ;;",
+            "    *)",
+            '      subcmd="$tok"',
+            "      break",
+            "      ;;",
+            "  esac",
+            "done",
+            "rust_ok=0",
+            'if [ -x "$RUST_BIN" ] && "$RUST_BIN" --version >/dev/null 2>&1; then',
+            "  rust_ok=1",
+            'elif [ "${VESPER_STRICT_RUST:-0}" = "1" ]; then',
+            '  echo "error: [VESPER ENGINE ERROR] Strict Rust engine requested (VESPER_STRICT_RUST=1) but $RUST_BIN is missing or unusable." >&2',
+            "  exit 1",
+            "fi",
+            'case "$subcmd" in',
+            "  -V|--version|hook|top|rewind|card|gain|search|exec|run|page)",
+            '    if [ "$rust_ok" -eq 1 ]; then',
+            '      exec "$RUST_BIN" "$@"',
+            "    fi",
+            '    exec "$PY_BIN" "$@"',
+            "    ;;",
+            "  up)",
+            '    for arg in "$@"; do',
+            '      case "$arg" in',
+            "        --activate|--workspace|--workspace=*|--preset|--preset=*|--policy|--policy=*|--mode|--mode=*|--bin-dir|--bin-dir=*|--state-file|--state-file=*|--profile|--profile=*|--no-profile|--force)",
+            '          exec "$PY_BIN" "$@"',
+            "          ;;",
+            "      esac",
+            "    done",
+            '    if [ "$rust_ok" -eq 1 ]; then',
+            '      exec "$RUST_BIN" "$@"',
+            "    fi",
+            '    exec "$PY_BIN" "$@"',
+            "    ;;",
+            "  *)",
+            '    exec "$PY_BIN" "$@"',
+            "    ;;",
+            "esac",
+            "",
+        ]
+    )
+
+
+def _probe_json_hook_mentions_vesper(path: Path) -> Tuple[bool, bool, bool]:
+    """Read-only structural check for outbound Vesper PreToolUse hook registration.
+
+    Never falls back to full document (preventing false positives on `permissions` or `env`).
+    Returns `(has_outbound_hook, has_python_guard_hook, unreadable_or_corrupt)`.
+    """
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False, False, False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 262144:
+        return False, False, True
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, False, True
+    if not isinstance(doc, dict):
+        return False, False, True
+    if doc.get("enabled") is False:
+        return False, False, False
+    hooks_obj = doc.get("hooks")
+    if not isinstance(hooks_obj, dict):
+        return False, False, False
+    outbound_slices = [
+        hooks_obj[k]
+        for k in ("PreToolUse", "preToolUse", "pre_tool_use", "beforeShellExecution")
+        if k in hooks_obj
+    ]
+    if not outbound_slices:
+        return False, False, False
+    serialized = json.dumps(outbound_slices, ensure_ascii=True)
+    has_py = "redline_guard.py" in serialized
+    has_rs = "vesper hook" in serialized or "vesper-rust hook" in serialized
+    return (has_py or has_rs), has_py, False
+
+
+def _plugin_dir_has_active_manifest(plugin_dir: Path) -> bool:
+    try:
+        if plugin_dir.is_symlink() or not plugin_dir.is_dir():
+            return False
+        has_entry = False
+        for entry in os.scandir(plugin_dir):
+            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                continue
+            if entry.name.endswith((".json", ".py", ".toml")):
+                has_entry = True
+                if entry.name in ("plugin.json", "manifest.json", "hooks.json") and entry.stat(follow_symlinks=False).st_size <= 131072:
+                    doc = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+                    if isinstance(doc, dict) and doc.get("enabled") is False:
+                        return False
+        return has_entry
+    except (OSError, ValueError):
+        return False
+
+
+def probe_host_takeover_scope(
+    *,
+    cwd: Optional[Union[str, Path]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Empirically probe per-host outbound_guard & inbound_folding coverage without overclaiming."""
+    eff_env = os.environ if env is None else env
+    probe_home_raw = (
+        eff_env.get("VESPER_DOCTOR_PROBE_HOME", "").strip()
+        or eff_env.get("VESPER_UP_HOOK_PROBE_HOME", "").strip()
+    )
+    home = Path(probe_home_raw).expanduser() if probe_home_raw else _home_dir(eff_env)
+    ws = Path(cwd).expanduser() if cwd is not None else Path.cwd()
+
+    fold_heavy = False
+    pol_p = ws / ".vesper" / "protected_paths.json"
+    try:
+        if pol_p.is_file() and not pol_p.is_symlink() and pol_p.stat().st_size <= 131072:
+            pdoc = json.loads(pol_p.read_text(encoding="utf-8"))
+            if isinstance(pdoc, dict) and pdoc.get("fold_heavy_commands") is True:
+                fold_heavy = True
+    except (OSError, ValueError):
+        pass
+
+    def _scan_candidates(paths: Sequence[Path]) -> Tuple[bool, bool, bool, List[str]]:
+        active = False
+        py_hook = False
+        unreadable = False
+        found: List[str] = []
+        seen: set[str] = set()
+        for p in paths:
+            key = str(p)
+            if key in seen:
+                continue
+            seen.add(key)
+            hit, has_py, bad = _probe_json_hook_mentions_vesper(p)
+            if bad:
+                unreadable = True
+            elif hit:
+                active = True
+                if has_py:
+                    py_hook = True
+                found.append(_scrub_personal_path(str(p)))
+        return active, py_hook, unreadable, found
+
+    cc_act, cc_py, cc_bad, cc_cfg = _scan_candidates([
+        ws / ".claude" / "settings.json",
+        ws / ".claude" / "settings.local.json",
+        home / ".claude" / "settings.json",
+        home / ".claude" / "settings.local.json",
+    ])
+    cc_out = "active" if cc_act else ("unknown" if cc_bad else "not_installed")
+    if cc_bad and not cc_act:
+        cc_in = "unknown"
+        cc_note = "Claude Code settings file unreadable or malformed; takeover scope unknown."
+    elif cc_py and fold_heavy:
+        cc_in = "active"
+        cc_note = "Python PreToolUse heavy-command rewrite to vesper exec enabled; non-allowlisted tools fold via explicit vesper exec."
+    else:
+        cc_in = "explicit_exec_only"
+        cc_note = "Inbound output folding runs only when commands are explicitly invoked through 'vesper exec -- <cmd>'."
+
+    cu_act, _cu_py, cu_bad, cu_cfg = _scan_candidates([
+        ws / ".cursor" / "hooks.json",
+        home / ".cursor" / "hooks.json",
+    ])
+    cu_out = "active" if cu_act else ("unknown" if cu_bad else "not_installed")
+
+    cx_act, _cx_py, cx_bad, cx_cfg = _scan_candidates([
+        ws / ".codex" / "hooks.json",
+        home / ".codex" / "hooks.json",
+    ])
+    codex_dir_exists = (home / ".codex").is_dir() or (ws / ".codex").is_dir()
+    if cx_act:
+        cx_out = "active"
+        cx_note = "Outbound hook config detected; Codex internal tool-return replacement cannot be proven locally."
+    elif cx_bad or codex_dir_exists:
+        cx_out = "unknown"
+        cx_note = "Codex directory present or unreadable, and Codex exposes no standard verifiable PreToolUse/inbound replacement manifest."
+    else:
+        cx_out = "not_installed"
+        cx_note = "No Codex installation or hook config detected; inbound replacement unproven."
+
+    ag_act, _ag_py, ag_bad, ag_cfg = _scan_candidates([
+        ws / ".antigravity" / "hooks.json",
+        home / ".gemini" / "antigravity" / "hooks.json",
+        home / ".gemini" / "hooks.json",
+    ])
+    ag_plugin_dir = home / ".gemini" / "config" / "plugins" / "vesper-redline-guard"
+    if _plugin_dir_has_active_manifest(ag_plugin_dir):
+        ag_act = True
+        ag_cfg.append(_scrub_personal_path(str(ag_plugin_dir)))
+    ag_out = "active" if ag_act else ("unknown" if ag_bad else "not_installed")
+
+    return {
+        "claude_code": {
+            "outbound_guard": cc_out,
+            "inbound_folding": cc_in,
+            "detected_configs": cc_cfg,
+            "note": cc_note,
+        },
+        "cursor": {
+            "outbound_guard": cu_out,
+            "inbound_folding": "unknown",
+            "detected_configs": cu_cfg,
+            "note": "Cursor internal tool-return replacement cannot be proven from local config; use explicit 'vesper exec -- <cmd>'.",
+        },
+        "codex": {
+            "outbound_guard": cx_out,
+            "inbound_folding": "unknown",
+            "detected_configs": cx_cfg,
+            "note": cx_note,
+        },
+        "antigravity": {
+            "outbound_guard": ag_out,
+            "inbound_folding": "unknown",
+            "detected_configs": ag_cfg,
+            "note": "Antigravity internal tool-return replacement cannot be proven from local config; use explicit 'vesper exec -- <cmd>'.",
+        },
+    }
 
 
 def _atomic_write_bytes(dest_path: Path, data: bytes, *, mode: int = 0o600) -> None:

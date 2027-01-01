@@ -262,6 +262,57 @@ impl StateDb {
         Ok(count > 0)
     }
 
+    /// Verifies SQLite quick-check health and returns `(blob_sha256, readback_count)` if `page_id` is recorded.
+    pub fn verify_page_digest_readonly(
+        &self,
+        page_id: &str,
+        strict_quick_check: bool,
+    ) -> Result<Option<(String, i64)>, CoreError> {
+        let page_cnt: i64 = self
+            .conn
+            .query_row("PRAGMA page_count;", [], |r| r.get(0))?;
+        if page_cnt <= 0 {
+            return Err(CoreError::IntegrityMismatch {
+                expected: "non-empty sqlite database".to_string(),
+                actual: "0 sqlite pages".to_string(),
+            });
+        }
+        if strict_quick_check {
+            let qc: String = self
+                .conn
+                .query_row("PRAGMA quick_check(1);", [], |r| r.get(0))?;
+            if !qc.eq_ignore_ascii_case("ok") {
+                return Err(CoreError::IntegrityMismatch {
+                    expected: "sqlite quick_check=ok".to_string(),
+                    actual: qc,
+                });
+            }
+        }
+        let has_tbl: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pages'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_tbl == 0 {
+            if strict_quick_check {
+                return Err(CoreError::IntegrityMismatch {
+                    expected: "sqlite pages table present".to_string(),
+                    actual: "missing pages table".to_string(),
+                });
+            }
+            return Ok(None);
+        }
+        let row = self
+            .conn
+            .query_row(
+                "SELECT blob_sha256, readback_count FROM pages WHERE page_id = ?1",
+                params![page_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     /// Atomically persists a folded `exit 0` or `exit != 0` page, its line-addressed dual-FTS5 chunks,
     /// and its cache-aware `NetSavedBreakdown` ledger row.
     pub fn record_folded_page(

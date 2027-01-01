@@ -63,28 +63,44 @@ def ensure_secure_dir(path: Union[str, Path], mode: int = 0o700) -> Path:
     return p
 
 
+def _walk_refusing_symlinks(raw: Path, base: Path) -> Path:
+    parts = raw.parts
+    if raw.is_absolute():
+        acc = Path(parts[0])
+        tail = parts[1:]
+    else:
+        acc = base
+        tail = parts
+    last_i = len(tail) - 1
+    for idx, seg in enumerate(tail):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if os.path.islink(acc):
+                raise ValueError(f"Refusing symlink state directory: {acc}")
+            acc = acc.parent
+            continue
+        acc = acc / seg
+        if os.path.islink(acc):
+            if sys.platform == "darwin" and idx < last_i and str(acc) in ("/tmp", "/var"):
+                continue
+            raise ValueError(f"Refusing symlink state directory: {acc}")
+    return acc.resolve()
+
+
 def resolve_state_dir(
     state_dir: Optional[Union[str, Path]] = None,
     *,
     cwd: Optional[Union[str, Path]] = None,
 ) -> Path:
-    """Resolve state dir: explicit > $VESPER_STATE_DIR > <cwd>/.vesper (refuses symlink leaf)."""
+    """Resolve state dir: explicit > $VESPER_STATE_DIR > <cwd>/.vesper (refuses symlink components)."""
+    base = Path(cwd).expanduser().resolve() if cwd is not None else Path.cwd().resolve()
     if state_dir is not None:
-        raw = Path(state_dir).expanduser()
-        if os.path.islink(raw):
-            raise ValueError(f"Refusing symlink state directory: {raw}")
-        return raw.resolve()
+        return _walk_refusing_symlinks(Path(state_dir).expanduser(), base)
     env_dir = os.environ.get("VESPER_STATE_DIR", "").strip()
     if env_dir:
-        raw = Path(env_dir).expanduser()
-        if os.path.islink(raw):
-            raise ValueError(f"Refusing symlink state directory: {raw}")
-        return raw.resolve()
-    base = Path(cwd).expanduser().resolve() if cwd is not None else Path.cwd().resolve()
-    cand = base / ".vesper"
-    if os.path.islink(cand):
-        raise ValueError(f"Refusing symlink state directory: {cand}")
-    return cand.resolve()
+        return _walk_refusing_symlinks(Path(env_dir).expanduser(), base)
+    return _walk_refusing_symlinks(base / ".vesper", base)
 
 
 def atomic_write_bytes(path: Union[str, Path], data: bytes, mode: int = 0o600) -> Path:

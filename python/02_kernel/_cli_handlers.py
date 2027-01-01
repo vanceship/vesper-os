@@ -919,6 +919,7 @@ def _run_fast_scan_cache_selftest(fsc_mod: ModuleType) -> Dict[str, Any]:
 
 
 def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    _require_strict_rust_if_requested()
     m = {k: _load_repo_module(k) for k in ("adapters", "constitution_compiler", "fast_scan_cache", "privacy_lint", "escalation_triage", "redline_guard", "undo_journal", "evolution_guard", "activation_manager", "redline_policy", "redline_g8")}
     t0 = time.perf_counter()
     priv_rep = m["privacy_lint"].scan_repository(_workspace_root()).to_dict()
@@ -970,16 +971,82 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     g8_h = m["redline_g8"].inspect_ledger_g8_health(g8_p, explicit=g8_exp)
     pending_un = {"count": g8_h["pending_count"], "rules": g8_h["pending_unenforced_rules"], "ledger_path": g8_h["ledger_path"], "warning": g8_h["warning"] if g8_h["pending_count"] > 0 else None}
     req_act = bool(getattr(args, "require_active", False) or os.environ.get("VESPER_REQUIRE_ACTIVE", "").strip() == "1")
+
+    rust_eng = _probe_rust_engine()
+    py_ver = __version__
+    rust_ver = rust_eng.get("version")
+    topo = "dual" if rust_eng["available"] else "python-only"
+    ver_skew = bool(rust_eng["available"] and rust_ver and rust_ver != py_ver)
+    skew_msg = f"Version skew detected: rust={rust_ver} vs python={py_ver}" if ver_skew else None
+    raw_m1_sd = _resolve_m1_state_dir(args)
+    env_m1_sd = os.environ.get("VESPER_STATE_DIR", "").strip()
+    resolved_m1_sd = str(Path(raw_m1_sd).expanduser()) if raw_m1_sd is not None else (str(Path(env_m1_sd).expanduser()) if env_m1_sd else str(Path(cwd_now) / ".vesper"))
+    builtin_locks_cnt = 38
+    cat_p = REPO_ROOT / "01_contracts" / "builtin_mechanical_catalog.json"
+    if cat_p.is_file():
+        try:
+            cdoc = json.loads(cat_p.read_text(encoding="utf-8"))
+            if isinstance(cdoc, dict) and isinstance(cdoc.get("locks"), list):
+                builtin_locks_cnt = len(cdoc["locks"])
+        except (OSError, ValueError):
+            pass
+    g8_enforced_cnt = int(g8_h.get("enforced_count", 0))
+    takeover_scope = m["activation_manager"].probe_host_takeover_scope(cwd=cwd_now)
+
     warnings = list(act_rep["warnings"])
     if not red_chk["ok"]:
         warnings.append(f"WARN: redlines.json issue ({red_chk['status']}): {red_chk['detail']}")
     if g8_h.get("warning"):
         warnings.append(g8_h["warning"])
+    if rust_eng["status"] == "degraded":
+        warnings.append(f"WARN: Rust engine degraded ({rust_eng.get('detail')}); falling back to Python engine.")
+    if ver_skew and skew_msg:
+        warnings.append(f"WARN: {skew_msg}")
+
+    engine_rep = {
+        "entrypoint": "python",
+        "topology": topo,
+        "degraded_fallback": rust_eng["status"] == "degraded",
+        "version_skew": ver_skew,
+        "rust_engine": {
+            "available": bool(rust_eng["available"]),
+            "status": rust_eng["status"],
+            "version": rust_ver,
+            "binary": rust_eng.get("scrubbed_binary"),
+            "detail": rust_eng.get("detail"),
+        },
+        "python_engine": {
+            "available": True,
+            "status": "available",
+            "version": py_ver,
+            "binary": _scrub_card_path(sys.executable),
+            "detail": None,
+        },
+    }
+    version_detail = {
+        "cli_version": py_ver,
+        "rust_version": rust_ver,
+        "python_version": py_ver,
+        "version_skew": ver_skew,
+        "skew_detail": skew_msg,
+    }
+    policy_rep = {
+        "constitution_loaded": bool(cc_rep["ok"]),
+        "constitution_status": "loaded" if cc_rep["ok"] else "failed",
+        "redlines_status": str(red_chk.get("status") or ("valid" if red_chk["ok"] else "invalid")),
+        "builtin_locks_count": builtin_locks_cnt,
+        "g8_enforced_locks_count": g8_enforced_cnt,
+        "active_locks_count": builtin_locks_cnt + g8_enforced_cnt,
+        "resolved_state_dir": _scrub_card_path(resolved_m1_sd),
+    }
+
     core_ok = all([priv_rep["ok"], fts_ok, rg_rep["ok"], tr_rep["ok"], cc_rep["ok"], fsc_rep["ok"], ev_rep["ok"], tomb_rep["ok"], red_chk["ok"], all(i["available"] for i in adapters_rep.values() if i.get("required"))])
     req_fail = bool(req_act and act_rep["activation_status"] != "ACTIVE")
     overall_ok, elapsed_ms = bool(core_ok and not req_fail), round((time.perf_counter() - t0) * 1000.0, 3)
     res: Dict[str, Any] = {
-        "ok": overall_ok, "version": __version__, "elapsed_ms": elapsed_ms, "activation_status": act_rep["activation_status"],
+        "ok": overall_ok, "version": __version__, "version_detail": version_detail,
+        "engine": engine_rep, "policy": policy_rep, "takeover_scope": takeover_scope,
+        "elapsed_ms": elapsed_ms, "activation_status": act_rep["activation_status"],
         "protection_level": act_rep["protection_level"], "state_file": act_rep["state_file"],
         "state_source": act_rep["state_source"], "boundary_note": act_rep["boundary_note"],
         "pending_unenforced_rules": pending_un, "coverage": act_rep["coverage"], "warnings": warnings,
@@ -993,8 +1060,15 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     if req_fail:
         res["failure_reason"] = f"Active protection required (--require-active / VESPER_REQUIRE_ACTIVE=1) but activation_status is {act_rep['activation_status']}."
     cov = act_rep["coverage"]
+    tk_summary = " | ".join(
+        f"{hk}: guard={hv['outbound_guard']}, folding={hv['inbound_folding']}"
+        for hk, hv in takeover_scope.items()
+    )
     plines = [
         f"VesperOS Doctor: {'ALL GREEN' if overall_ok else 'FAILED'} ({elapsed_ms} ms)",
+        f"  Engine     : entrypoint=python topology={topo} rust={rust_eng['status']}({rust_ver or 'n/a'}) python=available({py_ver}) skew={'YES' if ver_skew else 'no'}",
+        f"  Policy     : constitution={policy_rep['constitution_status']} redlines={policy_rep['redlines_status']} active_locks={policy_rep['active_locks_count']} state_dir={policy_rep['resolved_state_dir']}",
+        f"  Takeover   : {tk_summary}",
         f"  [1]  privacy_lint         : {'PASS' if priv_rep['ok'] else 'FAIL'} ({priv_rep['scanned_files']} files, {priv_rep['violation_count']} violations)",
         f"  [2]  sqlite_fts5          : {'PASS' if fts_ok else 'FAIL'} ({fts_detail})",
         f"  [3]  redline_guard        : {'PASS' if rg_rep['ok'] else 'FAIL'} ({len(rg_rep['passed_cases'])}/{rg_rep['total_cases']} attacks blocked)",
@@ -1614,6 +1688,33 @@ def cmd_xray(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
 
 
 def cmd_up(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    _require_strict_rust_if_requested()
+    if (getattr(args, "sessions_dir", None) is not None or getattr(args, "days", None) is not None) and not bool(args.activate):
+        rbin = _discover_rust_vesper_bin()
+        if rbin is not None:
+            spine = _load_repo_module("ledger_spine")
+            sdir = spine.resolve_state_dir(_resolve_m1_state_dir(args))
+            rcmd = [str(rbin), "up"]
+            if args.sessions_dir is not None:
+                rcmd.extend(["--sessions-dir", str(args.sessions_dir)])
+            if args.days is not None:
+                rcmd.extend(["--days", str(args.days)])
+            if as_json:
+                rcmd.append("--json")
+            try:
+                proc = subprocess.run(rcmd, env={**os.environ, "VESPER_STATE_DIR": str(sdir)}, capture_output=True, text=True, check=False)
+            except OSError:
+                proc = None
+            if proc is not None and 0 <= proc.returncode < 126:
+                if proc.stdout:
+                    sys.stdout.write(proc.stdout)
+                    sys.stdout.flush()
+                if proc.stderr:
+                    sys.stderr.write(proc.stderr)
+                    sys.stderr.flush()
+                return int(proc.returncode)
+            if os.environ.get("VESPER_STRICT_RUST", "").strip() == "1":
+                raise RuntimeError("[VESPER ENGINE ERROR] Strict Rust engine failed during up execution")
     spine = _load_repo_module("ledger_spine")
     res = spine.run_vesper_up(workspace=args.workspace, state_dir=_resolve_m1_state_dir(args), activate=bool(args.activate), preset=args.preset, policy_path=args.policy, mode=args.mode, bin_dir=args.bin_dir, state_file=args.state_file, profile_path=args.profile, no_profile=bool(args.no_profile), force=bool(args.force), guard_path=(REPO_ROOT / "03_guards" / "redline_guard.py").resolve())
     _emit_output(res, as_json=as_json, plain_text=spine.format_up_report(res))
@@ -1638,7 +1739,15 @@ def cmd_ui(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     return 0
 
 
+def _require_strict_rust_if_requested() -> None:
+    if os.environ.get("VESPER_STRICT_RUST", "").strip() == "1":
+        eng = _probe_rust_engine()
+        if not eng["available"]:
+            raise RuntimeError(f"[VESPER ENGINE ERROR] Strict Rust engine requested (VESPER_STRICT_RUST=1) but Rust binary is {eng['status']}: {eng.get('detail') or 'unavailable'}")
+
+
 def cmd_exec(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    _require_strict_rust_if_requested()
     cmd_tokens = list(args.command or [])
     if cmd_tokens and cmd_tokens[0] == "--":
         cmd_tokens = cmd_tokens[1:]
@@ -1657,7 +1766,8 @@ def cmd_exec(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
 
 
 def cmd_page(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
-    res = _load_repo_module("output_pager").read_page(args.page_id, lines=args.lines, grep=args.grep, raw=bool(args.raw), max_bytes=args.max_bytes, state_dir=_resolve_m1_state_dir(args))
+    _require_strict_rust_if_requested()
+    res = _load_repo_module("output_pager").read_page(args.page_id, lines=args.lines, grep=args.grep, raw=bool(args.raw), verify=bool(getattr(args, "verify", False)), max_bytes=args.max_bytes, state_dir=_resolve_m1_state_dir(args))
     raw_bytes, raw_trunc = res.pop("content_bytes", None), res.pop("raw_bytes_truncated", False)
     if as_json:
         _emit_output(res, as_json=True)
@@ -1672,19 +1782,63 @@ def cmd_page(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     return 0
 
 
-def _discover_rust_vesper_bin() -> Optional[Path]:
+def _probe_single_rust_candidate(cand: Path, *, allow_symlink: bool = False) -> Tuple[Optional[Path], Optional[str], Optional[str]]:
+    if not allow_symlink and cand.is_symlink():
+        return None, None, f"refusing symlink VESPER_RUST_BIN: {_scrub_card_path(str(cand))}"
+    if not cand.exists() or not cand.is_file():
+        return None, None, f"missing Rust binary: {_scrub_card_path(str(cand))}"
+    if not os.access(str(cand), os.X_OK):
+        return None, None, f"non-executable Rust binary: {_scrub_card_path(str(cand))}"
+    resolved = cand.resolve()
+    try:
+        proc = subprocess.run([str(resolved), "--version"], capture_output=True, text=True, timeout=3, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, None, f"failed to execute Rust binary ({type(exc).__name__})"
+    out = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not out.startswith("vesper "):
+        return None, None, f"unusable Rust binary (--version rc={proc.returncode})"
+    parts = out.split()
+    ver = parts[1] if len(parts) >= 2 else __version__
+    return resolved, ver, None
+
+
+def _probe_rust_engine() -> Dict[str, Any]:
     env_bin = os.environ.get("VESPER_RUST_BIN", "").strip()
     if env_bin:
         if env_bin.lower() in ("0", "none", "disable", "disabled"):
-            return None
-        cand = Path(env_bin).expanduser()
-        if cand.is_file() and not cand.is_symlink() and os.access(str(cand), os.X_OK):
-            return cand.resolve()
+            return {"available": False, "status": "disabled", "version": None, "binary": None, "scrubbed_binary": None, "explicit": True, "detail": "disabled via VESPER_RUST_BIN"}
+        rpath, rver, rerr = _probe_single_rust_candidate(Path(env_bin).expanduser(), allow_symlink=True)
+        if rpath is not None:
+            return {"available": True, "status": "available", "version": rver, "binary": rpath, "scrubbed_binary": _scrub_card_path(str(rpath)), "explicit": True, "detail": None}
+        return {"available": False, "status": "degraded", "version": None, "binary": None, "scrubbed_binary": _scrub_card_path(env_bin), "explicit": True, "detail": rerr}
+
+    repo_cand = _workspace_root() / "target" / "release" / "vesper"
+    if repo_cand.is_file() and not repo_cand.is_symlink():
+        rpath, rver, rerr = _probe_single_rust_candidate(repo_cand, allow_symlink=False)
+        if rpath is not None:
+            return {"available": True, "status": "available", "version": rver, "binary": rpath, "scrubbed_binary": _scrub_card_path(str(rpath)), "explicit": False, "detail": None}
+        return {"available": False, "status": "degraded", "version": None, "binary": None, "scrubbed_binary": _scrub_card_path(str(repo_cand)), "explicit": False, "detail": rerr}
+
+    which_vr = shutil.which("vesper-rust")
+    if which_vr:
+        rpath, rver, rerr = _probe_single_rust_candidate(Path(which_vr), allow_symlink=True)
+        if rpath is not None:
+            return {"available": True, "status": "available", "version": rver, "binary": rpath, "scrubbed_binary": _scrub_card_path(str(rpath)), "explicit": False, "detail": None}
+        return {"available": False, "status": "degraded", "version": None, "binary": None, "scrubbed_binary": _scrub_card_path(which_vr), "explicit": False, "detail": rerr}
+
+    return {"available": False, "status": "not_found", "version": None, "binary": None, "scrubbed_binary": None, "explicit": False, "detail": None}
+
+
+def _discover_rust_vesper_bin() -> Optional[Path]:
+    _require_strict_rust_if_requested()
+    eng = _probe_rust_engine()
+    if not eng["available"] or eng["binary"] is None:
         return None
-    cand = _workspace_root() / "target" / "release" / "vesper"
-    if cand.is_file() and not cand.is_symlink() and os.access(str(cand), os.X_OK):
-        return cand.resolve()
-    return None
+    if not eng.get("explicit") and eng.get("version") != __version__:
+        if os.environ.get("VESPER_STRICT_RUST", "").strip() == "1":
+            raise RuntimeError(f"[VESPER ENGINE ERROR] Strict Rust engine version skew: rust={eng.get('version')} vs python={__version__}")
+        return None
+    return eng["binary"]
 
 
 def _scrub_card_path(raw: str) -> str:
@@ -1965,14 +2119,20 @@ def cmd_card(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             cmd.extend(["--svg", str(args.svg)])
         if as_json:
             cmd.append("--json")
-        proc = subprocess.run(cmd, env={**os.environ, "VESPER_STATE_DIR": str(sdir)}, capture_output=True, text=True, check=False)
-        if proc.stdout:
-            sys.stdout.write(proc.stdout)
-            sys.stdout.flush()
-        if proc.stderr:
-            sys.stderr.write(proc.stderr)
-            sys.stderr.flush()
-        return int(proc.returncode)
+        try:
+            proc = subprocess.run(cmd, env={**os.environ, "VESPER_STATE_DIR": str(sdir)}, capture_output=True, text=True, check=False)
+        except OSError:
+            proc = None
+        if proc is not None and 0 <= proc.returncode < 126:
+            if proc.stdout:
+                sys.stdout.write(proc.stdout)
+                sys.stdout.flush()
+            if proc.stderr:
+                sys.stderr.write(proc.stderr)
+                sys.stderr.flush()
+            return int(proc.returncode)
+        if os.environ.get("VESPER_STRICT_RUST", "").strip() == "1":
+            raise RuntimeError("[VESPER ENGINE ERROR] Strict Rust engine failed during card execution")
     rep = _compute_python_card_report(sdir)
     if args.svg is not None:
         spine.atomic_write_bytes(args.svg, _render_python_card_svg(rep).encode("ascii"), mode=0o600)
@@ -1990,14 +2150,20 @@ def cmd_search(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
             cmd.extend(["--ref", args.ref_id])
         if as_json:
             cmd.append("--json")
-        proc = subprocess.run(cmd, env={**os.environ, "VESPER_STATE_DIR": str(sdir)}, capture_output=True, text=True, check=False)
-        if proc.stdout:
-            sys.stdout.write(proc.stdout)
-            sys.stdout.flush()
-        if proc.stderr:
-            sys.stderr.write(proc.stderr)
-            sys.stderr.flush()
-        return int(proc.returncode)
+        try:
+            proc = subprocess.run(cmd, env={**os.environ, "VESPER_STATE_DIR": str(sdir)}, capture_output=True, text=True, check=False)
+        except OSError:
+            proc = None
+        if proc is not None and 0 <= proc.returncode < 126:
+            if proc.stdout:
+                sys.stdout.write(proc.stdout)
+                sys.stdout.flush()
+            if proc.stderr:
+                sys.stderr.write(proc.stderr)
+                sys.stderr.flush()
+            return int(proc.returncode)
+        if os.environ.get("VESPER_STRICT_RUST", "").strip() == "1":
+            raise RuntimeError("[VESPER ENGINE ERROR] Strict Rust engine failed during search execution")
     t0 = time.perf_counter()
     db_p = sdir / "state.sqlite"
     hits: List[Dict[str, Any]] = []
@@ -2097,8 +2263,14 @@ def cmd_slim(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
 # =============================================================================
 
 
+def _non_empty_state_dir_path(raw: str) -> Path:
+    if not raw:
+        raise argparse.ArgumentTypeError("'--state-dir <PATH>' requires a non-empty path")
+    return Path(raw)
+
+
 def _attach_global_flags(parser: argparse.ArgumentParser, prefix: str) -> None:
-    parser.add_argument("--state-dir", type=Path, default=None, dest=f"{prefix}state_dir", help="Runtime state directory for brain.db and undo_journal (defaults to $VESPER_STATE_DIR or isolated temp dir).")
+    parser.add_argument("--state-dir", type=_non_empty_state_dir_path, default=None, dest=f"{prefix}state_dir", help="Runtime state directory for brain.db and undo_journal (defaults to $VESPER_STATE_DIR or isolated temp dir).")
     parser.add_argument("--json", action="store_true", default=False, dest=f"{prefix}as_json", help="Emit structured JSON output.")
 
 
@@ -2188,6 +2360,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_up = _add_sub(sub, "up", "Run 5s Context X-Ray + 2 live safety & output-folding drills (non-invasive by default; --activate to arm).")
     p_up.add_argument("--workspace", type=Path, default=None, help="Target workspace directory to scan (default: current directory).")
+    p_up.add_argument("--sessions-dir", type=Path, default=None, help="Optional transcript directory override when delegating 7-day audit to Rust engine.")
+    p_up.add_argument("--days", type=int, default=None, help="Optional trailing window in days when delegating 7-day audit to Rust engine.")
     p_up.add_argument("--activate", action="store_true", default=False, help="Arm PATH shims and shell profile after live drills pass.")
     p_up.add_argument("--preset", choices=("recommended", "writes"), default="recommended", help="Shim command preset for preview/activation (default: recommended).")
     p_up.add_argument("--policy", type=Path, default=None, help="Optional protected_paths.json policy file.")
@@ -2211,13 +2385,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--json-meta", action="store_true", default=False, help="Emit structured JSON execution metadata instead of terminal text.")
     p_exec.add_argument("command", nargs=argparse.REMAINDER, help="Command and arguments to execute (optionally preceded by '--').")
 
-    p_page = _add_sub(sub, "page", "Read back a SHA-256 verified lossless output page by page_id (--lines, --grep, or --raw).")
-    p_page.add_argument("page_id", type=str, help="Page identifier printed by 'vesper exec'.")
+    p_page = _add_sub(sub, "page", "Read back a SHA-256 verified lossless output page by page_id (--lines, --grep, --raw, or --verify).")
+    p_page.add_argument("page_id", type=str, help="Page identifier printed by 'vesper exec' (pg-* or 64-hex SHA-256).")
     pm = p_page.add_mutually_exclusive_group()
-    pm.add_argument("--lines", type=str, default=None, help="1-based inclusive line range START:END (e.g. 1:80).")
+    pm.add_argument("--lines", type=str, default=None, help="1-based inclusive line range START:END or START-END (e.g. 1:80).")
     pm.add_argument("--grep", type=str, default=None, help="Case-insensitive regex (or literal fallback) filter with line numbers.")
     pm.add_argument("--raw", action="store_true", default=False, help="Emit raw page text bounded by --max-bytes.")
-    p_page.add_argument("--max-bytes", type=int, default=16384, help="Maximum UTF-8 bytes to emit (0 for unbounded; default: 16384).")
+    p_page.add_argument("--verify", action="store_true", default=False, help="Cryptographically verify stored page SHA-256 against ledger/metadata before output.")
+    p_page.add_argument("--max-bytes", type=int, default=0, help="Maximum UTF-8 bytes to emit (0 for unbounded; default: 0).")
 
     p_card = _add_sub(sub, "card", "Print cache-honest tactical token savings badge or write a 0600 dark industrial SVG card.", aliases=("gain",))
     p_card.add_argument("--svg", type=Path, default=None, help="Write an atomic 0600 pure-ASCII self-contained dark industrial SVG badge to this path.")

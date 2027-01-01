@@ -7,18 +7,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import difflib
-import errno
-import hashlib
-import importlib.util
-import json
-import os
+import difflib, errno, hashlib, hmac, importlib.util, json, os
 from pathlib import Path
-import re
-import stat
-import subprocess
-import sys
-import time
+import re, sqlite3, stat, subprocess, sys, time
 from types import ModuleType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 import uuid
@@ -33,40 +24,24 @@ HOST_SUPPORT_NOTE = "claude-code_confirmed (other hosts: check docs)"
 MANAGED_BEGIN = "<!-- vesper:begin -->"
 MANAGED_END = "<!-- vesper:end -->"
 
-AGENT_ENV_MARKERS: Tuple[str, ...] = (
-    "CLAUDECODE", "CODEX_SANDBOX", "CODEX_CI", "ANTIGRAVITY_AGENT", "CURSOR_TRACE_ID", "VESPER_AGENT_FOLD",
-)
-MACHINE_OUTPUT_FLAGS: frozenset[str] = frozenset(
-    {"--json", "--porcelain", "-z", "--null", "--format=json", "--quiet", "-q"}
-)
-SHIM_HEAVY_ALLOWLIST: frozenset[str] = frozenset(
-    {"pytest", "cargo", "npm", "pnpm", "yarn", "jest", "vitest", "go", "mvn", "gradle", "ctest"}
-)
+AGENT_ENV_MARKERS: Tuple[str, ...] = ("CLAUDECODE", "CODEX_SANDBOX", "CODEX_CI", "ANTIGRAVITY_AGENT", "CURSOR_TRACE_ID", "VESPER_AGENT_FOLD")
+MACHINE_OUTPUT_FLAGS: frozenset[str] = frozenset({"--json", "--porcelain", "-z", "--null", "--format=json", "--quiet", "-q"})
+SHIM_HEAVY_ALLOWLIST: frozenset[str] = frozenset({"pytest", "cargo", "npm", "pnpm", "yarn", "jest", "vitest", "go", "mvn", "gradle", "ctest"})
 SHIM_GIT_SUBCOMMANDS: frozenset[str] = frozenset({"diff", "log", "show"})
-CLIENT_RULE_FILES: Dict[str, str] = {
-    "claude": "CLAUDE.md", "codex": "AGENTS.md", "cursor": ".cursorrules", "gemini": "GEMINI.md",
-}
+CLIENT_RULE_FILES: Dict[str, str] = {"claude": "CLAUDE.md", "codex": "AGENTS.md", "cursor": ".cursorrules", "gemini": "GEMINI.md"}
 
-PAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{3,63}$")
-_DIAG_LINE_RE = re.compile(
-    r"(?:FAILED|ERROR|error\[|ERR!|\bFAIL\b|Traceback|AssertionError|Exception:|panic:|"
-    r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}:\d+)"
-)
-_VOLATILE_SIG_RE = re.compile(
-    r"(?:0x[0-9a-fA-F]+|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|"
-    r"\b\d+\.\d+\s*(?:s|ms|us|sec|secs)\b|\b\d+\s*ms\b|/tmp/[^\s:]+|/var/folders/[^\s:]+)"
-)
+PAGE_ID_RE = re.compile(r"^(?:[0-9a-f]{64}|[A-Za-z0-9][A-Za-z0-9-]{3,63})$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_DIAG_LINE_RE = re.compile(r"(?:FAILED|ERROR|error\[|ERR!|\bFAIL\b|Traceback|AssertionError|Exception:|panic:|[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}:\d+)")
+_VOLATILE_SIG_RE = re.compile(r"(?:0x[0-9a-fA-F]+|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|\b\d+\.\d+\s*(?:s|ms|us|sec|secs)\b|\b\d+\s*ms\b|/tmp/[^\s:]+|/var/folders/[^\s:]+)")
 _WS_SKIP_DIRS = frozenset({".git", ".vesper", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache"})
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
-
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
 
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -74,7 +49,6 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
-
 
 def _load_ledger_spine() -> ModuleType:
     alias = "vesper_ledger_spine"
@@ -89,10 +63,8 @@ def _load_ledger_spine() -> ModuleType:
     spec.loader.exec_module(mod)
     return mod
 
-
 def _normalize_returncode(rc: int) -> int:
     return (128 + abs(rc)) if rc < 0 else int(rc)
-
 
 def _count_lines(raw: bytes) -> int:
     return 0 if not raw else raw.count(b"\n") + (0 if raw.endswith(b"\n") else 1)
@@ -134,12 +106,9 @@ def _shim_wrap_passthrough_reason(cmd: Sequence[str], *, env: Mapping[str, str],
     return f"shim_command_not_allowlisted:{exe}"
 
 
-def compute_workspace_state_digest(
-    cwd: Union[str, Path], *, state_dir: Optional[Path] = None,
-) -> str:
+def compute_workspace_state_digest(cwd: Union[str, Path], *, state_dir: Optional[Path] = None) -> str:
     """Digest workspace edits and git metadata, excluding pager state."""
-    root = Path(cwd).expanduser().resolve()
-    h = hashlib.sha256()
+    root, h = Path(cwd).expanduser().resolve(), hashlib.sha256()
     git_dir = root / ".git"
     if git_dir.is_dir():
         for name in ("HEAD", "index"):
@@ -151,31 +120,20 @@ def compute_workspace_state_digest(
                     head_raw = gp.read_bytes()
                     h.update(head_raw)
                     head_txt = head_raw.decode("utf-8", errors="replace").strip()
-                    if head_txt.startswith("ref:"):
-                        ref_p = git_dir / head_txt[4:].strip()
-                        if ref_p.is_file():
-                            h.update(ref_p.read_bytes())
+                    if head_txt.startswith("ref:") and (git_dir / head_txt[4:].strip()).is_file():
+                        h.update((git_dir / head_txt[4:].strip()).read_bytes())
             except OSError:
                 pass
-
     entries: List[Tuple[str, Path, os.stat_result]] = []
     for dp, dns, fns in os.walk(root):
-        dns[:] = sorted(
-            name for name in dns
-            if name not in _WS_SKIP_DIRS
-            and Path(dp, name) != state_dir
-            and not os.path.islink(os.path.join(dp, name))
-        )
+        dns[:] = sorted(n for n in dns if n not in _WS_SKIP_DIRS and Path(dp, n) != state_dir and not os.path.islink(os.path.join(dp, n)))
         for fn in sorted(fns):
             p = Path(dp) / fn
-            if fn in _WS_SKIP_DIRS or p == state_dir:
-                continue
-            try:
-                st = os.lstat(p)
-            except OSError:
-                continue
-            entries.append((p.relative_to(root).as_posix(), p, st))
-
+            if fn not in _WS_SKIP_DIRS and p != state_dir:
+                try:
+                    entries.append((p.relative_to(root).as_posix(), p, os.lstat(p)))
+                except OSError:
+                    continue
     hash_contents = len(entries) <= 100
     for rel, p, st in entries:
         h.update(f"{rel}|{st.st_mode}|{st.st_size}|{st.st_mtime_ns}|{st.st_ino}\n".encode("utf-8"))
@@ -186,11 +144,8 @@ def compute_workspace_state_digest(
                 pass
     return h.hexdigest()
 
-
 def _extract_high_signal_lines(text: str) -> List[str]:
-    lines = text.splitlines()
-    diag: List[str] = []
-    diag_idx: Set[int] = set()
+    lines, diag, diag_idx, tail = text.splitlines(), [], set(), []
     for idx, line in enumerate(lines, start=1):
         s = line.strip()
         if s and _DIAG_LINE_RE.search(s):
@@ -198,46 +153,32 @@ def _extract_high_signal_lines(text: str) -> List[str]:
             diag_idx.add(idx)
             if len(diag) >= 15:
                 break
-    tail: List[str] = []
     for idx in range(len(lines), 0, -1):
-        if idx in diag_idx:
-            continue
-        s = lines[idx - 1].strip()
-        if s:
+        if idx not in diag_idx and lines[idx - 1].strip():
+            s = lines[idx - 1].strip()
             tail.append(f"L{idx}: {s if len(s) <= 160 else s[:157] + '...'}")
             if len(tail) >= 5:
                 break
-    tail.reverse()
-    return diag + tail
-
+    return diag + list(reversed(tail))
 
 def _build_folded_summary(*, raw_bytes: int, raw_lines: int, exit_code: int, page_id: str, text: str) -> Tuple[str, int]:
     """Build bounded <= 1,400 byte folded summary with accurate returned_bytes header."""
-    footer = (
-        f"[VESPER PAGE] Full output saved losslessly: "
-        f"vesper page {page_id} --lines 1:80 | vesper page {page_id} --grep ERROR"
-    )
-    signals = _extract_high_signal_lines(text)
-
+    footer = f"[VESPER PAGE] Full output saved losslessly: vesper page {page_id} --lines 1:80 | vesper page {page_id} --grep ERROR"
     def _render(chosen: Sequence[str], ret_len: int) -> str:
-        header = f"[VESPER FOLDED] {raw_bytes} B ({raw_lines} lines) -> {ret_len} B | exit={exit_code} | page={page_id}"
-        return "\n".join([header, *chosen, footer]) + "\n"
-
+        return "\n".join([f"[VESPER FOLDED] {raw_bytes} B ({raw_lines} lines) -> {ret_len} B | exit={exit_code} | page={page_id}", *chosen, footer]) + "\n"
     chosen: List[str] = []
-    for line in signals:
+    for line in _extract_high_signal_lines(text):
         if len(_render(chosen + [line], 9999).encode("utf-8")) <= MAX_FOLDED_STDOUT_BYTES:
             chosen.append(line)
         else:
             break
-
     est = len(_render(chosen, 0).encode("utf-8"))
     out = _render(chosen, est)
     for _ in range(3):
         actual = len(out.encode("utf-8"))
         if actual == est:
             break
-        est = actual
-        out = _render(chosen, est)
+        est, out = actual, _render(chosen, actual)
     return out, len(out.encode("utf-8"))
 
 
@@ -386,9 +327,14 @@ def exec_with_paging(
             pages_dir = ledger_mod.ensure_secure_dir(sdir / "pages", mode=0o700)
             ledger_mod.atomic_write_bytes(pages_dir / f"{page_id}.log", combined, mode=0o600)
             _write_json_atomic(ledger_mod, pages_dir / f"{page_id}.json", meta)
+            if not is_drill:
+                cas_dir = ledger_mod.ensure_secure_dir(ledger_mod.ensure_secure_dir(ledger_mod.ensure_secure_dir(sdir / "blobs", mode=0o700) / "sha256", mode=0o700) / sha256_hex[:2], mode=0o700)
+                cas_blob = cas_dir / sha256_hex
+                if not cas_blob.is_file():
+                    ledger_mod.atomic_write_bytes(cas_blob, combined, mode=0o600)
             ledger_mod.append_ledger_event(
                 sdir, "output_fold",
-                {"page_id": page_id, "raw_bytes": raw_bytes, "raw_lines": raw_lines, "returned_bytes": returned_bytes, "exit_code": rc, "cmd0": Path(cmd[0]).name},
+                {"page_id": page_id, "sha256": sha256_hex, "raw_bytes": raw_bytes, "raw_lines": raw_lines, "returned_bytes": returned_bytes, "exit_code": rc, "cmd0": Path(cmd[0]).name},
                 is_drill=is_drill,
             )
             folded = True
@@ -426,57 +372,159 @@ def exec_with_paging(
 
 def _parse_line_range(spec: str, total_lines: int) -> Tuple[int, int]:
     cleaned = spec.strip()
-    if ":" not in cleaned:
+    sep = ":" if ":" in cleaned else ("-" if "-" in cleaned else None)
+    if sep is None:
         start = end = int(cleaned)
     else:
-        left, right = cleaned.split(":", 1)
+        left, right = cleaned.split(sep, 1)
         start = int(left) if left.strip() else 1
         end = int(right) if right.strip() else max(total_lines, start)
     if start < 1 or end < start:
-        raise ValueError(f"Invalid line range {spec!r}; expected START:END with 1 <= START <= END")
+        raise ValueError(f"Invalid line range {spec!r}; expected START:END or START-END with 1 <= START <= END")
     return start, min(end, total_lines)
 
 
+def _check_sqlite_digest_and_record_recall(sdir: Path, page_id: str, verify: bool, returned_bytes: Optional[int] = None) -> Optional[int]:
+    db_p = sdir / "state.sqlite"
+    if os.path.islink(db_p):
+        raise ValueError(f"[VESPER INTEGRITY ERROR] Refusing symlink SQLite database: {db_p}")
+    if not db_p.exists():
+        return None
+    if not db_p.is_file() or db_p.stat().st_size == 0:
+        raise ValueError(f"[VESPER INTEGRITY ERROR] Corrupt or empty SQLite state database: {db_p}")
+    try:
+        conn = sqlite3.connect(str(db_p))
+        try:
+            if verify:
+                qc = conn.execute("PRAGMA quick_check(1)").fetchone()
+                if not qc or str(qc[0]).lower() != "ok":
+                    raise ValueError(f"[VESPER INTEGRITY ERROR] Corrupt SQLite state database: {db_p}")
+            has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pages'").fetchone()
+            if not has_tbl:
+                if verify:
+                    raise ValueError(f"[VESPER INTEGRITY ERROR] Corrupt or uninitialized SQLite state database missing pages table: {db_p}")
+                return None
+            row = conn.execute("SELECT blob_sha256, readback_count FROM pages WHERE page_id = ?", (page_id,)).fetchone()
+            if row is not None:
+                rec_sha = str(row[0] or "")
+                if not SHA256_HEX_RE.fullmatch(rec_sha) or not hmac.compare_digest(rec_sha, page_id):
+                    raise ValueError(f"[VESPER INTEGRITY ERROR] SQLite page SHA-256 digest invalid or mismatched for {page_id}")
+                rb_cnt = int(row[1] or 0)
+                if returned_bytes is not None:
+                    rb_cnt += 1
+                    ts_ms = int(time.time() * 1000)
+                    rec_tok = max(0, (int(returned_bytes) + 2) // 4) if returned_bytes > 0 else 0
+                    conn.execute("UPDATE pages SET readback_count = ? WHERE page_id = ?", (rb_cnt, page_id))
+                    has_sav = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_savings'").fetchone()
+                    if has_sav:
+                        conn.execute(
+                            "INSERT INTO ledger_savings(ts_ms, source, uncached_tokens_saved, cached_tokens_saved, recall_tokens_spent, retry_penalty_tokens, net_honest_tokens) VALUES (?, 'page_recall', 0, 0, ?, 0, ?)",
+                            (ts_ms, rec_tok, -rec_tok),
+                        )
+                    conn.commit()
+                return rb_cnt
+            return None
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError as exc:
+        raise ValueError(f"[VESPER INTEGRITY ERROR] Corrupt SQLite state database ({db_p}): {exc}") from exc
+
+
 def read_page(
-    page_id: str,
-    *,
-    lines: Optional[str] = None,
-    grep: Optional[str] = None,
-    raw: bool = False,
-    max_bytes: int = DEFAULT_PAGE_MAX_BYTES,
-    state_dir: Optional[Union[str, Path]] = None,
-    is_drill: Optional[bool] = None,
+    page_id: str, *, lines: Optional[str] = None, grep: Optional[str] = None, raw: bool = False,
+    verify: bool = False, max_bytes: int = DEFAULT_PAGE_MAX_BYTES,
+    state_dir: Optional[Union[str, Path]] = None, is_drill: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Read back a SHA-256 verified folded page and log page_read to ledger.jsonl."""
+    """Read back a SHA-256 verified folded page (both pg-* and 64-hex CAS) and record recall."""
     if not isinstance(page_id, str) or not PAGE_ID_RE.fullmatch(page_id):
         raise ValueError(f"Invalid page_id {page_id!r}: must match {PAGE_ID_RE.pattern}")
+    if len(page_id) == 64 and not page_id.startswith("pg-") and not SHA256_HEX_RE.fullmatch(page_id):
+        raise ValueError(f"Invalid 64-char SHA-256 page_id {page_id!r}: expected lowercase hexadecimal")
+    if raw and (lines is not None or grep is not None):
+        raise ValueError("--raw cannot be combined with --lines or --grep")
     ledger_mod = _load_ledger_spine()
     sdir = ledger_mod.resolve_state_dir(state_dir)
+    if os.path.islink(sdir):
+        raise ValueError(f"Refusing symlink state directory: {sdir}")
     pages_dir = sdir / "pages"
-    if os.path.islink(sdir) or os.path.islink(pages_dir):
+    if os.path.islink(pages_dir):
         raise ValueError(f"Refusing symlink pages directory: {pages_dir}")
 
+    is_hex_id = bool(SHA256_HEX_RE.fullmatch(page_id))
     log_path, meta_path = pages_dir / f"{page_id}.log", pages_dir / f"{page_id}.json"
-    for p in (log_path, meta_path):
-        if os.path.islink(p):
-            raise ValueError(f"Refusing symlink page artifact: {p}")
-        if not p.is_file():
-            raise FileNotFoundError(f"Page artifact not found: {page_id}")
-        if not p.resolve().is_relative_to(pages_dir.resolve()):
-            raise ValueError(f"Page path escapes pages directory: {p}")
+    storage_kind = "python_pages"
+    raw_data: Optional[bytes] = None
+    actual_sha = ""
+    meta: Dict[str, Any] = {}
 
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    if not isinstance(meta, dict) or meta.get("page_id") != page_id:
-        raise ValueError(f"Corrupt page metadata for {page_id}")
-
-    raw_data = log_path.read_bytes()
-    actual_sha = _sha256_bytes(raw_data)
-    if actual_sha != str(meta.get("sha256") or ""):
-        raise ValueError(f"Page SHA-256 mismatch for {page_id}")
+    if not is_hex_id or log_path.exists() or meta_path.exists() or os.path.islink(log_path) or os.path.islink(meta_path):
+        for p in (log_path, meta_path):
+            if os.path.islink(p):
+                raise ValueError(f"Refusing symlink page artifact: {p}")
+            if not p.is_file():
+                raise FileNotFoundError(f"[VESPER INTEGRITY ERROR] Page artifact not found in {sdir}: {page_id}")
+            if not p.resolve().is_relative_to(pages_dir.resolve()):
+                raise ValueError(f"Page path escapes pages directory: {p}")
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"[VESPER INTEGRITY ERROR] Corrupt page metadata for {page_id}: {exc}") from exc
+        if not isinstance(meta, dict) or meta.get("page_id") != page_id:
+            raise ValueError(f"[VESPER INTEGRITY ERROR] Corrupt page metadata for {page_id}")
+        expected_sha = str(meta.get("sha256") or "")
+        if not SHA256_HEX_RE.fullmatch(expected_sha):
+            raise ValueError(f"[VESPER INTEGRITY ERROR] Legacy or corrupt page metadata missing valid SHA-256 digest for {page_id}")
+        if verify and (sdir / "ledger.jsonl").exists():
+            lp = sdir / "ledger.jsonl"
+            if os.path.islink(lp):
+                raise ValueError(f"[VESPER INTEGRITY ERROR] Refusing symlink ledger: {lp}")
+            for raw_ln in lp.read_bytes().splitlines():
+                if not raw_ln.strip():
+                    continue
+                rec = json.loads(raw_ln.decode("utf-8"))
+                pl = rec.get("payload") if isinstance(rec, dict) else None
+                if isinstance(pl, dict) and pl.get("page_id") == page_id and "sha256" in pl:
+                    if not hmac.compare_digest(str(pl.get("sha256") or ""), expected_sha):
+                        raise ValueError(f"[VESPER INTEGRITY ERROR] Ledger SHA-256 mismatch for {page_id}")
+        raw_data = log_path.read_bytes()
+        actual_sha = _sha256_bytes(raw_data)
+        if not hmac.compare_digest(actual_sha, expected_sha):
+            raise ValueError(f"[VESPER INTEGRITY ERROR] Page SHA-256 mismatch for {page_id}")
+    else:
+        storage_kind = "rust_cas"
+        _check_sqlite_digest_and_record_recall(sdir, page_id, verify=verify, returned_bytes=None)
+        blobs_root = sdir / "blobs" / "sha256"
+        blob_path = blobs_root / page_id[:2] / page_id
+        for anc in (sdir / "blobs", blobs_root, blobs_root / page_id[:2], blob_path):
+            if os.path.islink(anc):
+                raise ValueError(f"[VESPER INTEGRITY ERROR] Refusing symlink CAS path: {anc}")
+        if blob_path.is_file():
+            raw_data = blob_path.read_bytes()
+            actual_sha = _sha256_bytes(raw_data)
+            if not hmac.compare_digest(actual_sha, page_id):
+                raise ValueError(f"[VESPER INTEGRITY ERROR] CAS SHA-256 integrity mismatch: expected {page_id}, got {actual_sha}")
+        elif pages_dir.is_dir():
+            for cand_meta in sorted(pages_dir.glob("*.json")):
+                if os.path.islink(cand_meta):
+                    continue
+                try:
+                    cdoc = json.loads(cand_meta.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(cdoc, dict) and str(cdoc.get("sha256") or "") == page_id:
+                    cand_log = pages_dir / f"{cand_meta.stem}.log"
+                    if cand_log.is_file() and not os.path.islink(cand_log):
+                        raw_data = cand_log.read_bytes()
+                        actual_sha = _sha256_bytes(raw_data)
+                        if not hmac.compare_digest(actual_sha, page_id):
+                            raise ValueError(f"[VESPER INTEGRITY ERROR] Page SHA-256 mismatch for {page_id}")
+                        storage_kind, log_path, meta_path, meta = "python_pages", cand_log, cand_meta, cdoc
+                        break
+        if raw_data is None:
+            raise FileNotFoundError(f"[VESPER INTEGRITY ERROR] Page artifact not found in {sdir}: {page_id}")
 
     decoded = raw_data.decode("utf-8", errors="replace")
-    all_lines = decoded.splitlines()
-    truncated = False
+    all_lines, truncated = decoded.splitlines(), False
 
     if lines is not None:
         mode = "lines"
@@ -502,31 +550,36 @@ def read_page(
             truncated = True
             sliced = encoded[:eff_max].decode("utf-8", errors="ignore")
             content = (
-                sliced
-                + f"\n[VESPER PAGE TRUNCATED] Showing first {eff_max} of {len(encoded)} bytes; "
+                sliced + f"\n[VESPER PAGE TRUNCATED] Showing first {eff_max} of {len(encoded)} bytes; "
                 f"use --lines START:END, --grep PATTERN, or --max-bytes 0.\n"
             )
 
-    import fcntl
-    fd = os.open(log_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        meta["readback_count"] = int(meta.get("readback_count", 0)) + 1
-        _write_json_atomic(ledger_mod, meta_path, meta)
-        eff_drill = bool(meta.get("is_drill", False)) if is_drill is None else bool(is_drill)
-        ledger_mod.append_ledger_event(
-            sdir, "page_read",
-            {"page_id": page_id, "mode": mode, "readback_count": meta["readback_count"], "truncated": truncated},
-            is_drill=eff_drill,
-        )
-    finally:
-        os.close(fd)
+    returned_b = len(raw_data if (raw and eff_max <= 0) else (raw_data[:eff_max] if raw else content.encode("utf-8")))
+    if storage_kind == "python_pages":
+        import fcntl
+        fd = os.open(log_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["readback_count"] = int(meta.get("readback_count", 0)) + 1
+            _write_json_atomic(ledger_mod, meta_path, meta)
+            eff_drill = bool(meta.get("is_drill", False)) if is_drill is None else bool(is_drill)
+            ledger_mod.append_ledger_event(
+                sdir, "page_read",
+                {"page_id": str(meta.get("page_id") or page_id), "mode": mode, "returned_bytes": returned_b, "readback_count": meta["readback_count"], "truncated": truncated},
+                is_drill=eff_drill,
+            )
+            rb_count = int(meta["readback_count"])
+        finally:
+            os.close(fd)
+    else:
+        sql_rb = _check_sqlite_digest_and_record_recall(sdir, page_id, verify=False, returned_bytes=returned_b)
+        rb_count = int(sql_rb) if sql_rb is not None else 1
+
     result = {
         "ok": True, "schema_version": SCHEMA_VERSION, "page_id": page_id, "mode": mode,
         "sha256": actual_sha, "sha256_verified": True, "raw_bytes": len(raw_data),
-        "raw_lines": len(all_lines), "readback_count": meta["readback_count"],
-        "truncated": truncated, "content": content,
+        "raw_lines": len(all_lines), "readback_count": rb_count, "truncated": truncated, "content": content,
     }
     if raw and mode == "raw":
         result["content_bytes"] = raw_data if eff_max <= 0 else raw_data[:eff_max]
@@ -665,24 +718,18 @@ def _discover_skills(skills_dir: Path) -> Tuple[List[Dict[str, Any]], int]:
     root = Path(skills_dir).expanduser().resolve()
     if not root.is_dir():
         raise NotADirectoryError(f"Skills directory not found: {skills_dir}")
-    seen: Set[Tuple[int, int]] = set()
-    dedup = 0
-    cands: List[Path] = []
+    seen, dedup, cands = set(), 0, []
     for dp, dns, fns in os.walk(root, followlinks=True):
         depth = len(Path(dp).relative_to(root).parts) if Path(dp) != root else 0
         dns[:] = sorted(d for d in dns if not d.startswith(".") and d != "__pycache__")
         if "SKILL.md" in fns:
             cands.append(Path(dp) / "SKILL.md")
-        dns[:] = [] if depth >= 3 else [
-            name for name in dns if (Path(dp) / name).resolve().is_relative_to(root)
-        ]
+        dns[:] = [] if depth >= 3 else [n for n in dns if (Path(dp) / n).resolve().is_relative_to(root)]
     cands.sort(key=lambda p: (1 if (p.is_symlink() or p.parent.is_symlink()) else 0, str(p)))
-
     discovered: List[Dict[str, Any]] = []
     for cand in cands:
         try:
-            real_p = cand.resolve(strict=True)
-            st = real_p.stat()
+            real_p, st = cand.resolve(strict=True), cand.resolve(strict=True).stat()
         except OSError:
             continue
         if not real_p.is_relative_to(root) or not stat.S_ISREG(st.st_mode):
@@ -696,23 +743,15 @@ def _discover_skills(skills_dir: Path) -> Tuple[List[Dict[str, Any]], int]:
         text = raw_b.decode("utf-8")
         fm_lines, _, body = _split_frontmatter(text)
         sname, is_dmi, desc_b = _parse_skill_meta(fm_lines, real_p.parent.name)
-        discovered.append({
-            "skill_name": sname, "dir_name": real_p.parent.name, "path": real_p,
-            "is_dmi": is_dmi, "raw_bytes": raw_b, "text": text, "body": body, "desc_bytes": desc_b,
-        })
+        discovered.append({"skill_name": sname, "dir_name": real_p.parent.name, "path": real_p, "is_dmi": is_dmi, "raw_bytes": raw_b, "text": text, "body": body, "desc_bytes": desc_b})
     return discovered, dedup
 
-
-def _build_skills_plan(
-    skills_dir: Union[str, Path], *, skill_names: Optional[Sequence[str]] = None, all_non_dmi: bool = False,
-) -> Dict[str, Any]:
+def _build_skills_plan(skills_dir: Union[str, Path], *, skill_names: Optional[Sequence[str]] = None, all_non_dmi: bool = False) -> Dict[str, Any]:
     root = Path(skills_dir).expanduser().resolve()
     discovered, dedup = _discover_skills(root)
     requested = [s.strip() for s in (skill_names or ()) if s and s.strip()]
     if requested:
-        req_set = {s.lower() for s in requested}
-        matched: Set[str] = set()
-        selected = []
+        req_set, matched, selected = {s.lower() for s in requested}, set(), []
         for item in discovered:
             if item["skill_name"].lower() in req_set or item["dir_name"].lower() in req_set:
                 selected.append(item)
@@ -723,10 +762,7 @@ def _build_skills_plan(
     else:
         _ = all_non_dmi
         selected = [item for item in discovered if not item["is_dmi"]]
-
-    updates: List[Dict[str, Any]] = []
-    diffs: List[str] = []
-    est_saved = before_tot = after_tot = 0
+    updates, diffs, est_saved, before_tot, after_tot = [], [], 0, 0, 0
     for item in selected:
         new_text, changed = _insert_dmi_into_skill(item["text"], item["dir_name"])
         if not changed:
@@ -734,62 +770,27 @@ def _build_skills_plan(
         if _split_frontmatter(new_text)[2] != item["body"]:
             raise RuntimeError(f"Body prose conservation check failed for {item['path']}")
         new_b = new_text.encode("utf-8")
-        before_tot += len(item["raw_bytes"])
-        after_tot += len(new_b)
+        before_tot, after_tot = before_tot + len(item["raw_bytes"]), after_tot + len(new_b)
         est_saved += max(item["desc_bytes"], len(item["skill_name"].encode("utf-8")) + 24)
-        diffs.append("".join(difflib.unified_diff(
-            item["text"].splitlines(keepends=True), new_text.splitlines(keepends=True),
-            fromfile=f"{item['dir_name']}/SKILL.md", tofile=f"{item['dir_name']}/SKILL.md (dmi)", n=2,
-        )))
-        updates.append({
-            "skill_name": item["skill_name"], "path": str(item["path"]), "existed": True,
-            "pre_sha256": _sha256_bytes(item["raw_bytes"]), "post_sha256": _sha256_bytes(new_b),
-            "new_bytes": new_b, "before_bytes": len(item["raw_bytes"]), "after_bytes": len(new_b),
-        })
-    return {
-        "skills_dir": str(root), "discovered_count": len(discovered), "symlink_dedup_count": dedup,
-        "updates": updates, "before_bytes": before_tot, "after_bytes": after_tot,
-        "estimated_startup_bytes_saved": est_saved, "diff_preview": "".join(diffs), "host_support": HOST_SUPPORT_NOTE,
-    }
-
+        diffs.append("".join(difflib.unified_diff(item["text"].splitlines(keepends=True), new_text.splitlines(keepends=True), fromfile=f"{item['dir_name']}/SKILL.md", tofile=f"{item['dir_name']}/SKILL.md (dmi)", n=2)))
+        updates.append({"skill_name": item["skill_name"], "path": str(item["path"]), "existed": True, "pre_sha256": _sha256_bytes(item["raw_bytes"]), "post_sha256": _sha256_bytes(new_b), "new_bytes": new_b, "before_bytes": len(item["raw_bytes"]), "after_bytes": len(new_b)})
+    return {"skills_dir": str(root), "discovered_count": len(discovered), "symlink_dedup_count": dedup, "updates": updates, "before_bytes": before_tot, "after_bytes": after_tot, "estimated_startup_bytes_saved": est_saved, "diff_preview": "".join(diffs), "host_support": HOST_SUPPORT_NOTE}
 
 def _compact_skill_targets(updates: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     return [{"skill_name": u["skill_name"], "path": u["path"], "pre_sha256": u["pre_sha256"], "post_sha256": u["post_sha256"]} for u in updates]
 
-
 def plan_skills_slim(skills_dir: Union[str, Path], *, skill_names: Optional[Sequence[str]] = None, all_non_dmi: bool = False) -> Dict[str, Any]:
     """Read-only plan preview for inserting `disable-model-invocation: true` in SKILL.md."""
     p = _build_skills_plan(skills_dir, skill_names=skill_names, all_non_dmi=all_non_dmi)
-    return {
-        "ok": True, "mode": "plan", "schema_version": SCHEMA_VERSION, "skills_dir": p["skills_dir"],
-        "discovered_count": p["discovered_count"], "symlink_dedup_count": p["symlink_dedup_count"],
-        "target_count": len(p["updates"]), "targets": _compact_skill_targets(p["updates"]),
-        "estimated_startup_bytes_saved": p["estimated_startup_bytes_saved"], "host_support": p["host_support"], "diff_preview": p["diff_preview"],
-    }
+    return {"ok": True, "mode": "plan", "schema_version": SCHEMA_VERSION, "skills_dir": p["skills_dir"], "discovered_count": p["discovered_count"], "symlink_dedup_count": p["symlink_dedup_count"], "target_count": len(p["updates"]), "targets": _compact_skill_targets(p["updates"]), "estimated_startup_bytes_saved": p["estimated_startup_bytes_saved"], "host_support": p["host_support"], "diff_preview": p["diff_preview"]}
 
-
-def apply_skills_slim(
-    skills_dir: Union[str, Path], *, skill_names: Optional[Sequence[str]] = None, all_non_dmi: bool = False, state_dir: Optional[Union[str, Path]] = None,
-) -> Dict[str, Any]:
+def apply_skills_slim(skills_dir: Union[str, Path], *, skill_names: Optional[Sequence[str]] = None, all_non_dmi: bool = False, state_dir: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
     """Apply `disable-model-invocation: true` atomically with conflict-safe slim_journal undo."""
     p = _build_skills_plan(skills_dir, skill_names=skill_names, all_non_dmi=all_non_dmi)
     if not p["updates"]:
-        return {
-            "ok": False, "mode": "apply", "schema_version": SCHEMA_VERSION, "reason": "NO_ELIGIBLE_SKILLS",
-            "skills_dir": p["skills_dir"], "discovered_count": p["discovered_count"],
-            "symlink_dedup_count": p["symlink_dedup_count"], "target_count": 0, "host_support": p["host_support"],
-        }
-    tx = _apply_slim_journal_tx(
-        tx_prefix="slim-skills", tx_kind="skills", file_updates=p["updates"], before_bytes=p["before_bytes"],
-        after_bytes=p["after_bytes"], saved_bytes=p["estimated_startup_bytes_saved"],
-        state_dir=state_dir, default_root=Path(p["skills_dir"]), extra_meta={"host_support": p["host_support"]},
-    )
-    return {
-        "ok": True, "mode": "apply", "schema_version": SCHEMA_VERSION, "tx_id": tx["tx_id"], "journal_dir": tx["journal_dir"],
-        "skills_dir": p["skills_dir"], "discovered_count": p["discovered_count"], "symlink_dedup_count": p["symlink_dedup_count"],
-        "target_count": len(p["updates"]), "targets": _compact_skill_targets(p["updates"]),
-        "estimated_startup_bytes_saved": p["estimated_startup_bytes_saved"], "host_support": p["host_support"], "conservation_verified": True,
-    }
+        return {"ok": False, "mode": "apply", "schema_version": SCHEMA_VERSION, "reason": "NO_ELIGIBLE_SKILLS", "skills_dir": p["skills_dir"], "discovered_count": p["discovered_count"], "symlink_dedup_count": p["symlink_dedup_count"], "target_count": 0, "host_support": p["host_support"]}
+    tx = _apply_slim_journal_tx(tx_prefix="slim-skills", tx_kind="skills", file_updates=p["updates"], before_bytes=p["before_bytes"], after_bytes=p["after_bytes"], saved_bytes=p["estimated_startup_bytes_saved"], state_dir=state_dir, default_root=Path(p["skills_dir"]), extra_meta={"host_support": p["host_support"]})
+    return {"ok": True, "mode": "apply", "schema_version": SCHEMA_VERSION, "tx_id": tx["tx_id"], "journal_dir": tx["journal_dir"], "skills_dir": p["skills_dir"], "discovered_count": p["discovered_count"], "symlink_dedup_count": p["symlink_dedup_count"], "target_count": len(p["updates"]), "targets": _compact_skill_targets(p["updates"]), "estimated_startup_bytes_saved": p["estimated_startup_bytes_saved"], "host_support": p["host_support"], "conservation_verified": True}
 
 
 def _parse_rules_spec(spec_path: Path) -> Tuple[str, List[Tuple[str, str]]]:
@@ -821,23 +822,19 @@ def _parse_rules_spec(spec_path: Path) -> Tuple[str, List[Tuple[str, str]]]:
         return project, [(f"INV-{i}", x.strip()) for i, x in enumerate(invs, start=1)]
     raise ValueError("Rules spec must define either 'rules' or 'invariants'")
 
-
 def _render_managed_block(project: str, rules: Sequence[Tuple[str, str]], client: str) -> str:
     return "\n".join([MANAGED_BEGIN, f"## VesperOS Managed Rules ({project} / {client})", *(f"- [{rid}] {txt}" for rid, txt in rules), MANAGED_END])
-
 
 def _splice_managed_block(existing: Optional[str], block: str) -> str:
     if existing is None or not existing:
         return block + "\n"
     b_idx, e_idx = existing.find(MANAGED_BEGIN), existing.find(MANAGED_END)
-    if (existing.count(MANAGED_BEGIN) != existing.count(MANAGED_END)
-            or existing.count(MANAGED_BEGIN) > 1 or (b_idx >= 0 and e_idx < b_idx)):
+    if existing.count(MANAGED_BEGIN) != existing.count(MANAGED_END) or existing.count(MANAGED_BEGIN) > 1 or (b_idx >= 0 and e_idx < b_idx):
         raise ValueError("Malformed managed block markers (vesper:begin / vesper:end)")
     if b_idx >= 0:
         return existing[:b_idx] + block + existing[e_idx + len(MANAGED_END) :]
     sep = "" if existing.endswith("\n\n") else ("\n" if existing.endswith("\n") else "\n\n")
     return existing + sep + block + "\n"
-
 
 def _parse_targets(targets: Union[str, Sequence[str]]) -> List[str]:
     raw_list = [t.strip().lower() for t in targets.split(",") if t.strip()] if isinstance(targets, str) else [x.strip().lower() for t in targets for x in str(t).split(",") if x.strip()]
