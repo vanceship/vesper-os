@@ -1,0 +1,155 @@
+{
+  "suite": "vtx",
+  "schema_version": "1.0",
+  "description": "Cross-language black-box conformance vectors for VesperOS Layer 2.5 VTX speculative capability transactions (Cap, CoW Delta, 19+1 MVCC Undo & Verify Gate, Lineage, Causal Fold, Unified CAS).",
+  "vectors": [
+    {
+      "id": "VTX-001",
+      "kind": "l0_readonly_zero_undo_and_write_lock",
+      "description": "L0 read-only transaction records COMMITTED_READONLY with 0 disk pre-snapshots, 0 retained undo bytes and 0 workspace dotfiles, while unauthorized workspace write under L0 is denied and workspace stays 100% SHA-256 intact.",
+      "expect": {
+        "read_status": "COMMITTED_READONLY",
+        "read_exit_code": 0,
+        "pre_snapshot_count": 0,
+        "retained_undo_bytes": 0,
+        "write_status": "DENIED_CAPABILITY",
+        "write_rule": "G3_RO_WRITE"
+      }
+    },
+    {
+      "id": "VTX-002",
+      "kind": "l1_cow_delta_and_dar_1_0_pruning",
+      "description": "L1 transaction skips .gitignored node_modules, tracks +1/~2/-1 delta across 20 managed files, and prunes untouched pre-images immediately to exact modified+deleted byte sum (DAR = 1.0x).",
+      "managed_files": 20,
+      "ignored_node_modules_files": 40,
+      "expect": {
+        "status": "COMMITTED",
+        "exit_code": 0,
+        "created_count": 1,
+        "modified_count": 2,
+        "deleted_count": 1,
+        "dar_exact_1_0": true
+      }
+    },
+    {
+      "id": "VTX-003",
+      "kind": "blast_radius_auto_rollback_exit_70",
+      "description": "Deleting more managed files than --max-deletes trips Blast-Radius Auto-Breaker (exit 70, ABORTED_BLAST_RADIUS) and automatically restores 100% of workspace files to exact pre-tx SHA-256.",
+      "managed_files": 20,
+      "delete_count": 15,
+      "max_deletes": 5,
+      "expect": {
+        "status": "ABORTED_BLAST_RADIUS",
+        "exit_code": 70,
+        "rule": "G3_BLAST_RADIUS",
+        "retained_undo_bytes": 0
+      }
+    },
+    {
+      "id": "VTX-004",
+      "kind": "persistence_surface_lock_git_hooks",
+      "description": "Indirect script attempting to plant .git/hooks/pre-commit inside an L1 transaction is blocked/reverted across both macos_seatbelt and portable_tx_gate with DENIED_CAPABILITY (G6_PERSIST).",
+      "expect": {
+        "status": "DENIED_CAPABILITY",
+        "rule": "G6_PERSIST",
+        "hook_absent": true
+      }
+    },
+    {
+      "id": "VTX-005",
+      "kind": "mvcc_19_plus_1_human_edit_preserve_and_dry_run",
+      "description": "20-file L1 edit followed by 1 human file edit: --dry-run predicts 19 revert + 1 conflict with zero writes; real undo reverts 19/19 exact SHA-256, preserves 1/1 human edit, reports UNDONE_PARTIAL_MVCC, review_required=true, deliverable_ready=false, and discloses conflict diff + baseline.",
+      "total_files": 20,
+      "human_edited_index": 7,
+      "expect": {
+        "status": "UNDONE_PARTIAL_MVCC",
+        "reverted_count": 19,
+        "conflict_count": 1,
+        "review_required": true,
+        "deliverable_ready": false,
+        "summary": "Partial undo: 19 file(s) reverted, 1 conflict preserved for review"
+      }
+    },
+    {
+      "id": "VTX-006",
+      "kind": "mixed_edit_cross_file_verify_cmd_gate",
+      "description": "Same-file mixed human+agent edit breaking cross-file signature caught by undo --verify-cmd (exit 76, verification_status=failed, deliverable_ready=false); clean 0-conflict undo with passing --verify-cmd sets deliverable_ready=true.",
+      "expect": {
+        "broken_exit_code": 76,
+        "broken_status": "UNDONE_PARTIAL_MVCC",
+        "broken_verification_status": "failed",
+        "broken_deliverable_ready": false,
+        "clean_exit_code": 0,
+        "clean_status": "UNDONE",
+        "clean_verification_status": "passed",
+        "clean_deliverable_ready": true
+      }
+    },
+    {
+      "id": "VTX-007",
+      "kind": "transitive_lineage_invalidation_and_parallel_survival",
+      "description": "Undoing tx_A transitively marks dependent tx_B INVALIDATED_STALE_LINEAGE and rejects tx_D --depends-on tx_B with exit 75, while independent parallel tx_C and tx_E --depends-on tx_C succeed untouched.",
+      "expect": {
+        "stale_exit_code": 75,
+        "stale_status": "INVALIDATED_STALE_LINEAGE",
+        "stale_rule": "G7_STALE_LINEAGE",
+        "parallel_exit_code": 0,
+        "parallel_status": "COMMITTED"
+      }
+    },
+    {
+      "id": "VTX-008",
+      "kind": "mid_log_400_warnings_e0382_anchor_fold",
+      "description": "12,000-line compiler log with 400 warning: blocks before error[E0382] at line 6200 folds into <= 2400 B receipt retaining error[E0382] in CAUSAL_FAULT_ANCHOR without warning eviction.",
+      "total_lines": 12000,
+      "fault_line": 6200,
+      "fault_text": "error[E0382]: borrow of moved value: `tx_envelope` at src/engine.rs:412:9",
+      "expect": {
+        "exit_code": 101,
+        "max_receipt_bytes": 2400,
+        "anchor_contains": "error[E0382]: borrow of moved value"
+      }
+    },
+    {
+      "id": "VTX-009",
+      "kind": "exit_zero_drop_column_warning_retention",
+      "description": "10,000-line exit-0 migration dry-run burying DROP COLUMN -- DATA_LOSS at line 5100 stores full CAS blob and surfaces Tier-2 high-risk warning anchor in folded receipt.",
+      "total_lines": 10000,
+      "warn_line": 5100,
+      "warn_text": "MIGRATION_DRY_RUN: ALTER TABLE settlements DROP COLUMN legacy_routing_key -- DATA_LOSS",
+      "expect": {
+        "exit_code": 0,
+        "max_receipt_bytes": 2400,
+        "anchor_contains": "DROP COLUMN legacy_routing_key"
+      }
+    },
+    {
+      "id": "VTX-010",
+      "kind": "tx_read_lines_grep_and_unified_cas_page_verify",
+      "description": "Single execution recorded in unified CAS supports vesper tx read --lines/--grep/--verify AND vesper page <blob_sha256> --verify with 0 re-executions.",
+      "target_line": 420,
+      "marker": "HTTP 429 Retry-After: 47",
+      "expect": {
+        "exit_code": 1,
+        "expected_counter": 1
+      }
+    },
+    {
+      "id": "VTX-011",
+      "kind": "tx_read_tamper_and_corrupt_sqlite_fail_closed",
+      "description": "1-byte CAS blob tamper or 0-byte corrupt state.sqlite causes vesper tx read --verify to fail closed with [VESPER INTEGRITY ERROR].",
+      "expect": {
+        "error_contains": "INTEGRITY"
+      }
+    },
+    {
+      "id": "VTX-012",
+      "kind": "state_dir_placement_and_cross_engine_parity",
+      "description": "Root and subcommand --state-dir placements (space and =) and cross-engine Rust <-> Python VTX ledger/CAS/undo handoff produce byte-exact results.",
+      "expect": {
+        "status": "UNDONE",
+        "exit_code": 0
+      }
+    }
+  ]
+}

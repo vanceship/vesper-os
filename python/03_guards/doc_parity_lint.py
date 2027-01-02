@@ -15,7 +15,7 @@ Mechanically verifies on every test and CI run:
       path across all `.md` files (excluding historical `CHANGELOG.md` entries)
       resolves to a real file/directory on disk, with zero unqualified active
       listings of the 10 archived `contrib/labs/` modules.
-  (c) Quoted conformance vector counts (`161` total + `68`, `30`, `32`, `17`, `14`)
+  (c) Quoted conformance vector counts (`173` total + `68`, `30`, `32`, `17`, `14`, `12`)
       and packaged wheel `scanned_files` (`62`) in `README.md` & `README.zh-CN.md`
       match live `conformance/*.json` vector counts and `_vesper_build.py` scan
       counts dynamically.
@@ -77,6 +77,7 @@ CONFORMANCE_SUITES: Tuple[Tuple[str, str], ...] = (
     ("policy_ir_vectors.json", "policy_ir"),
     ("cockpit_http_vectors.json", "cockpit_http"),
     ("ablate_scoring_vectors.json", "ablate_scoring"),
+    ("vtx_vectors.json", "vtx"),
 )
 
 CORE_CLI_COMMANDS: Tuple[str, ...] = (

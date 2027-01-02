@@ -1,6 +1,6 @@
 # VesperOS Python Control Plane (`python/`)
 
-100% Python 3.9+ stdlib control plane for VesperOS (`v0.0.15`), packaged directly into `vesper_os/` by `python/_vesper_build.py` with zero external runtime or build dependencies.
+100% Python 3.9+ stdlib control plane for VesperOS (`v0.0.16`), packaged directly into `vesper_os/` by `python/_vesper_build.py` with zero external runtime or build dependencies.
 
 ## Directory Layout
 
@@ -8,7 +8,7 @@
 - `python/_vesper_build.py` -- Pure-stdlib PEP 517 + PEP 660 offline wheel build backend (`backend-path = ["python"]`).
 - `python/00_constitution/` -- Immutable G1-G7 red-line rule constitution (`python/00_constitution/redlines.json`).
 - `python/01_contracts/` -- JSON Schemas for hook protocols, rule ledgers, triage, council receipts, and the 38-lock mechanical displacement catalog.
-- `python/02_kernel/` -- Unified CLI handlers, ledger spine, process-boundary output pager, constitution compiler, and fast scan cache.
+- `python/02_kernel/` -- Unified CLI handlers, ledger spine, portable VTX transaction engine (`python/02_kernel/vtx_portable.py`), process-boundary output pager, constitution compiler, and fast scan cache.
 - `python/03_guards/` -- Deterministic G1-G8 red-line hook guard, activation lifecycle, PATH shims, file hardening, undo journal, and repository parity/privacy gates.
 - `python/04_cockpit/` -- 5-lock `127.0.0.1` read-only local web cockpit (`python/04_cockpit/cockpit_server.py`) and offline HTML exporter.
 - `python/05_engines/` -- Prompt-to-G8 declarative rule crystallizer, mutation tester, and 3-bucket mechanical displacement receipt.

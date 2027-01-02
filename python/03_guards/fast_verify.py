@@ -50,6 +50,7 @@ SERIAL_TAIL_ORDER: Tuple[str, ...] = (
     "test_rust_customs_up_and_card.py",
     "test_rule_receipt.py",
     "test_nightwatch_racer.py",
+    "test_vtx_transactions.py",
     "test_e2e_vesper.py",
 )
 SERIAL_TAIL_SET: frozenset[str] = frozenset(SERIAL_TAIL_ORDER)
@@ -1250,7 +1251,9 @@ def run_verification(
         explicit_prebuilt = None if no_rust else _resolve_prebuilt_rust_bin(rust_bin)
         effective_rust_bin: Optional[Path] = None
         if not no_rust:
-            if explicit_prebuilt is not None and not rust_changed:
+            # An explicit CLI override is a caller-supplied build of this tree.
+            # Inherited binaries still require a Rust-unchanged incremental plan.
+            if explicit_prebuilt is not None and (rust_bin is not None or not rust_changed):
                 effective_rust_bin = explicit_prebuilt
             elif inc_plan is not None:
                 changed_rust_paths = {p for p in inc_plan["changed_files"] if _is_rust_path(p)}
@@ -1409,7 +1412,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--rust-bin",
         type=Path,
         default=None,
-        help="Optional prebuilt vesper Rust executable (falls back to VESPER_PREBUILT_RUST_BIN).",
+        help="Prebuilt vesper Rust executable for the current tree (skips Cargo when supplied explicitly).",
     )
     parser.add_argument(
         "--secondary-python",

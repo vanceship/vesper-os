@@ -110,10 +110,11 @@ def _seed_minimal_valid_repo(root: Path, ver: str = "0.0.12") -> None:
 
     suite_sizes = {
         "hook_guard_vectors.json": 68,
-        "pager_exec_vectors.json": 22,
+        "pager_exec_vectors.json": 30,
         "policy_ir_vectors.json": 32,
         "cockpit_http_vectors.json": 17,
         "ablate_scoring_vectors.json": 14,
+        "vtx_vectors.json": 12,
     }
     for fname, count in suite_sizes.items():
         (root / "conformance" / fname).write_text(
@@ -212,8 +213,8 @@ def _seed_minimal_valid_repo(root: Path, ver: str = "0.0.12") -> None:
         "![Architecture](docs/architecture-16x9.png)\n"
         '<img src="docs/architecture-3x4.png" alt="Vertical" width="600">\n'
         f"The wheel installs into `vesper_os/` (`{wheel_count}` files scanned by `vesper doctor`).\n"
-        "Conformance: `153/153` (`68` `hook_guard`, `22` `pager_exec`, `32` `policy_ir`, "
-        "`17` `cockpit_http`, `14` `ablate_scoring`).\n\n"
+        "Conformance: `173/173` (`68` `hook_guard`, `30` `pager_exec`, `32` `policy_ir`, "
+        "`17` `cockpit_http`, `14` `ablate_scoring`, `12` `vtx`).\n\n"
         f"```sh\nuv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v{ver}\n"
         f"{cli_block}\n```\n",
         encoding="utf-8",
@@ -224,8 +225,8 @@ def _seed_minimal_valid_repo(root: Path, ver: str = "0.0.12") -> None:
         "![Architecture](docs/architecture-16x9.zh-CN.png)\n"
         '<img src="docs/architecture-3x4.zh-CN.png" alt="Vertical" width="600">\n'
         f"wheel `vesper_os/` (`vesper doctor` \u626b\u63cf\u5305\u5185 `{wheel_count}` \u4e2a\u6838\u5fc3\u6587\u4ef6).\n"
-        "Conformance: `153/153` (`68` \u6761 `hook_guard`, `22` \u6761 `pager_exec`, `32` \u6761 `policy_ir`, "
-        "`17` \u6761 `cockpit_http`, `14` \u6761 `ablate_scoring`).\n\n"
+        "Conformance: `173/173` (`68` \u6761 `hook_guard`, `30` \u6761 `pager_exec`, `32` \u6761 `policy_ir`, "
+        "`17` \u6761 `cockpit_http`, `14` \u6761 `ablate_scoring`, `12` \u6761 `vtx`).\n\n"
         f"```sh\nuv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v{ver}\n"
         f"{cli_block}\n```\n",
         encoding="utf-8",
@@ -252,14 +253,15 @@ class TestDocParityMechanicalGate(unittest.TestCase):
 
         report = doc_parity_lint.scan_doc_parity(REPO_ROOT)
         self.assertTrue(report.ok, msg=[v.to_dict() for v in report.violations])
-        self.assertEqual(report.version, "0.0.15")
+        self.assertEqual(report.version, "0.0.16")
         self.assertEqual(report.wheel_scanned_files, 62)
-        self.assertEqual(report.conformance_counts["total"], 161)
+        self.assertEqual(report.conformance_counts["total"], 173)
         self.assertEqual(report.conformance_counts["hook_guard_vectors.json"], 68)
         self.assertEqual(report.conformance_counts["pager_exec_vectors.json"], 30)
         self.assertEqual(report.conformance_counts["policy_ir_vectors.json"], 32)
         self.assertEqual(report.conformance_counts["cockpit_http_vectors.json"], 17)
         self.assertEqual(report.conformance_counts["ablate_scoring_vectors.json"], 14)
+        self.assertEqual(report.conformance_counts["vtx_vectors.json"], 12)
 
         proc = subprocess.run(
             [

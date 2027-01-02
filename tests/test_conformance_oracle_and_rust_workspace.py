@@ -1,7 +1,7 @@
 """M0 regression gate for VesperOS 0.0.x re-baseline:
 - Archived 10 v1.x experimental modules in `contrib/labs/` (with `07_context/` intact at 1,476 LOC);
-- 5 pure-ASCII cross-language black-box conformance vector suites (`>= 132` vectors) + `run_oracle.py`;
-- Zero-network Rust `0.0.15` Cargo workspace (`Cargo.toml`, `deny.toml`, 5 crates, 0 banned network crates).
+- 6 pure-ASCII cross-language black-box conformance vector suites (`>= 132` vectors) + `run_oracle.py`;
+- Zero-network Rust `0.0.16` Cargo workspace (`Cargo.toml`, `deny.toml`, 5 crates, 0 banned network crates).
 """
 
 from __future__ import annotations
@@ -45,6 +45,7 @@ EXPECTED_SUITE_MINIMA = {
     "policy_ir_vectors.json": 25,
     "cockpit_http_vectors.json": 15,
     "ablate_scoring_vectors.json": 12,
+    "vtx_vectors.json": 12,
 }
 
 BANNED_NETWORK_CRATES = frozenset(
@@ -110,7 +111,7 @@ class TestV40M0ConformanceAndRustWorkspace(unittest.TestCase):
         self.assertEqual([b for b in deny_toml if b >= 128], [], msg="Non-ASCII in deny.toml")
 
         cargo_txt = cargo_toml.decode("ascii")
-        self.assertIn('version = "0.0.15"', cargo_txt)
+        self.assertIn('version = "0.0.16"', cargo_txt)
         self.assertIn('license = "Apache-2.0"', cargo_txt)
         self.assertIn("lto = true", cargo_txt)
         self.assertIn("codegen-units = 1", cargo_txt)
@@ -155,13 +156,13 @@ class TestV40M0ConformanceAndRustWorkspace(unittest.TestCase):
             ("python/03_guards/activation_manager.py", act_mod.VESPER_VERSION),
             ("python/04_cockpit/cockpit_server.py", cockpit_mod.VESPER_VERSION),
         ):
-            self.assertEqual(actual, "0.0.15", msg=f"{mod_name} version {actual!r} != '0.0.15'")
+            self.assertEqual(actual, "0.0.16", msg=f"{mod_name} version {actual!r} != '0.0.16'")
 
-        self.assertIn('version = "0.0.15"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('version = "0.0.15"', (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-        self.assertIn("v0.0.15", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
-        self.assertIn("v0.0.15", (REPO_ROOT / "README.zh-CN.md").read_text(encoding="utf-8"))
-        self.assertIn("## [0.0.15]", (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.0.16"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('version = "0.0.16"', (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertIn("v0.0.16", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn("v0.0.16", (REPO_ROOT / "README.zh-CN.md").read_text(encoding="utf-8"))
+        self.assertIn("## [0.0.16]", (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

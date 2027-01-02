@@ -2,24 +2,29 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v0.0.15` · `Layer 2.5 Bidirectional Chokepoint Customs` · `100% Python Stdlib + Zero-Network Rust Workspace` · `Zero Python Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License (Python)` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
+`v0.0.16` · `Layer 2.5 Bidirectional Chokepoint Customs` · `100% Python Stdlib + Zero-Network Rust Workspace` · `Zero Python Runtime & Build Dependencies` · `Host-Agnostic` · `Local-First` · `MIT License (Python)` · [Changelog](CHANGELOG.md) · English | [简体中文](README.zh-CN.md)
 
-> VesperOS v0.0.15 is **Layer 2.5 — the local bidirectional chokepoint customs** sitting between **Layer 2 (autonomous coding agent hosts: Claude Code, Codex, Cursor, Antigravity, or any generic JSON hook/CLI client)** and **Layer 3 (local OS processes, filesystem, and the model context window)**. It combines deterministic `<= 19.0 ms` Python safety guardrails with a zero-network Rust `0.0.15` single binary (`<= 2.5 ms` G1-G8 zero-mangling outbound hook across Claude Code and Cursor camelCase hooks, SHA-256 CAS + Dual-FTS5 lossless return pager with 3-strike retry circuit breaker, `< 5 s` 7-day transcript waste & near-miss audit `vesper up`, and cache-honest `vesper card`/`gain` SVG badge), a zero-config `38`-lock Mechanical Displacement Receipt (`vesper rules`), lossless context slimming, a Poteto self-evolution loop, an anti-recursion multi-model CLI council, and a `127.0.0.1` 5-lock read-only cockpit.
+> VesperOS v0.0.16 is **Layer 2.5 — the local bidirectional chokepoint customs** sitting between **Layer 2 (autonomous coding agent hosts: Claude Code, Codex, Cursor, Antigravity, or any generic JSON hook/CLI client)** and **Layer 3 (local OS processes, filesystem, and the model context window)**. It pairs deterministic `<= 19.0 ms` Python safety guardrails and a zero-network Rust `0.0.16` single binary (`<= 2.5 ms` G1-G8 zero-mangling outbound hook across Claude Code and Cursor camelCase hooks, SHA-256 CAS + Dual-FTS5 lossless return pager with 3-strike retry circuit breaker, `< 5 s` 7-day transcript waste & near-miss audit `vesper up`, and cache-honest `vesper card`/`gain` SVG badge) with **Layer 2.5 `VTX` speculative capability transactions (`vesper tx`)** — **"Undo the agent's changes. Keep yours."** — plus a zero-config `38`-lock Mechanical Displacement Receipt (`vesper rules`), lossless context slimming, a Poteto self-evolution loop, an anti-recursion multi-model CLI council, and a `127.0.0.1` 5-lock read-only cockpit.
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.15
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.16
 # 1. Run 5s Python context check + 2 live safety & log-folding drills (add --activate to arm shims):
 vesper up
-# 2. Open the 127.0.0.1 5-lock read-only cockpit (or export an offline 0600 HTML snapshot):
+# 2. Run speculative VTX transactions ("Undo the agent's changes. Keep yours."):
+vesper tx run -- pytest -q
+vesper tx undo <TX_ID> --dry-run
+vesper tx undo <TX_ID> --verify-cmd "pytest -q"
+vesper tx read <TX_ID> --lines 1:80 --verify
+# 3. Open the 127.0.0.1 5-lock read-only cockpit (or export an offline 0600 HTML snapshot):
 vesper ui
 vesper ui --export-html /tmp/vesper_cockpit.html
-# 3. Page out oversized build/test logs losslessly and stop retry loops:
+# 4. Page out oversized build/test logs losslessly and stop retry loops:
 vesper exec -- pytest -q
 vesper page <PAGE_ID> --lines 1:80
-# 4. Inspect Turn-0 context tax and slim MEMORY.md, SKILL.md, or 4-client rule files reversibly:
+# 5. Inspect Turn-0 context tax and slim MEMORY.md, SKILL.md, or 4-client rule files reversibly:
 vesper xray . --share --svg context_card.svg
 vesper slim memory MEMORY.md --plan && vesper slim memory MEMORY.md --apply
-# 5. Run the Poteto evolution loop and zero-key heterogeneous multi-model review:
+# 6. Run the Poteto evolution loop and zero-key heterogeneous multi-model review:
 vesper evolve ruminate --sessions-dir ~/.claude/projects
 vesper evolve principles --workspace .
 vesper council review --diff patch.diff --author-vendor anthropic --require-heterogeneous
@@ -38,25 +43,38 @@ vesper council review --diff patch.diff --author-vendor anthropic --require-hete
 
 ---
 
-## 7 Core Porcelain Workflows (`v0.0.15`)
+## Core Porcelain Workflows (`v0.0.16`)
 
-Running bare `vesper` prints a 12-line zero-write status card showing detected local CLIs, static startup rule bytes, and guardrail activation state. `vesper --help` organizes the CLI into 7 workflows (`vesper --help-all` prints all 70+ plumbing commands):
+Running bare `vesper` prints a 12-line zero-write status card showing detected local CLIs, static startup rule bytes, and guardrail activation state. `vesper --help` organizes the CLI into clear workflows (`vesper --help-all` prints all 70+ plumbing commands):
 
 | # | Workflow | Primary Commands | What It Does |
 | :--- | :--- | :--- | :--- |
 | **1** | **Onboarding (`up` / `down`)** | `vesper up [--activate --preset recommended]`, `vesper down` | Runs a 5-second read-only Context X-Ray plus 2 live drills (blocking a synthetic `rm -rf` decoy via `-B -S redline_guard.py` and folding a 20 KB failing test log with SHA-256 readback). Optionally arms 13 write shims transactionally and removes them cleanly with `vesper down`. |
-| **2** | **Local Cockpit (`ui`)** | `vesper ui [--port 0] [--idle-timeout 1800] [--export-html PATH]` | Serves a `127.0.0.1` read-only dark graphite instrument view with 5 real-data cards (Guardrails, Split-Pane Folded vs Raw Log Inspector, Context X-Ray 3-Ledger Receipt, Undo & Slim Journals, Poteto Evolution & Council Status) or writes a standalone `0600` offline HTML snapshot. |
-| **3** | **Output Pager (`exec` / `page`)** | `vesper exec -- <cmd>`, `vesper run -- <cmd>`, `vesper page <id>` | Captures oversized command output at the process boundary (`>= 4096 B` or `>= 80` lines), saves the exact raw stream under `<state_dir>/pages/` with SHA-256 verification, returns a `<= 1400 B` high-signal failure slice, and trips a deterministic retry breaker (exit `125`) after repeated identical failures on an unchanged workspace. |
-| **4** | **Context X-Ray & Slimmers (`xray` / `slim`)** | `vesper xray [path] --share --svg card.svg`, `vesper slim memory\|skills\|rules\|undo\|status` | Audits Turn-0 startup disk bytes, skills, MCP servers, duplicates, and KV-cache breakers with zero disk writes. Offloads non-pinned `MEMORY.md` entries with SHA-256 byte conservation, marks `SKILL.md` files `disable-model-invocation: true`, renders 4-client managed rule blocks (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `GEMINI.md`), and rolls back any transaction conflict-safely with `vesper slim undo --latest`. |
-| **5** | **Poteto Evolution (`evolve`)** | `vesper evolve ruminate\|ablate\|principles\|init` | Mines recurring agent friction from local session logs, runs blind position-swapped A/B rule ablation, and gates `PRINCIPLES.md` and `GOALS.md` against vague rules, placeholder targets, and byte/line bloat. |
-| **6** | **Multi-Model Council (`council`)** | `vesper council models\|ask\|review` | Invokes installed local agent CLIs (`claude`, `codex`, `gemini`, or trusted config entries) with zero API keys, hard recursion-depth fuses, stdin EOF, bounded output capture, and process-group timeout cleanup. Emits SHA-256 signed review receipts separating `heterogeneous_verified` from `same_vendor_advisory`. |
-| **7** | **Guardrails, Hardening & Undo** | `vesper doctor`, `vesper harden`, `vesper audit`, `vesper rules`, `vesper undo` | Checks live coverage (`--require-active`), hardens static defense files reversibly (`uchg`/`chattr +i` with `chmod a-w` fallback), compiles mechanical prompt clauses into G8 Zero-ACE declarative IR, and provides 10-minute APFS CoW snapshots plus 30-day same-volume tombstones. |
+| **2** | **Speculative Transactions (`tx`)** | `vesper tx run\|undo\|read\|status` | **"Undo the agent's changes. Keep yours."** Wraps commands in an `L0` (`0` disk pre-snapshots, `0 B` undo staging) or `L1` (APFS `clonefile(2)` / portable CoW staging, `O(\|Delta\|)` pruned undo ring `DAR = 1.0x`, `> max_deletes` exit `70` auto-abort) transaction with macOS Seatbelt capability isolation (`macos_seatbelt`) or honest portable CoW gating (`portable_tx_gate`), `19+1` MVCC human-edit protection (`UNDONE` vs `UNDONE_PARTIAL_MVCC`, `--dry-run`, conflict diff disclosure, `--verify-cmd` `deliverable_ready` gate, `--depends-on` exit `75` lineage invalidation), and `O(1)`-memory unified CAS causal anchor folding (`0` MCP schema tokens). |
+| **3** | **Local Cockpit (`ui`)** | `vesper ui [--port 0] [--idle-timeout 1800] [--export-html PATH]` | Serves a `127.0.0.1` read-only dark graphite instrument view with 5 real-data cards (Guardrails, Split-Pane Folded vs Raw Log Inspector, Context X-Ray 3-Ledger Receipt, Undo & Slim Journals, Poteto Evolution & Council Status) or writes a standalone `0600` offline HTML snapshot. |
+| **4** | **Output Pager (`exec` / `page`)** | `vesper exec -- <cmd>`, `vesper run -- <cmd>`, `vesper page <id>` | Captures oversized command output at the process boundary (`>= 4096 B` or `>= 80` lines), saves the exact raw stream under `<state_dir>/pages/` and unified CAS with SHA-256 verification, returns a `<= 1400 B` high-signal failure slice, and trips a deterministic retry breaker (exit `125`) after repeated identical failures on an unchanged workspace. |
+| **5** | **Context X-Ray & Slimmers (`xray` / `slim`)** | `vesper xray [path] --share --svg card.svg`, `vesper slim memory\|skills\|rules\|undo\|status` | Audits Turn-0 startup disk bytes, skills, MCP servers, duplicates, and KV-cache breakers with zero disk writes. Offloads non-pinned `MEMORY.md` entries with SHA-256 byte conservation, marks `SKILL.md` files `disable-model-invocation: true`, renders 4-client managed rule blocks (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `GEMINI.md`), and rolls back any transaction conflict-safely with `vesper slim undo --latest`. |
+| **6** | **Poteto Evolution (`evolve`)** | `vesper evolve ruminate\|ablate\|principles\|init` | Mines recurring agent friction from local session logs, runs blind position-swapped A/B rule ablation, and gates `PRINCIPLES.md` and `GOALS.md` against vague rules, placeholder targets, and byte/line bloat. |
+| **7** | **Multi-Model Council (`council`)** | `vesper council models\|ask\|review` | Invokes installed local agent CLIs (`claude`, `codex`, `gemini`, or trusted config entries) with zero API keys, hard recursion-depth fuses, stdin EOF, bounded output capture, and process-group timeout cleanup. Emits SHA-256 signed review receipts separating `heterogeneous_verified` from `same_vendor_advisory`. |
+| **8** | **Guardrails, Hardening & Undo** | `vesper doctor`, `vesper harden`, `vesper audit`, `vesper rules`, `vesper undo` | Checks live coverage (`--require-active`) and `vtx_capability_backend`, hardens static defense files reversibly (`uchg`/`chattr +i` with `chmod a-w` fallback), compiles mechanical prompt clauses into G8 Zero-ACE declarative IR, and provides 10-minute APFS CoW snapshots plus 30-day same-volume tombstones. |
+
+---
+
+## Layer 2.5 `VTX` Speculative Capability Transactions (`vesper tx`)
+
+**"Undo the agent's changes. Keep yours."** When an agent modifies `20` files and you edit `1` of them afterwards, `vesper tx undo <tx_id>` reverts the `19` uncontended agent files byte-for-byte (`pre_sha256` verified), keeps your `1` edited file untouched (`0` clobber), and reports side-by-side status honesty:
+
+- **Clean full revert (`0` conflicts)**: `status = "UNDONE"`, `reverted_count = 20`, `conflict_count = 0`, `review_required = false`.
+- **Partial MVCC revert (`>= 1` conflict preserved)**: `status = "UNDONE_PARTIAL_MVCC"`, `reverted_count = 19`, `conflict_count = 1`, `review_required = true` (`"Partial undo: 19 file(s) reverted, 1 conflict preserved for review"`), archiving the pre-transaction baseline under `<state_dir>/vtx/conflicts/<tx_id>/` and printing a bounded unified diff summary so mixed edits inside the skipped file are visible immediately. Undo preserves the whole conflicted file, including any agent edits it still contains.
+- **Pre-undo preview & post-undo project verification (`--dry-run` & `--verify-cmd`)**: `vesper tx undo <tx_id> --dry-run` inspects on-disk hashes with zero writes to list `would_revert` and `would_preserve_conflicts`. Passing `--verify-cmd "<check>"` runs your build or test check after revert (exiting `76` on check failure) and sets `deliverable_ready = true` strictly when `conflict_count == 0` and `verification_status == "passed"`.
+- **Kernel capability envelope & honest cross-OS reporting**: On macOS with the Rust binary (`cap_backend = "macos_seatbelt"`), `vesper tx run` generates an ephemeral `0600` XNU Seatbelt profile outside `<workspace>` (`0` workspace dotfiles), denying `.env` secret reads (while keeping `stat`/`lstat` open so `git status` and file watchers work), `.git/hooks` and `~/.local/bin` persistence writes, non-loopback network outbound, and `localhost:9233` host Chrome CDP port access. On Linux or pure-Python wheel installs, `vesper tx` reports `cap_backend = "portable_tx_gate"` and enforces CoW staging plus post-execution blast-radius and `.git/hooks`/`.git/config` rollback without faking kernel isolation.
+- **Zero-disk-staging `L0`, `DAR = 1.0x` `L1`, and `O(1)`-memory unified CAS folding**: `--tier L0` writes `0` disk pre-snapshots (`0 B` undo staging). Seatbelt denies workspace writes directly. The portable gate holds managed pre-images in memory for rollback. `--tier L1` skips `.gitignore`d trees (`node_modules/`, `target/`), aborts mass deletes above `--max-deletes` (`exit 70`), prunes untouched pre-images to `O(|Delta|)` changed files (`DAR = 1.0x`), blocks stale downstream `--depends-on` chains (`exit 75`), and folds oversized logs in `O(1)` memory into unified SHA-256 CAS (`10/10` mid-log hard-fault and high-risk `exit 0` warning anchor retention on the localization suite, `< 2 ms` `vesper tx read --verify` and `vesper page --verify` readback, `0` MCP schema startup tokens).
 
 ---
 
 ## 5-Step Poteto Self-Evolution Loop
 
-Instead of accumulating unverified prompt rules across months of sessions, VesperOS v0.0.15 runs an auditable 5-step engineering loop:
+Instead of accumulating unverified prompt rules across months of sessions, VesperOS v0.0.16 runs an auditable 5-step engineering loop:
 
 1. **Ruminate (`vesper evolve ruminate`)**: Scans local session JSONL transcripts read-only, pairs assistant outputs with user corrections, redacts secrets and `/Users/<name>` paths, and promotes only friction signatures seen across `>= 2` distinct sessions. Never modifies user rule files.
 2. **Principles & Goals Gate (`vesper evolve init` / `vesper evolve principles`)**: Enforces binary trade-off phrasing (`A over B`) in `PRINCIPLES.md`, 4-element anti-gaming fields (`Baseline`, `Target`, `Metric`, `Guardrail`, rejecting `TBD`/`TODO`/`N/A`) in `GOALS.md`, and hard `<= 100` line / `<= 6000 B` caps on both files.
@@ -113,6 +131,7 @@ VesperOS enforces physical boundaries in pure stdlib code and states its exact l
 - **Layer 2.5 (VesperOS — Local Bidirectional Chokepoint Customs)**:
   - **Downward Outbound Customs (`vesper-guard` / `python/03_guards`, `<= 2.5 ms` Rust, `68/68` parity)**: Deterministic G1-G8 and `Stop` inspection before OS execution with **Zero Command Mangling** (`Allow` and `Neutral` emit `0` `updatedInput` mutations so host approval flows never break), 13-utility write + PAX/ZIP Zip-Slip and symlink defense, and monotonic prompt-budget ceilings.
   - **Upward Return Customs (`vesper-ctx` / `python/02_kernel`, `30/30` parity, `< 1.0 ms` Dual-FTS5)**: Lossless output folding (`>= 4 KB` or `>= 80` lines -> `<= 1.4 KB` pinned diagnostics + `[...elided Lx-Ly...]`), storing both `exit 0` and non-zero runs in SHA-256 CAS with `< 1.0 ms` `porter`+`trigram` RRF `vesper search`, exact `vesper page` readback, 4 unconditional passthrough locks, and 3rd-identical-failure `exit 125` retry circuit breaking.
+  - **Speculative Capability Transactions (`crates/vesper/src/vtx` / `python/02_kernel/vtx_portable.py`, `12/12` parity)**: Ephemeral macOS Seatbelt capability isolation (`macos_seatbelt`) with honest portable CoW transaction gating (`portable_tx_gate`), `L0` read-only runs with `0 B` undo staging, `L1` APFS `clonefile(2)` CoW staging pruned to `O(|Delta|)` changed files (`DAR = 1.0x`), blast-radius auto-abort (`exit 70`), `19+1` MVCC human-edit preservation (`UNDONE_PARTIAL_MVCC`, `--dry-run`, conflict diff disclosure, `--verify-cmd` `deliverable_ready` gate, `--depends-on` `exit 75`), and unified CAS two-priority causal anchor folding.
   - **Shared `vesper-core` Spine + Tactical & Evolution Surfaces (`python/07_context`, `python/08_evolve`, `vesper-hud`, `python/04_cockpit`)**: `O_NOFOLLOW` `0600` atomic I/O, SHA-256 CAS `blobs/`, SQLite WAL `state.sqlite`, `events.jsonl`, Zero-ACE `PolicyIR`, `vesper up` (`< 5 s` 7-day waste & redacted near-miss audit + 3 sandbox drills), `vesper card`/`gain` (cache-honest `1.0x`/`0.10x` dark SVG ledger), `vesper xray`/`slim`, `vesper ui` (5-lock `127.0.0.1` read-only cockpit), and `vesper evolve`/`council`.
 - **Layer 3 (Local OS Processes, Filesystem & Context Window)** = macOS / Linux processes and PATH shims, Git workspace and protected files, zero-network Cargo lock (`deny.toml`), and model context / 5h quota budget.
 
@@ -123,12 +142,12 @@ Strictly built on **macOS / Linux + Git + Python 3.9+ stdlib** (`requires = []`,
 | Layer | Directory | Contents |
 | :--- | :--- | :--- |
 | **Guardrails & Arbitration** | `python/03_guards/` | `redline_guard` (`_redline_ast`, `_redline_crypto`, `_redline_g3`, `_redline_g8`, `_redline_policy`, `_redline_prompt_budget`, `_redline_write_targets`), `activation_manager`, `hardening_manager`, `shim_generator`, `heal_arbiter`, `undo_journal` (10-min snapshots + 30-day same-volume tombstones), `escalation_triage`, `evolution_guard`, `privacy_lint`, `doc_parity_lint`, `fast_verify` |
-| **Kernel & Contracts** | `python/01_contracts/`, `python/02_kernel/` | 11 JSON schemas & runtime lock contracts (`builtin_mechanical_catalog.json`), `_cli_handlers`, `ledger_spine` (`up`/`down` + `ledger.jsonl`), `output_pager` (`exec`/`page`/retry breaker/skill & rule slimmers), `adapters`, `constitution_compiler`, `fast_scan_cache` |
+| **Kernel & Contracts** | `python/01_contracts/`, `python/02_kernel/` | 11 JSON schemas & runtime lock contracts (`builtin_mechanical_catalog.json`), `_cli_handlers`, `ledger_spine` (`up`/`down` + `ledger.jsonl`), `vtx_portable` (`vesper tx` portable CoW & MVCC engine), `output_pager` (`exec`/`page`/retry breaker/skill & rule slimmers), `adapters`, `constitution_compiler`, `fast_scan_cache` |
 | **Context X-Ray & Slimmer** | `python/07_context/` | Zero-write 3-ledger `context_xray` (disk static, optional session telemetry, recoverable preview + SVG card) and SHA-256 conserved `memory_slimmer` |
 | **Self-Evolution & Council** | `python/08_evolve/` | `poteto_loop` (`ruminate`, `ablate`, `principles`, `init`) and zero-key anti-recursion `model_council` (`models`, `ask`, `review`) |
 | **Cockpit** | `python/04_cockpit/` | `cockpit_server` (127.0.0.1 5-lock read-only UI & `--export-html`) |
 | **Rule Source & Engines** | `python/00_constitution/`, `python/05_engines/`, `python/06_playbooks/` | `redlines.json`; prompt-to-code `rule_receipt`, `rule_crystallizer`, `_rule_lexicon`, `mutation_tester`; `prompt_to_code_extraction.md` |
-| **Rust Workspace & Conformance** | `crates/`, `conformance/`, `contrib/labs/` | Zero-network Rust `0.0.15` Cargo workspace (`vesper-core`, `vesper-guard`, `vesper-ctx`, `vesper-hud`, `vesper` + `deny.toml`); 5 black-box JSON suites (`161/161` conformance vectors: `68` `hook_guard` with optional strict Rust hook comparison, `30` `pager_exec` with `--rust-pager` verification, `32` `policy_ir`, `17` `cockpit_http`, and `14` `ablate_scoring`); archived early prototypes (`contrib/labs/`) |
+| **Rust Workspace & Conformance** | `crates/`, `conformance/`, `contrib/labs/` | Zero-network Rust `0.0.16` Cargo workspace (`vesper-core`, `vesper-guard`, `vesper-ctx`, `vesper-hud`, `vesper` + `deny.toml`); 6 black-box JSON suites (`173/173` conformance vectors: `68` `hook_guard` with optional strict Rust hook comparison, `30` `pager_exec` with `--rust-pager` verification, `32` `policy_ir`, `17` `cockpit_http`, `14` `ablate_scoring`, and `12` `vtx`); archived early prototypes (`contrib/labs/`) |
 
 ---
 
@@ -145,8 +164,8 @@ target/release/vesper up --sessions-dir /path/to/sessions --days 7 --json
 ```
 
 ```sh
-# Option A: Install pinned v0.0.15 release from GitHub with uv
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.15
+# Option A: Install pinned v0.0.16 release from GitHub with uv
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.16
 
 # Option B: Clone locally and install offline
 git clone https://github.com/vanceship/vesper-os.git
@@ -194,7 +213,13 @@ vesper ui --export-html /tmp/cockpit.html --json
 vesper doctor --json && vesper doctor --require-active --json
 vesper down --json
 
-# 2. Output paging, retry breaker, Dual-FTS5 search, and cache-honest tactical card
+# 2. VTX speculative transactions, output paging, retry breaker, Dual-FTS5 search, and tactical card
+vesper tx run -- pytest -q
+vesper tx run --tier L0 -- git status
+vesper tx undo <TX_ID> --dry-run
+vesper tx undo <TX_ID> --verify-cmd "pytest -q" --json
+vesper tx read <TX_ID> --lines 1:80 --verify
+vesper tx status --limit 10 --json
 vesper exec -- pytest -q
 vesper page <PAGE_ID> --lines 1:80
 vesper page <PAGE_ID> --grep FAILED

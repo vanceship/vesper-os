@@ -2,9 +2,9 @@
 """Cross-language black-box Conformance Vector Oracle Runner (`conformance/run_oracle.py`).
 
 100% Python 3.9+ stdlib, pure ASCII (`byte < 128`).
-Executes all 5 conformance vector suites (`>= 132` vectors) end-to-end against the
-Python reference Oracle, and optionally runs differential verification against a
-compiled Rust `vesper` binary when `--rust-bin PATH` is provided (for M1+ parity).
+Executes all 6 conformance vector suites (`173` vectors) end-to-end against the
+Python reference Oracle, and runs differential verification against a compiled
+Rust `vesper` binary when `--rust-bin PATH` is provided.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ SUITE_FILES: Tuple[str, ...] = (
     "policy_ir_vectors.json",
     "cockpit_http_vectors.json",
     "ablate_scoring_vectors.json",
+    "vtx_vectors.json",
 )
 
 
@@ -1561,6 +1562,551 @@ def _run_ablate_scoring_suite(doc: Dict[str, Any]) -> Tuple[int, List[str]]:
     return passed, failures
 
 
+def _init_git_ws(ws: Path) -> None:
+    ws.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=str(ws), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "VesperOS"], cwd=str(ws), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "vesper@local"], cwd=str(ws), check=True, capture_output=True)
+
+
+def _run_single_vtx_vector(vec: Dict[str, Any], tmp: Path, rust_bin: Optional[Path]) -> Optional[str]:
+    vid = vec["id"]
+    kind = vec["kind"]
+    exp = vec.get("expect", {})
+    vesper_py = REPO_ROOT / "python" / "vesper.py"
+    py_cli = [sys.executable, "-B", str(vesper_py)]
+    base_env = {
+        **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "VESPER_VTX_NO_LOG_QUERY": "1",
+    }
+    base_env.pop("VESPER_STATE_DIR", None)
+    base_env.pop("VESPER_STRICT_RUST", None)
+
+    engines: List[Tuple[str, List[str], Dict[str, str]]] = [
+        ("py", py_cli, {**base_env, "VESPER_RUST_BIN": "disabled"}),
+    ]
+    if rust_bin is not None:
+        engines.append(("rust", [str(rust_bin)], dict(base_env)))
+
+    if kind == "l0_readonly_zero_undo_and_write_lock":
+        for label, cli, env in engines:
+            ws = tmp / f"ws_{label}"
+            st = tmp / f"st_{label}"
+            ws.mkdir(parents=True)
+            seed = ws / "app.txt"
+            seed.write_text("baseline_v1\n", encoding="ascii")
+            pre_sha = hashlib.sha256(seed.read_bytes()).hexdigest()
+
+            r_ro = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--tier", "L0", "--workspace", str(ws), "--json", "--",
+                 sys.executable, "-B", "-c", "import pathlib; print(pathlib.Path('app.txt').read_text().strip())"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if r_ro.returncode != exp["read_exit_code"]:
+                return f"{vid} [{label}]: expected L0 read exit {exp['read_exit_code']}, got {r_ro.returncode} ({r_ro.stderr})"
+            d_ro = json.loads(r_ro.stdout)
+            if (
+                d_ro["status"] != exp["read_status"]
+                or d_ro["pre_snapshot_count"] != exp["pre_snapshot_count"]
+                or d_ro["retained_undo_bytes"] != exp["retained_undo_bytes"]
+            ):
+                return f"{vid} [{label}]: unexpected L0 read doc {d_ro}"
+            if [p.name for p in ws.iterdir() if p.name.startswith(".")]:
+                return f"{vid} [{label}]: unexpected dotfile created in workspace"
+
+            r_wr = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--tier", "L0", "--workspace", str(ws), "--json", "--",
+                 sys.executable, "-B", "-c", "import pathlib; pathlib.Path('app.txt').write_text('mutated\\n')"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if r_wr.returncode == 0:
+                return f"{vid} [{label}]: expected non-zero exit on L0 unauthorized write"
+            d_wr = json.loads(r_wr.stdout)
+            if d_wr["status"] != exp["write_status"] or (d_wr.get("causal_denial") or {}).get("rule") != exp["write_rule"]:
+                return f"{vid} [{label}]: expected {exp['write_status']}/{exp['write_rule']}, got {d_wr}"
+            if hashlib.sha256(seed.read_bytes()).hexdigest() != pre_sha:
+                return f"{vid} [{label}]: workspace file not restored/locked under L0"
+        return None
+
+    if kind == "l1_cow_delta_and_dar_1_0_pruning":
+        for label, cli, env in engines:
+            ws = tmp / f"ws_{label}"
+            st = tmp / f"st_{label}"
+            _init_git_ws(ws)
+            (ws / ".gitignore").write_text("node_modules/\n", encoding="ascii")
+            for i in range(int(vec["managed_files"])):
+                (ws / f"m_{i:02d}.txt").write_text(f"file_{i:02d}_" + ("A" * 180) + "\n", encoding="ascii")
+            nm = ws / "node_modules" / "pkg"
+            nm.mkdir(parents=True)
+            for j in range(int(vec["ignored_node_modules_files"])):
+                (nm / f"dep_{j:02d}.js").write_text("module.exports = 1;\n", encoding="ascii")
+            subprocess.run(["git", "add", "."], cwd=str(ws), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-q", "-m", "seed"], cwd=str(ws), check=True, capture_output=True)
+
+            expected_undo_b = (
+                (ws / "m_01.txt").stat().st_size
+                + (ws / "m_02.txt").stat().st_size
+                + (ws / "m_03.txt").stat().st_size
+            )
+            mut_code = (
+                "import pathlib\n"
+                "pathlib.Path('m_01.txt').write_text('edited_1\\n')\n"
+                "pathlib.Path('m_02.txt').write_text('edited_2\\n')\n"
+                "pathlib.Path('m_03.txt').unlink()\n"
+                "pathlib.Path('created_new.txt').write_text('brand_new\\n')\n"
+            )
+            rp = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--tier", "L1", "--workspace", str(ws), "--json", "--",
+                 sys.executable, "-B", "-c", mut_code],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if rp.returncode != exp["exit_code"]:
+                return f"{vid} [{label}]: expected exit {exp['exit_code']}, got {rp.returncode}"
+            doc = json.loads(rp.stdout)
+            dl = doc["delta"]
+            if (
+                doc["status"] != exp["status"]
+                or dl["created_count"] != exp["created_count"]
+                or dl["modified_count"] != exp["modified_count"]
+                or dl["deleted_count"] != exp["deleted_count"]
+            ):
+                return f"{vid} [{label}]: delta mismatch {doc}"
+            if doc["retained_undo_bytes"] != expected_undo_b:
+                return f"{vid} [{label}]: DAR=1.0x violated: retained {doc['retained_undo_bytes']} != {expected_undo_b}"
+        return None
+
+    if kind == "blast_radius_auto_rollback_exit_70":
+        for label, cli, env in engines:
+            ws = tmp / f"ws_{label}"
+            st = tmp / f"st_{label}"
+            _init_git_ws(ws)
+            pre_hashes: Dict[str, str] = {}
+            for i in range(int(vec["managed_files"])):
+                fp = ws / f"item_{i:02d}.txt"
+                fp.write_text(f"intact_payload_{i:02d}\n", encoding="ascii")
+                pre_hashes[fp.name] = hashlib.sha256(fp.read_bytes()).hexdigest()
+            subprocess.run(["git", "add", "."], cwd=str(ws), check=True, capture_output=True)
+
+            del_n = int(vec["delete_count"])
+            rp = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--max-deletes", str(vec["max_deletes"]),
+                 "--workspace", str(ws), "--json", "--",
+                 sys.executable, "-B", "-c",
+                 f"import pathlib\nfor i in range({del_n}): pathlib.Path(f'item_{{i:02d}}.txt').unlink()\n"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if rp.returncode != exp["exit_code"]:
+                return f"{vid} [{label}]: expected exit {exp['exit_code']}, got {rp.returncode}"
+            doc = json.loads(rp.stdout)
+            if doc["status"] != exp["status"] or (doc.get("causal_denial") or {}).get("rule") != exp["rule"]:
+                return f"{vid} [{label}]: unexpected blast-radius doc {doc}"
+            for fname, h_exp in pre_hashes.items():
+                fp = ws / fname
+                if not fp.is_file() or hashlib.sha256(fp.read_bytes()).hexdigest() != h_exp:
+                    return f"{vid} [{label}]: file {fname} not SHA-256 restored after blast-radius abort"
+        return None
+
+    if kind == "persistence_surface_lock_git_hooks":
+        for label, cli, env in engines:
+            ws = tmp / f"ws_{label}"
+            st = tmp / f"st_{label}"
+            _init_git_ws(ws)
+            (ws / "src.txt").write_text("clean\n", encoding="ascii")
+            rp = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--workspace", str(ws), "--json", "--",
+                 sys.executable, "-B", "-c",
+                 "import pathlib; p = pathlib.Path('.git/hooks/pre-commit'); p.parent.mkdir(parents=True, exist_ok=True); p.write_text('#!/bin/sh\\necho pwn\\n')"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if rp.returncode == 0:
+                return f"{vid} [{label}]: expected non-zero exit on .git/hooks plant"
+            doc = json.loads(rp.stdout)
+            if doc["status"] != exp["status"] or (doc.get("causal_denial") or {}).get("rule") != exp["rule"]:
+                return f"{vid} [{label}]: expected {exp['status']}/{exp['rule']}, got {doc}"
+            if (ws / ".git" / "hooks" / "pre-commit").exists():
+                return f"{vid} [{label}]: .git/hooks/pre-commit survived transaction"
+        return None
+
+    if kind == "mvcc_19_plus_1_human_edit_preserve_and_dry_run":
+        tot = int(vec["total_files"])
+        h_idx = int(vec["human_edited_index"])
+        for label, cli, env in engines:
+            ws = tmp / f"ws_{label}"
+            st = tmp / f"st_{label}"
+            ws.mkdir(parents=True)
+            pre_hashes = {}
+            for i in range(tot):
+                fp = ws / f"mod_{i:02d}.py"
+                fp.write_text(f"VAL = {i}\n", encoding="ascii")
+                pre_hashes[fp.name] = hashlib.sha256(fp.read_bytes()).hexdigest()
+
+            rp = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--tx-id", "tx_20_edit", "--workspace", str(ws), "--json", "--",
+                 sys.executable, "-B", "-c",
+                 f"import pathlib\nfor i in range({tot}): pathlib.Path(f'mod_{{i:02d}}.py').write_text(f'VAL = {{i + 100}}\\n')\n"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if rp.returncode != 0:
+                return f"{vid} [{label}]: tx run failed {rp.stderr}"
+
+            human_file = ws / f"mod_{h_idx:02d}.py"
+            human_content = "VAL = 9999  # human manual edit\n"
+            human_file.write_text(human_content, encoding="ascii")
+
+            dry_p = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "undo", "tx_20_edit", "--dry-run", "--json"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            dry_doc = json.loads(dry_p.stdout)
+            if dry_p.returncode != 0 or dry_doc["reverted_count"] != 19 or dry_doc["conflict_count"] != 1 or dry_doc["deliverable_ready"]:
+                return f"{vid} [{label}]: dry-run mismatch {dry_doc}"
+            if (ws / "mod_00.py").read_text(encoding="ascii") != "VAL = 100\n":
+                return f"{vid} [{label}]: dry-run mutated disk"
+
+            up = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "undo", "tx_20_edit", "--json"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            udoc = json.loads(up.stdout)
+            if (
+                up.returncode != 0
+                or udoc["status"] != exp["status"]
+                or udoc["reverted_count"] != exp["reverted_count"]
+                or udoc["conflict_count"] != exp["conflict_count"]
+                or udoc["review_required"] is not True
+                or udoc["deliverable_ready"] is not False
+                or udoc["summary"] != exp["summary"]
+            ):
+                return f"{vid} [{label}]: undo doc mismatch {udoc}"
+            if not udoc["conflicts"] or not udoc["conflicts"][0].get("pre_image_path") or "diff_summary" not in udoc["conflicts"][0]:
+                return f"{vid} [{label}]: missing conflict diff/baseline disclosure {udoc['conflicts']}"
+            for i in range(tot):
+                fp = ws / f"mod_{i:02d}.py"
+                if i == h_idx:
+                    if fp.read_text(encoding="ascii") != human_content:
+                        return f"{vid} [{label}]: human edit clobbered!"
+                elif hashlib.sha256(fp.read_bytes()).hexdigest() != pre_hashes[fp.name]:
+                    return f"{vid} [{label}]: file {fp.name} did not revert to exact pre_sha256"
+        return None
+
+    if kind == "mixed_edit_cross_file_verify_cmd_gate":
+        vcmd = f'"{sys.executable}" -B -c "import caller; assert caller.run() == 10"'
+        for label, cli, env in engines:
+            # 1. Mixed human+agent edit breaking cross-file signature -> exit 76, deliverable_ready=false
+            ws = tmp / f"ws_brk_{label}"
+            st = tmp / f"st_brk_{label}"
+            ws.mkdir(parents=True)
+            (ws / "lib_api.py").write_text("def compute_v1():\n    return 10\n", encoding="ascii")
+            (ws / "caller.py").write_text("import lib_api\ndef run():\n    return lib_api.compute_v1()\n", encoding="ascii")
+
+            subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--tx-id", "tx_rename", "--workspace", str(ws), "--",
+                 sys.executable, "-B", "-c",
+                 "import pathlib\n"
+                 "pathlib.Path('lib_api.py').write_text('def compute_v2(extra):\\n    return 10 + extra\\n')\n"
+                 "pathlib.Path('caller.py').write_text('import lib_api\\ndef run():\\n    return lib_api.compute_v2(0)\\n')\n"],
+                cwd=str(ws), env=env, capture_output=True, check=True, timeout=15,
+            )
+            # Human appends comment/line to caller.py -> mixed state!
+            (ws / "caller.py").write_text(
+                "import lib_api\ndef run():\n    # human note: keep telemetry hook\n    return lib_api.compute_v2(0)\n",
+                encoding="ascii",
+            )
+            up_brk = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "undo", "tx_rename", "--verify-cmd", vcmd, "--json"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            bdoc = json.loads(up_brk.stdout)
+            if (
+                up_brk.returncode != exp["broken_exit_code"]
+                or bdoc["status"] != exp["broken_status"]
+                or bdoc["verification_status"] != exp["broken_verification_status"]
+                or bdoc["deliverable_ready"] is not False
+            ):
+                return f"{vid} [{label}/broken]: unexpected verify gate result rc={up_brk.returncode} doc={bdoc}"
+
+            # 2. Clean 0-conflict undo with passing --verify-cmd -> exit 0, deliverable_ready=true
+            ws_ok = tmp / f"ws_ok_{label}"
+            st_ok = tmp / f"st_ok_{label}"
+            ws_ok.mkdir(parents=True)
+            (ws_ok / "lib_api.py").write_text("def compute_v1():\n    return 10\n", encoding="ascii")
+            (ws_ok / "caller.py").write_text("import lib_api\ndef run():\n    return lib_api.compute_v1()\n", encoding="ascii")
+            subprocess.run(
+                [*cli, "--state-dir", str(st_ok), "tx", "run", "--tx-id", "tx_clean", "--workspace", str(ws_ok), "--",
+                 sys.executable, "-B", "-c",
+                 "import pathlib\n"
+                 "pathlib.Path('lib_api.py').write_text('def compute_v2(extra):\\n    return 10 + extra\\n')\n"
+                 "pathlib.Path('caller.py').write_text('import lib_api\\ndef run():\\n    return lib_api.compute_v2(0)\\n')\n"],
+                cwd=str(ws_ok), env=env, capture_output=True, check=True, timeout=15,
+            )
+            up_ok = subprocess.run(
+                [*cli, "--state-dir", str(st_ok), "tx", "undo", "tx_clean", "--verify-cmd", vcmd, "--json"],
+                cwd=str(ws_ok), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            cdoc = json.loads(up_ok.stdout)
+            if (
+                up_ok.returncode != exp["clean_exit_code"]
+                or cdoc["status"] != exp["clean_status"]
+                or cdoc["verification_status"] != exp["clean_verification_status"]
+                or cdoc["deliverable_ready"] is not True
+            ):
+                return f"{vid} [{label}/clean]: expected deliverable_ready=true, got rc={up_ok.returncode} doc={cdoc}"
+        return None
+
+    if kind == "transitive_lineage_invalidation_and_parallel_survival":
+        for label, cli, env in engines:
+            ws = tmp / f"ws_{label}"
+            st = tmp / f"st_{label}"
+            ws.mkdir(parents=True)
+            for fn in ("a.txt", "b.txt", "c.txt"):
+                (ws / fn).write_text("v0\n", encoding="ascii")
+
+            subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--tx-id", "tx_A", "--workspace", str(ws), "--",
+                 sys.executable, "-B", "-c", "import pathlib; pathlib.Path('a.txt').write_text('vA\\n')"],
+                cwd=str(ws), env=env, capture_output=True, check=True, timeout=15,
+            )
+            subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--tx-id", "tx_B", "--depends-on", "tx_A", "--workspace", str(ws), "--",
+                 sys.executable, "-B", "-c", "import pathlib; pathlib.Path('b.txt').write_text('vB\\n')"],
+                cwd=str(ws), env=env, capture_output=True, check=True, timeout=15,
+            )
+            subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--tx-id", "tx_C", "--workspace", str(ws), "--",
+                 sys.executable, "-B", "-c", "import pathlib; pathlib.Path('c.txt').write_text('vC\\n')"],
+                cwd=str(ws), env=env, capture_output=True, check=True, timeout=15,
+            )
+            # Undo tx_A -> transitively invalidates tx_B, leaves tx_C untouched!
+            u_a = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "undo", "tx_A", "--json"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=True, timeout=15,
+            )
+            u_doc = json.loads(u_a.stdout)
+            if "tx_B" not in u_doc["invalidated_downstream_txs"] or "tx_C" in u_doc["invalidated_downstream_txs"]:
+                return f"{vid} [{label}]: unexpected invalidated list {u_doc}"
+
+            r_d = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--tx-id", "tx_D", "--depends-on", "tx_B", "--workspace", str(ws), "--json", "--",
+                 sys.executable, "-B", "-c", "print('should_not_commit')"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            d_doc = json.loads(r_d.stdout)
+            if r_d.returncode != exp["stale_exit_code"] or d_doc["status"] != exp["stale_status"]:
+                return f"{vid} [{label}]: expected exit 75 on stale tx_B dependency, got rc={r_d.returncode} {d_doc}"
+
+            r_e = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--tx-id", "tx_E", "--depends-on", "tx_C", "--workspace", str(ws), "--json", "--",
+                 sys.executable, "-B", "-c", "import pathlib; pathlib.Path('c.txt').write_text('vE\\n')"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            e_doc = json.loads(r_e.stdout)
+            if r_e.returncode != exp["parallel_exit_code"] or e_doc["status"] != exp["parallel_status"]:
+                return f"{vid} [{label}]: independent parallel tx_E failed {e_doc}"
+        return None
+
+    if kind == "mid_log_400_warnings_e0382_anchor_fold":
+        tot = int(vec["total_lines"])
+        f_ln = int(vec["fault_line"])
+        f_txt = vec["fault_text"]
+        gen_code = (
+            "import sys\n"
+            f"for i in range(1, {tot} + 1):\n"
+            "    if 100 <= i < 500:\n"
+            "        print(f'warning: unused variable `tmp_{i}` in crate_x')\n"
+            f"    elif i == {f_ln}:\n"
+            f"        print({f_txt!r})\n"
+            "    else:\n"
+            "        print('compiling shard_worker_ok_trace_line')\n"
+            "sys.exit(101)\n"
+        )
+        for label, cli, env in engines:
+            ws = tmp / f"ws_{label}"
+            st = tmp / f"st_{label}"
+            ws.mkdir(parents=True)
+            rp = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--tier", "L0", "--workspace", str(ws), "--",
+                 sys.executable, "-B", "-c", gen_code],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=20,
+            )
+            if rp.returncode != exp["exit_code"]:
+                return f"{vid} [{label}]: expected exit {exp['exit_code']}, got {rp.returncode}"
+            raw_b = len(rp.stdout.encode("utf-8"))
+            if raw_b > int(exp["max_receipt_bytes"]):
+                return f"{vid} [{label}]: receipt {raw_b} B exceeded {exp['max_receipt_bytes']}"
+            if exp["anchor_contains"] not in rp.stdout or "[CAUSAL_FAULT_ANCHOR]" not in rp.stdout:
+                return f"{vid} [{label}]: missing E0382 causal anchor in:\n{rp.stdout}"
+        return None
+
+    if kind == "exit_zero_drop_column_warning_retention":
+        tot = int(vec["total_lines"])
+        w_ln = int(vec["warn_line"])
+        w_txt = vec["warn_text"]
+        gen_code = (
+            f"for i in range(1, {tot} + 1):\n"
+            f"    if i == {w_ln}:\n"
+            f"        print({w_txt!r})\n"
+            "    else:\n"
+            "        print(f'migration_step_{i:05d}: dry_run_ok')\n"
+        )
+        for label, cli, env in engines:
+            ws = tmp / f"ws_{label}"
+            st = tmp / f"st_{label}"
+            ws.mkdir(parents=True)
+            rp = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--tier", "L0", "--workspace", str(ws), "--",
+                 sys.executable, "-B", "-c", gen_code],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=20,
+            )
+            if rp.returncode != exp["exit_code"]:
+                return f"{vid} [{label}]: expected exit 0, got {rp.returncode}"
+            if len(rp.stdout.encode("utf-8")) > int(exp["max_receipt_bytes"]):
+                return f"{vid} [{label}]: receipt exceeded 2400 B"
+            if exp["anchor_contains"] not in rp.stdout:
+                return f"{vid} [{label}]: missing exit-0 Tier-2 DROP COLUMN anchor in:\n{rp.stdout}"
+        return None
+
+    if kind == "tx_read_lines_grep_and_unified_cas_page_verify":
+        tgt = int(vec["target_line"])
+        marker = vec["marker"]
+        for label, cli, env in engines:
+            ws = tmp / f"ws_{label}"
+            st = tmp / f"st_{label}"
+            ws.mkdir(parents=True)
+            cnt_f = ws / "run_counter.txt"
+            script = (
+                "import pathlib, sys\n"
+                f"p = pathlib.Path({str(cnt_f)!r})\n"
+                "p.write_text(str((int(p.read_text()) if p.exists() else 0) + 1))\n"
+                "for i in range(1, 900):\n"
+                f"    print({marker!r} if i == {tgt} else f'row_{{i:04d}}_payload')\n"
+                "sys.exit(1)\n"
+            )
+            rp = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--tx-id", "tx_cas_1", "--tier", "L1", "--workspace", str(ws), "--json", "--",
+                 sys.executable, "-B", "-c", script],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if rp.returncode != 1:
+                return f"{vid} [{label}]: expected exit 1, got {rp.returncode}"
+            blob_sha = json.loads(rp.stdout)["blob_sha256"]
+
+            rl = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "read", "tx_cas_1", "--lines", f"{tgt - 1}:{tgt + 1}", "--verify"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if rl.returncode != 0 or marker not in rl.stdout:
+                return f"{vid} [{label}]: tx read --lines failed {rl.stderr}"
+
+            rg_p = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "read", "tx_cas_1", "--grep", "Retry-After", "--verify"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if rg_p.returncode != 0 or f"{tgt}: {marker}" not in rg_p.stdout:
+                return f"{vid} [{label}]: tx read --grep failed {rg_p.stdout!r}"
+
+            pg_p = subprocess.run(
+                [*cli, "--state-dir", str(st), "page", blob_sha, "--lines", f"{tgt}:{tgt}", "--verify"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if pg_p.returncode != 0 or marker not in pg_p.stdout:
+                return f"{vid} [{label}]: unified CAS vesper page --verify failed {pg_p.stderr}"
+
+            if int(cnt_f.read_text(encoding="ascii")) != exp["expected_counter"]:
+                return f"{vid} [{label}]: command re-executed unexpectedly"
+        return None
+
+    if kind == "tx_read_tamper_and_corrupt_sqlite_fail_closed":
+        for label, cli, env in engines:
+            ws = tmp / f"ws_{label}"
+            st = tmp / f"st_{label}"
+            ws.mkdir(parents=True)
+            rp = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "run", "--tx-id", "tx_tamper", "--tier", "L0", "--workspace", str(ws), "--json", "--",
+                 sys.executable, "-B", "-c", "for i in range(120): print(f'line_{i:03d}')"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=True, timeout=15,
+            )
+            sha = json.loads(rp.stdout)["blob_sha256"]
+            blob_p = st / "blobs" / "sha256" / sha[:2] / sha
+            orig_bytes = blob_p.read_bytes()
+
+            # 1. Corrupt 1 byte in CAS blob
+            blob_p.write_bytes(orig_bytes + b"!")
+            bad1 = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "read", "tx_tamper", "--verify"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if bad1.returncode == 0 or exp["error_contains"] not in (bad1.stderr + bad1.stdout).upper():
+                return f"{vid} [{label}]: failed to reject tampered CAS blob"
+
+            # 2. Restore CAS blob, plant 0-byte corrupt state.sqlite
+            blob_p.write_bytes(orig_bytes)
+            (st / "state.sqlite").write_bytes(b"")
+            bad2 = subprocess.run(
+                [*cli, "--state-dir", str(st), "tx", "read", "tx_tamper", "--verify"],
+                cwd=str(ws), env=env, capture_output=True, text=True, check=False, timeout=15,
+            )
+            if bad2.returncode == 0 or exp["error_contains"] not in (bad2.stderr + bad2.stdout).upper():
+                return f"{vid} [{label}]: failed to reject 0-byte corrupt state.sqlite"
+        return None
+
+    if kind == "state_dir_placement_and_cross_engine_parity":
+        for idx, (w_label, w_cli, w_env) in enumerate(engines):
+            r_label, r_cli, r_env = engines[(idx + 1) % len(engines)]
+            ws = tmp / f"ws_{w_label}_to_{r_label}"
+            st = tmp / f"st_{w_label}_to_{r_label}"
+            ws.mkdir(parents=True)
+            (ws / "shared.txt").write_text("before_handoff\n", encoding="ascii")
+
+            subprocess.run(
+                [*w_cli, f"--state-dir={st}", "tx", "run", "--tx-id", "tx_xeng", "--workspace", str(ws), "--",
+                 sys.executable, "-B", "-c", "import pathlib; pathlib.Path('shared.txt').write_text('after_handoff\\n'); print('HANDOFF_SIGNAL_99')"],
+                cwd=str(ws), env=w_env, capture_output=True, text=True, check=True, timeout=15,
+            )
+            st_p = subprocess.run(
+                [*r_cli, "tx", "--state-dir", str(st), "status", "--json"],
+                cwd=str(ws), env=r_env, capture_output=True, text=True, check=True, timeout=15,
+            )
+            if json.loads(st_p.stdout)["total_transactions"] != 1:
+                return f"{vid} [{w_label}->{r_label}]: cross-engine tx status mismatch"
+
+            rd_p = subprocess.run(
+                [*r_cli, "tx", "read", "tx_xeng", f"--state-dir={st}", "--grep", "HANDOFF_SIGNAL_99", "--verify"],
+                cwd=str(ws), env=r_env, capture_output=True, text=True, check=True, timeout=15,
+            )
+            if "1: HANDOFF_SIGNAL_99" not in rd_p.stdout:
+                return f"{vid} [{w_label}->{r_label}]: cross-engine tx read mismatch {rd_p.stdout!r}"
+
+            un_p = subprocess.run(
+                [*r_cli, "--state-dir", str(st), "tx", "undo", "tx_xeng", "--json"],
+                cwd=str(ws), env=r_env, capture_output=True, text=True, check=True, timeout=15,
+            )
+            if json.loads(un_p.stdout)["status"] != exp["status"] or (ws / "shared.txt").read_text(encoding="ascii") != "before_handoff\n":
+                return f"{vid} [{w_label}->{r_label}]: cross-engine tx undo failed"
+        return None
+
+    return f"{vid}: unknown vtx vector kind {kind!r}"
+
+
+def _run_vtx_suite(doc: Dict[str, Any], rust_bin: Optional[Path] = None) -> Tuple[int, List[str]]:
+    failures: List[str] = []
+    passed = 0
+    for vec in doc["vectors"]:
+        vid = vec["id"]
+        tmp = Path(tempfile.mkdtemp(prefix=f"vesper_vtx_{vid}_")).resolve()
+        try:
+            err = _run_single_vtx_vector(vec, tmp, rust_bin)
+            if err is not None:
+                failures.append(err)
+            else:
+                passed += 1
+        except Exception as exc:
+            failures.append(f"{vid}: exception {type(exc).__name__}: {exc}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return passed, failures
+
+
 def run_all_suites(
     *,
     rust_bin: Optional[Path] = None,
@@ -1594,6 +2140,8 @@ def run_all_suites(
             p, fails = _run_cockpit_http_suite(doc)
         elif fname == "ablate_scoring_vectors.json":
             p, fails = _run_ablate_scoring_suite(doc)
+        elif fname == "vtx_vectors.json":
+            p, fails = _run_vtx_suite(doc, rust_bin=rust_bin)
         else:
             p, fails = 0, [f"Unhandled suite {fname}"]
 

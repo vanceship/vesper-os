@@ -2,24 +2,29 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v0.0.15` · `第 2.5 层本地双向咽喉海关` · `100% Python 标准库 + 零网络 Rust 工作区` · `Python 运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可（Python）` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
+`v0.0.16` · `第 2.5 层本地双向咽喉海关` · `100% Python 标准库 + 零网络 Rust 工作区` · `Python 运行与构建双零依赖` · `宿主无关` · `本地优先` · `MIT 许可（Python）` · [变更日志](CHANGELOG.md) · [English](README.md) | 简体中文
 
-> VesperOS v0.0.15 定位于 **第 2.5 层本地双向咽喉海关（Layer 2.5 Bidirectional Chokepoint Customs）**，卡在 **第 2 层（自主编程智能体宿主：Claude Code、Codex、Cursor、Antigravity 或任意通用 JSON 钩子/CLI 客户端）** 与 **第 3 层（本机操作系统进程、文件系统与模型上下文窗口）** 之间。采用 Python 3.9+ 标准库实现 `<= 19.0 ms` 确定性物理护栏，并配套零网络 Rust `0.0.15` 单二进制（`<= 2.5 ms` G1-G8 零篡改去程海关钩子并原生兼容 Claude Code 与 Cursor camelCase 跨宿主钩子、SHA-256 CAS + 双 FTS5 无损回程分页检索与三次连败熔断、`< 5 s` 7 天真实浪费与险情审计 `vesper up`，以及缓存诚实抵扣的 `vesper card`/`gain` 战术勋章 SVG），内置开箱即用 `38` 锁机械置换收据（`vesper rules`），整合无损上下文瘦身、Poteto 自进化闭环、零密钥防递归多模型会诊与 `127.0.0.1` 五锁只读驾驶舱。
+> VesperOS v0.0.16 定位于 **第 2.5 层本地双向咽喉海关（Layer 2.5 Bidirectional Chokepoint Customs）**，卡在 **第 2 层（自主编程智能体宿主：Claude Code、Codex、Cursor、Antigravity 或任意通用 JSON 钩子/CLI 客户端）** 与 **第 3 层（本机操作系统进程、文件系统与模型上下文窗口）** 之间。采用 Python 3.9+ 标准库实现 `<= 19.0 ms` 确定性物理护栏，并配套零网络 Rust `0.0.16` 单二进制（`<= 2.5 ms` G1-G8 零篡改去程海关钩子并原生兼容 Claude Code 与 Cursor camelCase 跨宿主钩子、SHA-256 CAS + 双 FTS5 无损回程分页检索与三次连败熔断、`< 5 s` 7 天真实浪费与险情审计 `vesper up`，以及缓存诚实抵扣的 `vesper card`/`gain` 战术勋章 SVG），新增 **第 2.5 层 `VTX` 能力围栏投机事务引擎（`vesper tx`）**——**“只撤回 AI 改坏的，完整保住你亲手改的”**——同时内置开箱即用 `38` 锁机械置换收据（`vesper rules`），整合无损上下文瘦身、Poteto 自进化闭环、零密钥防递归多模型会诊与 `127.0.0.1` 五锁只读驾驶舱。
 
 ```sh
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.15
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.16
 # 1. 运行 5 秒只读上下文体检 + 2 项安全与日志折叠实景演练（加 --activate 启用写垫片）：
 vesper up
-# 2. 打开 127.0.0.1 五锁只读驾驶舱（或离线导出 0600 单文件 HTML 快照）：
+# 2. 运行 VTX 投机能力事务（“只撤回 AI 改坏的，完整保住你亲手改的”）：
+vesper tx run -- pytest -q
+vesper tx undo <TX_ID> --dry-run
+vesper tx undo <TX_ID> --verify-cmd "pytest -q"
+vesper tx read <TX_ID> --lines 1:80 --verify
+# 3. 打开 127.0.0.1 五锁只读驾驶舱（或离线导出 0600 单文件 HTML 快照）：
 vesper ui
 vesper ui --export-html /tmp/vesper_cockpit.html
-# 3. 进程边界折叠超长构建/测试日志并拦截死循环重试：
+# 4. 进程边界折叠超长构建/测试日志并拦截死循环重试：
 vesper exec -- pytest -q
 vesper page <PAGE_ID> --lines 1:80
-# 4. 零写入做上下文三账本体检，无损瘦身 MEMORY.md / SKILL.md / 四端规则文件：
+# 5. 零写入做上下文三账本体检，无损瘦身 MEMORY.md / SKILL.md / 四端规则文件：
 vesper xray . --share --svg context_card.svg
 vesper slim memory MEMORY.md --plan && vesper slim memory MEMORY.md --apply
-# 5. 运行 Poteto 自进化闭环与零密钥异构多模型代码复审：
+# 6. 运行 Poteto 自进化闭环与零密钥异构多模型代码复审：
 vesper evolve ruminate --sessions-dir ~/.claude/projects
 vesper evolve principles --workspace .
 vesper council review --diff patch.diff --author-vendor anthropic --require-heterogeneous
@@ -38,25 +43,38 @@ vesper council review --diff patch.diff --author-vendor anthropic --require-hete
 
 ---
 
-## 7 大核心工作流（`v0.0.15`）
+## 核心工作流（`v0.0.16`）
 
-直接执行 `vesper` 会输出 12 行零写入状态卡（已检测本地 CLI、静态启动规则字节数与护栏激活态）。`vesper --help` 将常用命令收口为 7 条工作流（完整 70+ 底层命令见 `vesper --help-all`）：
+直接执行 `vesper` 会输出 12 行零写入状态卡（已检测本地 CLI、静态启动规则字节数与护栏激活态）。`vesper --help` 将常用命令收口为清晰的工作流（完整 70+ 底层命令见 `vesper --help-all`）：
 
 | 编号 | 工作流 | 核心命令 | 实际作用 |
 | :--- | :--- | :--- | :--- |
 | **1** | **上手体检与启停（`up` / `down`）** | `vesper up [--activate --preset recommended]`、`vesper down` | 5 秒完成只读 Context X-Ray 与 2 项实景演练（用 `-B -S redline_guard.py` 拦截合成 `rm -rf` 诱饵，用分页器折叠 20 KB 失败日志并回读验 SHA-256）；按需事务化安装 13 命令写垫片，`vesper down` 一键干净卸载。 |
-| **2** | **本地只读驾驶舱（`ui`）** | `vesper ui [--port 0] [--idle-timeout 1800] [--export-html PATH]` | 启动 `127.0.0.1` 五锁只读深石墨仪表盘，展示 5 张真实本地数据卡片（护栏接线、折叠/原始日志分栏对比阅读器、Context X-Ray 三账本、可逆撤回与瘦身账本、Poteto 进化与会诊状态），或导出离线 `0600` 单文件 HTML 快照。 |
-| **3** | **日志分页与重试熔断（`exec` / `page`）** | `vesper exec -- <cmd>`、`vesper run -- <cmd>`、`vesper page <id>` | 在进程边界截获超长输出（`>= 4096 B` 或 `>= 80` 行），将原始字节带 SHA-256 存入 `<state_dir>/pages/`，仅返回 `<= 1400 B` 高信号报错摘要；工作区未变且同类报错连败时触发熔断（退出码 `125`）。 |
-| **4** | **上下文体检与无损瘦身（`xray` / `slim`）** | `vesper xray [path] --share --svg card.svg`、`vesper slim memory\|skills\|rules\|undo\|status` | 零写入统计第 0 轮规则/记忆字节、去重 Skill、MCP 与 KV-Cache 破坏项；无损外迁 `MEMORY.md`（SHA-256 字节守恒证明）、批量设置 Skill `disable-model-invocation: true`、四端托管块渲染规则（`CLAUDE.md`/`AGENTS.md`/`.cursorrules`/`GEMINI.md`），冲突安全一键撤回（`vesper slim undo --latest`）。 |
-| **5** | **Poteto 自进化闭环（`evolve`）** | `vesper evolve ruminate\|ablate\|principles\|init` | 从本地会话日志反刍高频摩擦、构造盲评换位 A/B 消融实验，并对 `PRINCIPLES.md` 与 `GOALS.md` 实施二元权衡与防刷分门禁。 |
-| **6** | **零密钥多模型会诊（`council`）** | `vesper council models\|ask\|review` | 直接调用本机已安装的 CLI（`claude`、`codex`、`gemini` 或受信任配置），零 API 密钥，带递归深度保险丝、立即关闭 stdin、有界输出截获与进程组超时清理；产出带 SHA-256 的复审回执，严格区分 `heterogeneous_verified` 与 `same_vendor_advisory`。 |
-| **7** | **护栏、加固与瞬时撤回** | `vesper doctor`、`vesper harden`、`vesper audit`、`vesper rules`、`vesper undo` | 检查实时覆盖率（`--require-active`）、WAL 可逆不可变加固（`uchg`/`chattr +i` 降级 `chmod a-w`）、机械提示词转 G8 Zero-ACE 声明式 IR，以及 10 分钟 APFS CoW 快照与 30 天同卷墓碑。 |
+| **2** | **投机能力事务（`tx`）** | `vesper tx run\|undo\|read\|status` | **“只撤回 AI 改坏的，完整保住你亲手改的”**：以 `L0`（`0` 份磁盘预快照、`0 B` 撤销暂存）或 `L1`（APFS `clonefile(2)` / 跨平台 CoW 暂存、`O(\|Delta\|)` 裁剪撤销环 `DAR = 1.0x`、超 `--max-deletes` 退出码 `70` 自动熔断恢复）包裹命令，配合 macOS Seatbelt 内核围栏（`macos_seatbelt`）或跨平台诚实事务门禁（`portable_tx_gate`）、`19+1` MVCC 人工编辑保护（`UNDONE` vs `UNDONE_PARTIAL_MVCC`、`--dry-run`、冲突 diff 披露、`--verify-cmd` `deliverable_ready` 门禁、`--depends-on` 退出码 `75` 血缘失效）及 `O(1)` 内存统一 CAS 因果锚点折叠（`0` MCP Schema 启动税）。 |
+| **3** | **本地只读驾驶舱（`ui`）** | `vesper ui [--port 0] [--idle-timeout 1800] [--export-html PATH]` | 启动 `127.0.0.1` 五锁只读深石墨仪表盘，展示 5 张真实本地数据卡片（护栏接线、折叠/原始日志分栏对比阅读器、Context X-Ray 三账本、可逆撤回与瘦身账本、Poteto 进化与会诊状态），或导出离线 `0600` 单文件 HTML 快照。 |
+| **4** | **日志分页与重试熔断（`exec` / `page`）** | `vesper exec -- <cmd>`、`vesper run -- <cmd>`、`vesper page <id>` | 在进程边界截获超长输出（`>= 4096 B` 或 `>= 80` 行），将原始字节带 SHA-256 存入 `<state_dir>/pages/` 与统一 CAS，仅返回 `<= 1400 B` 高信号报错摘要；工作区未变且同类报错连败时触发熔断（退出码 `125`）。 |
+| **5** | **上下文体检与无损瘦身（`xray` / `slim`）** | `vesper xray [path] --share --svg card.svg`、`vesper slim memory\|skills\|rules\|undo\|status` | 零写入统计第 0 轮规则/记忆字节、去重 Skill、MCP 与 KV-Cache 破坏项；无损外迁 `MEMORY.md`（SHA-256 字节守恒证明）、批量设置 Skill `disable-model-invocation: true`、四端托管块渲染规则（`CLAUDE.md`/`AGENTS.md`/`.cursorrules`/`GEMINI.md`），冲突安全一键撤回（`vesper slim undo --latest`）。 |
+| **6** | **Poteto 自进化闭环（`evolve`）** | `vesper evolve ruminate\|ablate\|principles\|init` | 从本地会话日志反刍高频摩擦、构造盲评换位 A/B 消融实验，并对 `PRINCIPLES.md` 与 `GOALS.md` 实施二元权衡与防刷分门禁。 |
+| **7** | **零密钥多模型会诊（`council`）** | `vesper council models\|ask\|review` | 直接调用本机已安装的 CLI（`claude`、`codex`、`gemini` 或受信任配置），零 API 密钥，带递归深度保险丝、立即关闭 stdin、有界输出截获与进程组超时清理；产出带 SHA-256 的复审回执，严格区分 `heterogeneous_verified` 与 `same_vendor_advisory`。 |
+| **8** | **护栏、加固与瞬时撤回** | `vesper doctor`、`vesper harden`、`vesper audit`、`vesper rules`、`vesper undo` | 检查实时覆盖率（`--require-active`）与 `vtx_capability_backend`、WAL 可逆不可变加固（`uchg`/`chattr +i` 降级 `chmod a-w`）、机械提示词转 G8 Zero-ACE 声明式 IR，以及 10 分钟 APFS CoW 快照与 30 天同卷墓碑。 |
+
+---
+
+## 第 2.5 层 `VTX` 投机能力事务（`vesper tx`）
+
+**“只撤回 AI 改坏的，完整保住你亲手改的”**：当 AI 事务修改了 `20` 个文件，随后你亲手在磁盘上改了其中 `1` 个文件时，`vesper tx undo <tx_id>` 会按字节精确回滚其余 `19` 个无冲突文件（校验 `pre_sha256`），`100%` 保留你亲手改过的那 `1` 个文件（`0` 覆盖），并并列披露回滚范围与冲突复核状态：
+
+- **无冲突全量回滚（`0` 冲突）**：`status = "UNDONE"`，`reverted_count = 20`，`conflict_count = 0`，`review_required = false`。
+- **MVCC 部分回滚（`>= 1` 个冲突保留）**：`status = "UNDONE_PARTIAL_MVCC"`，`reverted_count = 19`，`conflict_count = 1`，`review_required = true`（明确提示 `"Partial undo: 19 file(s) reverted, 1 conflict preserved for review"`），同时把事务前基线存档至 `<state_dir>/vtx/conflicts/<tx_id>/` 并输出有界统一 diff 摘要，让你一眼看清该保留文件中残留的混合改动。
+- **回滚前零写入预演与回滚后工程校验（`--dry-run` 与 `--verify-cmd`）**：`vesper tx undo <tx_id> --dry-run` 零写盘预测 `would_revert` 与 `would_preserve_conflicts`；传入 `--verify-cmd "<check>"` 会在回滚后自动执行构建或单测校验（失败返回退出码 `76`），仅当 `conflict_count == 0` 且 `verification_status == "passed"` 时才将 `deliverable_ready` 置为 `true`。
+- **临时内核能力围栏与跨平台诚实披露**：在 macOS Rust 二进制下（`cap_backend = "macos_seatbelt"`），`vesper tx run` 在工作区外生成临时 `0600` XNU Seatbelt 配置（工作区内 `0` 隐藏文件残留），内核态阻断 `.env` 密钥数据读取（保留 `stat`/`lstat` 使 `git status` 与目录监听零误伤）、阻断 `.git/hooks` 与 `~/.local/bin` 持久化写入、阻断外网连接及 `localhost:9233` 宿主机 Chrome CDP 调试端口；在 Linux 或纯 Python wheel 环境下诚实报告 `cap_backend = "portable_tx_gate"`，通过 CoW 暂存与提交门禁自动回滚超限删除与未授权 `.git/hooks`/`.git/config` 改动，绝不伪造内核隔离声明。
+- **`L0` 零磁盘暂存、`L1` `DAR = 1.0x` 与 `O(1)` 内存统一 CAS 因果折叠**：`--tier L0` 不写磁盘预快照（`0 B` 撤销暂存）。Seatbelt 直接阻止工作区写入，跨平台门禁在内存保留受管理文件的原始内容供回滚；`--tier L1` 自动跳过 `.gitignore` 重目录（如 `node_modules/`、`target/`），超 `--max-deletes` 自动熔断恢复（退出码 `70`），提交时仅保留真实变更文件的基线（`O(|Delta|)`，`DAR = 1.0x`），传递失效下游 `--depends-on` 事务链（退出码 `75`），并以 `O(1)` 内存把超长日志流式写入统一 SHA-256 CAS（中段硬故障与 `exit 0` 高危告警双优先级锚点在定位基准集保持 `10/10` 召回，支持 `< 2 ms` `vesper tx read --verify` 与 `vesper page --verify` 互读，`0` MCP Schema 启动税）。
 
 ---
 
 ## 5 步 Poteto 自进化工程闭环
 
-避免提示词越叠越长却无人验证有效，VesperOS v0.0.15 提供可审计的 5 步闭环：
+避免提示词越叠越长却无人验证有效，VesperOS v0.0.16 提供可审计的 5 步闭环：
 
 1. **反刍挖坑（`vesper evolve ruminate`）**：只读扫描本地会话 JSONL，配对助手输出与用户纠偏，脱敏密钥与 `/Users/<name>` 路径，仅提炼在 `>= 2` 个不同会话中重复出现的摩擦指纹，绝不直接改用户规则文件。
 2. **原则与目标门禁（`vesper evolve init` / `vesper evolve principles`）**：要求 `PRINCIPLES.md` 每条明确写清二元取舍（`A over B`），要求 `GOALS.md` 齐备 `Baseline` / `Target` / `Metric` / `Guardrail` 四要素且禁止 `TBD`/`TODO`/`N/A`，两份文件硬卡 `<= 100` 行、`<= 6000 B`。
@@ -113,6 +131,7 @@ VesperOS 全部安全锁以纯标准库代码落实，并明确标出覆盖范�
 - **第 2.5 层（VesperOS —— 本地双向咽喉海关）**：
   - **向下（去程出境海关 `vesper-guard` / `python/03_guards`，`<= 2.5 ms` Rust，`68/68` 严格等价）**：在落到操作系统执行前完成 G1-G8 与 `Stop` 确定性安检，严守 **零命令篡改（Zero Command Mangling）**（`Allow` 与 `Neutral` 零 `updatedInput` 改写，绝不破坏宿主原生审批流），拦截 13 个写工具、PAX/ZIP Zip-Slip 与软链逃逸，并执行单调提示词字节上限。
   - **向上（回程入境海关 `vesper-ctx` / `python/02_kernel`，`30/30` 严格等价，`< 1.0 ms` 双 FTS5）**：在进程边界无损折叠超长输出（`>= 4 KB` 或 `>= 80` 行 -> `<= 1.4 KB` 高信号报错摘要 + `[...elided Lx-Ly...]`），将 `exit 0` 与非零输出统一落盘 SHA-256 CAS，支持 `< 1.0 ms` `porter`+`trigram` RRF `vesper search` 检索、`vesper page` 精确回读、4 把无条件透传锁，以及工作区未改连续第 3 次同类失败 `exit 125` 重试熔断。
+  - **投机能力事务引擎（`crates/vesper/src/vtx` / `python/02_kernel/vtx_portable.py`，`12/12` 严格等价）**：临时 macOS Seatbelt 内核围栏（`macos_seatbelt`）与跨平台诚实事务门禁（`portable_tx_gate`），`L0` 只读执行（`0 B` 撤销暂存），`L1` APFS `clonefile(2)` CoW 暂存并裁剪至 `O(|Delta|)` 变更文件（`DAR = 1.0x`），爆炸半径超限自动回滚（`exit 70`），`19+1` MVCC 人工编辑保护（`UNDONE_PARTIAL_MVCC`、`--dry-run`、冲突 diff 披露、`--verify-cmd` `deliverable_ready` 门禁、`--depends-on` `exit 75`），以及统一 CAS 双优先级因果锚点折叠。
   - **共享 `vesper-core` 底座 + 免疫与战术面（`python/07_context`、`python/08_evolve`、`vesper-hud`、`python/04_cockpit`）**：`O_NOFOLLOW` `0600` 原子文件 I/O、SHA-256 CAS `blobs/`、SQLite WAL `state.sqlite`、`events.jsonl`、零代码执行 `PolicyIR`、`vesper up`（`< 5 s` 7 天真实浪费与脱敏险情审计 + 3 项隔离沙箱演练）、`vesper card`/`gain`（`1.0x`/`0.10x` 缓存诚实暗色工业 SVG 账本）、`vesper xray`/`slim`、`vesper ui`（`127.0.0.1` 五锁只读驾驶舱）与 `vesper evolve`/`council`。
 - **第 3 层（本机操作系统进程、文件系统与模型上下文窗口）**= macOS / Linux 进程与 PATH 垫片、Git 工作区与受保护文件、零网络 Cargo 锁（`deny.toml`），以及模型上下文与 5 小时额度预算。
 
@@ -121,12 +140,12 @@ VesperOS 全部安全锁以纯标准库代码落实，并明确标出覆盖范�
 | 层级 | 目录 | 模块内容 |
 | :--- | :--- | :--- |
 | **护栏与仲裁** | `python/03_guards/` | `redline_guard`（`_redline_ast`、`_redline_crypto`、`_redline_g3`、`_redline_g8`、`_redline_policy`、`_redline_prompt_budget`、`_redline_write_targets`）、`activation_manager`、`hardening_manager`、`shim_generator`、`heal_arbiter`、`undo_journal`（10 分钟快照 + 30 天同卷墓碑）、`escalation_triage`、`evolution_guard`、`privacy_lint`、`doc_parity_lint`、`fast_verify` |
-| **内核与契约** | `python/01_contracts/`、`python/02_kernel/` | 11 份 JSON Schema 与运行时锁清单（`builtin_mechanical_catalog.json`）、`_cli_handlers`、`ledger_spine`（`up`/`down` 与 `ledger.jsonl`）、`output_pager`（`exec`/`page`/重试熔断/Skill 与规则瘦身）、`adapters`、`constitution_compiler`、`fast_scan_cache` |
+| **内核与契约** | `python/01_contracts/`、`python/02_kernel/` | 11 份 JSON Schema 与运行时锁清单（`builtin_mechanical_catalog.json`）、`_cli_handlers`、`ledger_spine`（`up`/`down` 与 `ledger.jsonl`）、`vtx_portable`（`vesper tx` 跨平台 CoW 与 MVCC 事务引擎）、`output_pager`（`exec`/`page`/重试熔断/Skill 与规则瘦身）、`adapters`、`constitution_compiler`、`fast_scan_cache` |
 | **上下文体检与瘦身** | `python/07_context/` | 零写入三账本 `context_xray`（精确磁盘字节、可选会话遥测、可回收预览与 SVG 卡片）及 SHA-256 守恒 `memory_slimmer` |
 | **自进化与多模型会诊** | `python/08_evolve/` | `poteto_loop`（`ruminate`、`ablate`、`principles`、`init`）与零密钥防递归 `model_council`（`models`、`ask`、`review`） |
 | **驾驶舱** | `python/04_cockpit/` | `cockpit_server`（127.0.0.1 五锁只读 UI 与 `--export-html`） |
 | **宪法源与引擎** | `python/00_constitution/`、`python/05_engines/`、`python/06_playbooks/` | `redlines.json`；提示词转代码 `rule_receipt`、`rule_crystallizer`、`_rule_lexicon`、`mutation_tester`；`prompt_to_code_extraction.md` |
-| **Rust 工作区与一致性套件** | `crates/`、`conformance/`、`contrib/labs/` | 零网络单二进制 Rust `0.0.15` 工作区（`vesper-core`、`vesper-guard`、`vesper-ctx`、`vesper-hud`、`vesper` 与 `deny.toml`）；5 套黑盒一致性测试（`161/161` 向量全量通过：`68` 条 `hook_guard` Rust G1-G8 钩子严格对拍、`30` 条 `pager_exec` `--rust-pager` 对拍、`32` 条 `policy_ir`、`17` 条 `cockpit_http`、`14` 条 `ablate_scoring`）；归档早期实验原型（`contrib/labs/`） |
+| **Rust 工作区与一致性套件** | `crates/`、`conformance/`、`contrib/labs/` | 零网络单二进制 Rust `0.0.16` 工作区（`vesper-core`、`vesper-guard`、`vesper-ctx`、`vesper-hud`、`vesper` 与 `deny.toml`）；6 套黑盒一致性测试（`173/173` 向量全量通过：`68` 条 `hook_guard` Rust G1-G8 钩子严格对拍、`30` 条 `pager_exec` `--rust-pager` 对拍、`32` 条 `policy_ir`、`17` 条 `cockpit_http`、`14` 条 `ablate_scoring`、`12` 条 `vtx`）；归档早期实验原型（`contrib/labs/`） |
 
 ---
 
@@ -143,8 +162,8 @@ target/release/vesper up --sessions-dir /path/to/sessions --days 7 --json
 ```
 
 ```sh
-# 方式 A：使用 uv 安装锁定版本 v0.0.15
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.15
+# 方式 A：使用 uv 安装锁定版本 v0.0.16
+uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.16
 
 # 方式 B：克隆后离线安装
 git clone https://github.com/vanceship/vesper-os.git
@@ -192,7 +211,13 @@ vesper ui --export-html /tmp/cockpit.html --json
 vesper doctor --json && vesper doctor --require-active --json
 vesper down --json
 
-# 2. 进程边界日志分页、重试熔断、双 FTS5 检索与缓存诚实战术卡
+# 2. VTX 投机能力事务、进程边界日志分页、重试熔断、双 FTS5 检索与缓存诚实战术卡
+vesper tx run -- pytest -q
+vesper tx run --tier L0 -- git status
+vesper tx undo <TX_ID> --dry-run
+vesper tx undo <TX_ID> --verify-cmd "pytest -q" --json
+vesper tx read <TX_ID> --lines 1:80 --verify
+vesper tx status --limit 10 --json
 vesper exec -- pytest -q
 vesper page <PAGE_ID> --lines 1:80
 vesper page <PAGE_ID> --grep FAILED

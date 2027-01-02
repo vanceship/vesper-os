@@ -127,14 +127,14 @@ class TestV40M1QaFixes(unittest.TestCase):
         self.assertRegex(changelog, r"(?m)^## \[0\.0\.11\]")
         for doc_name in ("README.md", "README.zh-CN.md"):
             doc_txt = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
-            self.assertIn("@v0.0.15", doc_txt, msg=doc_name)
+            self.assertIn("@v0.0.16", doc_txt, msg=doc_name)
             self.assertIn("62", doc_txt, msg=doc_name)
             self.assertIn("vesper up --sessions-dir", doc_txt, msg=doc_name)
 
         # QA-B-09: Cold --no-index --no-cache-dir wheel install + gain/card --svg smoke in both CI workflows
         for wf_name in ("ci.yml", "macos-ci.yml"):
             wf = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
-            self.assertIn('d["version"] == "0.0.15"', wf, msg=wf_name)
+            self.assertIn('d["version"] == "0.0.16"', wf, msg=wf_name)
             self.assertIn("scanned == 62", wf, msg=wf_name)
             self.assertRegex(wf, r"pip install [^\n]*--no-index --no-cache-dir", msg=wf_name)
             self.assertIn('vesper" gain --json', wf, msg=wf_name)

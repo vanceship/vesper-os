@@ -127,7 +127,7 @@ jobs:
           "$VENV_DIR/bin/python" -m pip install --no-index --no-cache-dir --no-build-isolation --no-deps --no-compile .
           REPO_DIR="$PWD"
           cd "$RUNNER_TEMP"
-          test "$("$VENV_DIR/bin/vesper" --version)" = "vesper 0.0.15"
+          test "$("$VENV_DIR/bin/vesper" --version)" = "vesper 0.0.16"
           "$VENV_DIR/bin/vesper" doctor --json > "$RUNNER_TEMP/pkg_doctor.json"
           VESPER_RUST_BIN=disabled VESPER_STATE_DIR="$VENV_DIR/empty-state" \
             "$VENV_DIR/bin/vesper" gain --json > "$VENV_DIR/gain.json"
@@ -148,7 +148,7 @@ jobs:
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_doctor.json"), encoding="utf-8"))
           assert d["ok"] is True, d
           assert d["activation_status"] == "INACTIVE", d
-          assert d["version"] == "0.0.15", d
+          assert d["version"] == "0.0.16", d
           scanned = d["checks"]["privacy_lint"]["scanned_files"]
           assert scanned == 62, f"Unexpected scanned_files={scanned}"
           print(f"Installed wheel doctor OK (scanned_files={scanned})")

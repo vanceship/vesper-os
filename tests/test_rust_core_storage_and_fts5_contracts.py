@@ -173,7 +173,7 @@ class TestV40M0QaFixes(unittest.TestCase):
             txt = (REPO_ROOT / wf_rel).read_text(encoding="utf-8")
             self.assertIn("--no-index", txt, msg=wf_rel)
             self.assertIn("discover -s contrib/labs/tests", txt, msg=wf_rel)
-            self.assertIn('d["version"] == "0.0.15"', txt, msg=wf_rel)
+            self.assertIn('d["version"] == "0.0.16"', txt, msg=wf_rel)
             self.assertRegex(txt, r"scanned\s*==\s*62", msg=wf_rel)
 
     def test_15_honest_m0_release_and_manifest_claims(self) -> None:

@@ -1,7 +1,7 @@
 """Permanent pure-ASCII regression suite for VesperOS v0.0.11 (M1):
 - 100% strict Rust G1-G8 zero-mangling hook parity (68/68 vectors, <= 2.5 ms release cold-start median);
 - Lossless SHA-256 CAS + Dual-FTS5 (`porter` + `trigram` RRF k=60, <= 2.0 ms) return pager & 3-strike
-  exit-125 retry circuit breaker (30/30 vectors via `run_oracle.py --rust-pager`, 161/161 overall);
+  exit-125 retry circuit breaker (30/30 vectors via `run_oracle.py --rust-pager`, 173/173 overall);
 - `< 5s` 7-day transcript waste & secret-redacted Top-3 near-miss `vesper up` + 3-shot `0700` sandbox drills;
 - Cache-honest `vesper card` / `vesper gain` ASCII & `0600` dark industrial SVG (plus Python wheel fallback).
 
@@ -72,13 +72,13 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
         for pkg in ("vesper-core", "vesper-guard", "vesper-ctx", "vesper-hud", "vesper"):
             self.assertRegex(
                 lock_txt,
-                rf'name = "{re.escape(pkg)}"\nversion = "0\.0\.15"',
+                rf'name = "{re.escape(pkg)}"\nversion = "0\.0\.16"',
                 msg=f"Cargo.lock version mismatch for {pkg}",
             )
 
         for wf_rel in (".github/workflows/ci.yml", ".github/workflows/macos-ci.yml"):
             wf_txt = (REPO_ROOT / wf_rel).read_text(encoding="utf-8")
-            self.assertIn('d["version"] == "0.0.15"', wf_txt)
+            self.assertIn('d["version"] == "0.0.16"', wf_txt)
 
     def test_02_python_cli_card_gain_svg_and_search_fallback_for_wheel_installs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="vesper_m1_py_card_") as tmp:
@@ -103,7 +103,7 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
             )
             self.assertEqual(c0.returncode, 0, msg=c0.stderr)
             d0 = json.loads(c0.stdout)
-            self.assertEqual(d0["version"], "0.0.15")
+            self.assertEqual(d0["version"], "0.0.16")
             self.assertFalse(d0["has_events"])
             self.assertEqual(d0["savings"]["net_honest_tokens"], 0)
             self.assertIsNotNone(d0["empty_ledger_hint"])
@@ -229,12 +229,12 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
     def test_03_live_rust_153_oracle_parity_speed_pager_up_and_card(self) -> None:
         vesper_bin = self._resolve_or_build_rust_vesper()
 
-        # 1. Version 0.0.15 parity
+        # 1. Version 0.0.16 parity
         vp = subprocess.run([str(vesper_bin), "--version"], capture_output=True, text=True, check=False)
         self.assertEqual(vp.returncode, 0)
-        self.assertEqual(vp.stdout.strip(), "vesper 0.0.15")
+        self.assertEqual(vp.stdout.strip(), "vesper 0.0.16")
 
-        # 2. Full 161/161 conformance oracle with --strict-rust-decisions --rust-pager
+        # 2. Full 173/173 conformance oracle with --strict-rust-decisions --rust-pager
         op = subprocess.run(
             [
                 sys.executable,
@@ -255,10 +255,11 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
         self.assertEqual(op.returncode, 0, msg=op.stdout + op.stderr)
         orep = json.loads(op.stdout)
         self.assertTrue(orep["ok"], msg=orep["failures"])
-        self.assertEqual(orep["total_vectors"], 161)
-        self.assertEqual(orep["total_passed"], 161)
+        self.assertEqual(orep["total_vectors"], 173)
+        self.assertEqual(orep["total_passed"], 173)
         self.assertEqual(orep["suites"]["hook_guard_vectors.json"]["passed"], 68)
         self.assertEqual(orep["suites"]["pager_exec_vectors.json"]["passed"], 30)
+        self.assertEqual(orep["suites"]["vtx_vectors.json"]["passed"], 12)
 
         # 3. 30-run `vesper hook claude` cold-start median <= 2.5 ms + zero command mangling
         # Run from a fresh `-B -S` Python subprocess so we measure `vesper hook claude` cold start

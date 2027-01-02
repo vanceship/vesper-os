@@ -52,7 +52,7 @@ def _load_sibling(alias: str, fname: str) -> ModuleType:
 def _active_version() -> str:
     v_py = REPO_ROOT / "vesper.py"
     m = re.search(r'^__version__\s*=\s*"([^"]+)"', v_py.read_text(encoding="utf-8"), re.M) if v_py.is_file() else None
-    return m.group(1) if m else "0.0.15"
+    return m.group(1) if m else "0.0.16"
 
 def _read_regular_utf8_nofollow(base: Path, rel_parts: Sequence[str], max_bytes: int) -> Optional[Tuple[bytes, Tuple[int, int]]]:
     cur = base
@@ -232,7 +232,7 @@ def format_rules_ascii(receipt: Mapping[str, Any], *, show_all: bool = False, sh
 
 def render_rules_svg(receipt: Mapping[str, Any]) -> str:
     fc, ld, st, badge = receipt["factory_capability"], receipt["local_displacement"], receipt["badge_state"], receipt["badge_label"]
-    ac, ver = ("#10B981" if st == "PURE_TASTE" else ("#F59E0B" if st == "DISPLACEMENT_READY" else "#38BDF8")), re.sub(r"[^0-9A-Za-z._-]", "", str(receipt.get("version", "0.0.15")))
+    ac, ver = ("#10B981" if st == "PURE_TASTE" else ("#F59E0B" if st == "DISPLACEMENT_READY" else "#38BDF8")), re.sub(r"[^0-9A-Za-z._-]", "", str(receipt.get("version", "0.0.16")))
     return "\n".join([
         '<svg xmlns="http://www.w3.org/2000/svg" width="760" height="380" viewBox="0 0 760 380" role="img" aria-label="VesperOS Mechanical Displacement Receipt">',
         "  <style>.mono{font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}.lbl{fill:#94A3B8;font-size:12px}.val{fill:#F8FAFC;font-size:13px;font-weight:600}.sub{fill:#64748B;font-size:11px}</style>",
