@@ -49,11 +49,21 @@ jobs:
               assert d["ok"] is True and d["violation_count"] == 0, (name, d)
           PYEOF
 
-      - name: Build single Rust binary and run Cargo unit tests
+      - name: Enforce deny.toml zero-network dependency policy and build Rust workspace
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo test --locked
+          python -B -c '
+          import pathlib, re
+          banned = set(re.findall(r"name\s*=\s*\"([^\"]+)\"", pathlib.Path("deny.toml").read_text(encoding="ascii")))
+          assert len(banned) >= 11, banned
+          locked = set(re.findall(r"^name\s*=\s*\"([^\"]+)\"$", pathlib.Path("Cargo.lock").read_text(encoding="ascii"), re.M))
+          hits = sorted(banned & locked)
+          assert not hits, f"deny.toml banned network/TLS crates present in Cargo.lock: {hits}"
+          '
+          CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo test --workspace --locked
           CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo build --release --locked --bin vesper
-          test "$("$RUNNER_TEMP/cargo-target/release/vesper" --version)" = "vesper 0.0.17"
+          test "$("$RUNNER_TEMP/cargo-target/release/vesper" --version)" = "vesper 0.0.18"
 
       - name: Run strict 189-vector conformance oracle, parallel black-box suite, and tarball install smoke
         env:
@@ -67,6 +77,6 @@ jobs:
           import json, os
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "fast_verify.json"), encoding="utf-8"))
           assert d["ok"] is True, d
-          assert d["version"] == "0.0.17", d
+          assert d["version"] == "0.0.18", d
           print(f"fast_verify Tier 2 OK in {d['total_elapsed_s']}s (workers={d['workers']})")
           PYEOF

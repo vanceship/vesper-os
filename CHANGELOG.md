@@ -1,6 +1,17 @@
 # Changelog
 
-All notable changes to **VesperOS** are documented in this file using slow-cadence `0.0.x` pre-1.0 SemVer (`0.0.1` through `0.0.17`).
+All notable changes to **VesperOS** are documented in this file using slow-cadence `0.0.x` pre-1.0 SemVer (`0.0.1` through `0.0.18`).
+
+## [0.0.18] - 2027-01-02
+
+### Added, Unified & Retired
+- **100% Pure-Rust Single-Engine Unification & Duplicate Python Runtime Retirement (`Cargo.toml`, `deny.toml`, `crates/vesper/`, `crates/vesper-core/`, `crates/vesper-guard/`, `crates/vesper-ctx/`, `crates/vesper-hud/`)**:
+  - Retired the duplicate `python/` product runtime, `contrib/` prototype scripts, `.whl` build backend, and hybrid shell/Python CLI delegation routers, unifying VesperOS onto one zero-network standalone Rust executable (`engine.topology = "single-binary"` in `vesper doctor --json`, zero Python runtime required, zero banned network crates under `deny.toml`).
+  - Added persistent G5 2-bounce prompt-budget circuit breaking (`prompt_bounce_limit`, `prompt_bounce_state_path`, `[G5:PROMPT_BOUNCE_BREAKER]`) in `crates/vesper-guard/src/gates.rs` and pure-Rust conformance endpoints in `crates/vesper/src/conformance_ext.rs` so all `189/189` strict black-box conformance vectors (`68` `hook_guard`, `30` `pager_exec`, `32` `policy_ir`, `17` `cockpit_http`, `14` `ablate_scoring`, `12` `vtx`, `16` `lifecycle`) execute directly against the compiled `vesper` binary.
+- **4-Group / 6-Command Porcelain CLI Convergence & `--help-all` Compatibility (`crates/vesper/src/main.rs`)**:
+  - Converged `vesper --help` (and bare `vesper`) onto the 6 daily porcelain commands organized into 4 product pillars (**Lifecycle**: `activate`, `deactivate`, `uninstall`; **Health & Coverage**: `doctor`; **Layer 2.5 Transactions & Recall**: `tx` `run|read|undo|status`; **Mechanical Rules Receipt**: `rules` `list|scan|report`), while preserving 100% backward compatibility for hidden host-hook and plumbing commands (`hook`, `exec`/`run`, `page`, `search`, `rewind`, `up`, `card`/`gain`, `top`, `disable`) documented under `vesper --help-all`.
+- **Streamlined Pure-Rust CI, `FORBIDDEN_PYTHON_RUNTIME_REINTRODUCTION` Gate & `v0.0.18` Retina Blueprints (`scripts/`, `.github/workflows/`, `docs/architecture-*.png`, `docs/diagram_manifest.json`)**:
+  - Relocated pure-stdlib repository verification and diagram tools into `scripts/` (`privacy_lint.py`, `doc_parity_lint.py` with mechanical `FORBIDDEN_PYTHON_RUNTIME_REINTRODUCTION` enforcement, `fast_verify.py`, and zero-network `render_visual_png.py`), streamlined `.github/workflows/{ci,macos-ci,release}.yml` to drop multi-Python wheel matrices, and re-rendered all 4 localized English and Simplified Chinese `v0.0.18` Retina Layer 2.5 architecture PNGs offline.
 
 ## [0.0.17] - 2027-01-02
 

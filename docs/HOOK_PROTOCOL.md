@@ -1,4 +1,4 @@
-# VesperOS Client-Neutral Hook Protocol (`vesper hook <host>`, `v0.0.17`)
+# VesperOS Client-Neutral Hook Protocol (`vesper hook <host>`, `v0.0.18`)
 
 The VesperOS pure-Rust hook engine (`vesper hook <host>`, `<= 2.5 ms` cold start, `68/68` strict `hook_guard` conformance vectors, implemented in [`crates/vesper-guard/src/lib.rs`](../crates/vesper-guard/src/lib.rs)) is host-agnostic. In addition to native **Claude Code** (`vesper hook claude`), **Codex** (`vesper hook codex`), **Cursor** (`vesper hook cursor`, plus cross-host camelCase compatibility when Cursor loads `~/.claude/settings.json`), and **Antigravity** (`vesper hook antigravity`) adapters, VesperOS implements a client-neutral JSON stdin/stdout protocol (`vesper hook generic`, `schema_version: "1.0"`).
 

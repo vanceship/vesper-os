@@ -2,21 +2,21 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v0.0.17` | `第 2.5 层本地双向咽喉海关` | `100% 纯 Rust 单引擎二进制` | `6 个核心日常命令` | `宿主无关` | `本地优先` | [安装与生命周期指南](docs/INSTALL_AND_LIFECYCLE.md) | [钩子协议](docs/HOOK_PROTOCOL.md) | [变更日志](CHANGELOG.md) | [English](README.md) | 简体中文
+`v0.0.18` | `第 2.5 层本地双向咽喉海关` | `100% 纯 Rust 单引擎二进制` | `6 个核心日常命令` | `宿主无关` | `本地优先` | [安装与生命周期指南](docs/INSTALL_AND_LIFECYCLE.md) | [钩子协议](docs/HOOK_PROTOCOL.md) | [变更日志](CHANGELOG.md) | [English](README.md) | 简体中文
 
 > **只撤回 AI 改坏的，完整保住你亲手改的（Undo the agent's changes. Keep yours.）**
 >
-> VesperOS（`v0.0.17`）是面向 AI 编程智能体的 **第 2.5 层本地安全护栏与投机事务运行时（Layer 2.5 本地双向咽喉海关）**，位于 **第 2 层（Claude Code、Cursor、Codex、Antigravity 或通用 JSON 钩子客户端）** 与 **第 3 层（本机操作系统进程、文件系统与模型上下文窗口）** 之间。全系统收敛为单一零网络纯 Rust 可执行文件（`vesper`），本机零运行时依赖：`<= 2.5 ms` `G1`--`G8` 零篡改去程安全钩子、`VTX` 投机能力事务（`vesper tx`）、SHA-256 CAS + 双 FTS5 无损日志折叠与三次连败熔断（`exit 125`），以及 `38` 锁机械置换收据（`vesper rules`）。当智能体一次修改了 `20` 个文件、而你在它跑完后亲手改了其中 `1` 个文件时，`vesper tx undo` 会按字节精确回滚其余 `19` 个无冲突文件，并将存在冲突的那 `1` 个文件完整保留在磁盘上（报告 `UNDONE_PARTIAL_MVCC`）交由人工复核，绝不静默覆盖你的手改代码。
+> VesperOS（`v0.0.18`）是面向 AI 编程智能体的 **第 2.5 层本地安全护栏与投机事务运行时（Layer 2.5 本地双向咽喉海关）**，位于 **第 2 层（Claude Code、Cursor、Codex、Antigravity 或通用 JSON 钩子客户端）** 与 **第 3 层（本机操作系统进程、文件系统与模型上下文窗口）** 之间。全系统收敛为单一零网络纯 Rust 可执行文件（`vesper`），本机零运行时依赖：`<= 2.5 ms` `G1`--`G8` 零篡改去程安全钩子、`VTX` 投机能力事务（`vesper tx`）、SHA-256 CAS + 双 FTS5 无损日志折叠与三次连败熔断（`exit 125`），以及 `38` 锁机械置换收据（`vesper rules`）。当智能体一次修改了 `20` 个文件、而你在它跑完后亲手改了其中 `1` 个文件时，`vesper tx undo` 会按字节精确回滚其余 `19` 个无冲突文件，并将存在冲突的那 `1` 个文件完整保留在磁盘上（报告 `UNDONE_PARTIAL_MVCC`）交由人工复核，绝不静默覆盖你的手改代码。
 
 ---
 
 ## 第 1 步 —— 60 秒安装单个校验二进制（macOS Apple Silicon 与 Linux x86_64）
 
-从 `v0.0.17` Release 下载 `install.sh` 与 `SHA256SUMS.txt`，核验安装脚本摘要后将单个独立可执行文件装入 `~/.local/bin/vesper`（[`scripts/install.sh`](scripts/install.sh) 在解压任何字节前强制执行 SHA-256 校验，1 比特不符即刻中止且零写盘）：
+从 `v0.0.18` Release 下载 `install.sh` 与 `SHA256SUMS.txt`，核验安装脚本摘要后将单个独立可执行文件装入 `~/.local/bin/vesper`（[`scripts/install.sh`](scripts/install.sh) 在解压任何字节前强制执行 SHA-256 校验，1 比特不符即刻中止且零写盘）：
 
 ```sh
-curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.17/install.sh &&
-curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.17/SHA256SUMS.txt &&
+curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.18/install.sh &&
+curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.18/SHA256SUMS.txt &&
 (
   if command -v shasum >/dev/null 2>&1; then
     grep -E '^[0-9a-fA-F]{64} [ *]install[.]sh$' SHA256SUMS.txt | shasum -a 256 -c -
@@ -24,7 +24,7 @@ curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.17/SHA
     grep -E '^[0-9a-fA-F]{64} [ *]install[.]sh$' SHA256SUMS.txt | sha256sum -c -
   fi
 ) &&
-sh install.sh --version v0.0.17 &&
+sh install.sh --version v0.0.18 &&
 export PATH="$HOME/.local/bin:$PATH" &&
 vesper --version && vesper doctor
 ```

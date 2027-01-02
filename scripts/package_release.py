@@ -212,7 +212,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         required=True,
         help="Target platform triple.",
     )
-    parser.add_argument("--version", type=str, required=True, help="Release SemVer (e.g. 0.0.17).")
+    parser.add_argument("--version", type=str, required=True, help="Release SemVer (e.g. 0.0.18).")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for release assets.")
     parser.add_argument("--json", action="store_true", help="Emit JSON build manifest to stdout.")
     return parser

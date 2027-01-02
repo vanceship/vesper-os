@@ -41,13 +41,21 @@ jobs:
               assert d["ok"] is True and d["violation_count"] == 0, (name, d)
           PYEOF
 
-      - name: Build arm64 single binary and run Tier-2 verification + Seatbelt & tarball lifecycle
+      - name: Enforce deny.toml zero-network policy, build arm64 binary, and run Tier-2 verification
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo test --locked
+          python -B -c '
+          import pathlib, re
+          banned = set(re.findall(r"name\s*=\s*\"([^\"]+)\"", pathlib.Path("deny.toml").read_text(encoding="ascii")))
+          assert len(banned) >= 11, banned
+          locked = set(re.findall(r"^name\s*=\s*\"([^\"]+)\"$", pathlib.Path("Cargo.lock").read_text(encoding="ascii"), re.M))
+          hits = sorted(banned & locked)
+          assert not hits, f"deny.toml banned network/TLS crates present in Cargo.lock: {hits}"
+          '
+          CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo test --workspace --locked
           CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo build --release --locked --bin vesper
-          test "$("$RUNNER_TEMP/cargo-target/release/vesper" --version)" = "vesper 0.0.17"
+          test "$("$RUNNER_TEMP/cargo-target/release/vesper" --version)" = "vesper 0.0.18"
           python -B scripts/fast_verify.py \
             --tier 2 \
             --rust-bin "$RUNNER_TEMP/cargo-target/release/vesper" \
@@ -55,6 +63,6 @@ jobs:
           python -B - << 'PYEOF'
           import json, os
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "fast_verify.json"), encoding="utf-8"))
-          assert d["ok"] is True and d["version"] == "0.0.17", d
+          assert d["ok"] is True and d["version"] == "0.0.18", d
           print(f"macOS Tier 2 OK in {d['total_elapsed_s']}s")
           PYEOF

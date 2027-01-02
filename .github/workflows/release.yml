@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (default: v0.0.17)"
+        description: "Release version tag (default: v0.0.18)"
         required: false
-        default: "v0.0.17"
+        default: "v0.0.18"
 
 permissions:
   contents: read
@@ -51,15 +51,46 @@ jobs:
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             RAW_TAG="${GITHUB_REF_NAME}"
           else
-            RAW_TAG="${{ inputs.version || 'v0.0.17' }}"
+            RAW_TAG="${{ inputs.version || 'v0.0.18' }}"
           fi
           CLEAN_VER="${RAW_TAG#v}"
           echo "tag=v${CLEAN_VER}" >> "$GITHUB_OUTPUT"
           echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
 
-      - name: Build single-binary vesper release executable
+      - name: Enforce deny.toml zero-network policy, parity lints, and workspace unit tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -B scripts/privacy_lint.py --root . --json > "$RUNNER_TEMP/rel_privacy_lint.json"
+          python3 -B scripts/doc_parity_lint.py --root . --json > "$RUNNER_TEMP/rel_doc_parity_lint.json"
+          python3 -B -c '
+          import json, os, pathlib, re
+          for fn in ("rel_privacy_lint.json", "rel_doc_parity_lint.json"):
+              d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], fn), encoding="utf-8"))
+              assert d["ok"] is True and d["violation_count"] == 0, (fn, d)
+          banned = set(re.findall(r"name\s*=\s*\"([^\"]+)\"", pathlib.Path("deny.toml").read_text(encoding="ascii")))
+          assert len(banned) >= 11, banned
+          locked = set(re.findall(r"^name\s*=\s*\"([^\"]+)\"$", pathlib.Path("Cargo.lock").read_text(encoding="ascii"), re.M))
+          hits = sorted(banned & locked)
+          assert not hits, f"deny.toml banned network/TLS crates present in Cargo.lock: {hits}"
+          '
+          cargo test --workspace --locked --target "${{ matrix.target }}"
+
+      - name: Build single-binary vesper release executable and verify 189-vector conformance oracle
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
         run: |
           cargo build --release --locked --target "${{ matrix.target }}" --bin vesper
+          python3 -B conformance/run_oracle.py \
+            --rust-bin "target/${{ matrix.target }}/release/vesper" \
+            --strict-rust-decisions \
+            --rust-pager \
+            --json > "$RUNNER_TEMP/rel_oracle.json"
+          python3 -B -c '
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "rel_oracle.json"), encoding="utf-8"))
+          assert d["ok"] is True and d["total_passed"] >= 189, d
+          '
 
       - name: Package deterministic release archive and SHA256SUMS.txt
         env:
@@ -171,7 +202,7 @@ jobs:
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             REL_TAG="${GITHUB_REF_NAME}"
           else
-            REL_TAG="${{ inputs.version || 'v0.0.17' }}"
+            REL_TAG="${{ inputs.version || 'v0.0.18' }}"
             case "$REL_TAG" in
               v*) ;;
               *) REL_TAG="v${REL_TAG}" ;;
