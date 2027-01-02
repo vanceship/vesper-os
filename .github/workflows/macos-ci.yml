@@ -67,14 +67,13 @@ jobs:
           import json, os, pathlib, sys
           rc = int(sys.argv[1])
           p = pathlib.Path(os.environ["RUNNER_TEMP"]) / "fast_verify.json"
-          if not p.is_file() or p.stat().st_size == 0:
-              raise SystemExit(f"fast_verify produced no JSON report (rc={rc})")
+          assert p.is_file() and p.stat().st_size > 0, (rc, str(p))
           d = json.loads(p.read_text(encoding="utf-8"))
           if rc != 0 or not d.get("ok"):
               for step in d.get("steps", []):
                   if not step.get("ok"):
                       print("FAILED STEP:", json.dumps(step, indent=2))
-              raise SystemExit(f"macOS Tier 2 failed (rc={rc}, ok={d.get(\"ok\")})")
+              raise SystemExit(1)
           assert d["version"] == "0.0.18", d
-          print(f"macOS Tier 2 OK in {d[\"total_elapsed_s\"]}s")
+          print("macOS Tier 2 OK in", d["total_elapsed_s"], "s")
           ' "$FV_RC"
