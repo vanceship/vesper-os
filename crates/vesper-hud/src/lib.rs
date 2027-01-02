@@ -969,6 +969,8 @@ fn scrub_personal_path_token(tok: &str) -> String {
 
 pub fn probe_host_hook_coverage(cwd: &Path) -> HostHookProbe {
     let home = env::var_os("VESPER_UP_HOOK_PROBE_HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("VESPER_HOME_OVERRIDE").filter(|v| !v.is_empty()))
         .or_else(|| env::var_os("HOME"))
         .map(PathBuf::from);
     let xdg_state = env::var_os("XDG_STATE_HOME")
@@ -997,7 +999,11 @@ pub fn probe_host_hook_coverage(cwd: &Path) -> HostHookProbe {
             continue;
         };
         let txt = String::from_utf8_lossy(&raw);
-        let mentions_vesper = txt.contains("redline_guard.py") || txt.contains("vesper hook");
+        let mentions_vesper = txt.contains("redline_guard.py")
+            || txt.contains("vesper hook")
+            || txt.contains("vesper-rust hook")
+            || txt.contains("vesper' hook")
+            || txt.contains("vesper-rust' hook");
         if mentions_vesper {
             outbound_guard = true;
             detected.push(scrub_personal_path_token(&p.display().to_string()));

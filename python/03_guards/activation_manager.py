@@ -229,6 +229,9 @@ def _bytes_sha256(data: bytes) -> str:
 
 
 def _home_dir(env: Mapping[str, str]) -> Path:
+    ov_home = env.get("VESPER_HOME_OVERRIDE", "").strip()
+    if ov_home:
+        return Path(ov_home).expanduser()
     raw_home = env.get("HOME", "").strip()
     if raw_home:
         return Path(raw_home).expanduser()
@@ -511,6 +514,7 @@ def render_hybrid_cli_router(rust_bin: Union[str, Path], py_bin: Union[str, Path
             f"PY_BIN={p_q}",
             'export VESPER_PREBUILT_RUST_BIN="$RUST_BIN"',
             'export VESPER_RUST_BIN="$RUST_BIN"',
+            'export VESPER_PYTHON_BIN="${VESPER_PYTHON_BIN:-$PY_BIN}"',
             "export PYTHONDONTWRITEBYTECODE=1",
             'if [ -z "${VESPER_STATE_DIR:-}" ] && [ -n "${VESPER_HOME:-}" ]; then',
             '  export VESPER_STATE_DIR="$VESPER_HOME"',
@@ -555,7 +559,39 @@ def render_hybrid_cli_router(rust_bin: Union[str, Path], py_bin: Union[str, Path
             "  exit 1",
             "fi",
             'case "$subcmd" in',
-            "  -V|--version|hook|top|rewind|card|gain|search|exec|run|page|tx)",
+            "  -V|--version|hook|top|rewind|card|gain|search|exec|run|page|tx|uninstall)",
+            '    if [ "$rust_ok" -eq 1 ]; then',
+            '      exec "$RUST_BIN" "$@"',
+            "    fi",
+            '    exec "$PY_BIN" "$@"',
+            "    ;;",
+            "  rules)",
+            '    if [ "$rust_ok" -eq 1 ]; then',
+            '      exec "$RUST_BIN" "$@"',
+            "    fi",
+            '    exec "$PY_BIN" "$@"',
+            "    ;;",
+            "  activate)",
+            '    for arg in "$@"; do',
+            '      case "$arg" in',
+            "        --policy|--policy=*|--commands|--preset|--preset=*|--rule-ledger|--rule-ledger=*|--mode|--mode=*|--bin-dir|--bin-dir=*|--state-file|--state-file=*|--profile|--profile=*|--no-profile|--persist-hint|--print-env|--force)",
+            '          exec "$PY_BIN" "$@"',
+            "          ;;",
+            "      esac",
+            "    done",
+            '    if [ "$rust_ok" -eq 1 ]; then',
+            '      exec "$RUST_BIN" "$@"',
+            "    fi",
+            '    exec "$PY_BIN" "$@"',
+            "    ;;",
+            "  deactivate|disable)",
+            '    for arg in "$@"; do',
+            '      case "$arg" in',
+            "        --state-file|--state-file=*|--force)",
+            '          exec "$PY_BIN" "$@"',
+            "          ;;",
+            "      esac",
+            "    done",
             '    if [ "$rust_ok" -eq 1 ]; then',
             '      exec "$RUST_BIN" "$@"',
             "    fi",
@@ -615,7 +651,12 @@ def _probe_json_hook_mentions_vesper(path: Path) -> Tuple[bool, bool, bool]:
         return False, False, False
     serialized = json.dumps(outbound_slices, ensure_ascii=True)
     has_py = "redline_guard.py" in serialized
-    has_rs = "vesper hook" in serialized or "vesper-rust hook" in serialized
+    has_rs = (
+        "vesper hook" in serialized
+        or "vesper-rust hook" in serialized
+        or "vesper' hook" in serialized
+        or "vesper-rust' hook" in serialized
+    )
     return (has_py or has_rs), has_py, False
 
 
@@ -1846,4 +1887,764 @@ def inspect_activation_status(
             "boundary_summary": BOUNDARY_NOTE,
         },
         "warnings": warnings,
+    }
+
+
+class LifecycleConfigError(ValueError):
+    """Fail-closed exit-2 exception for host lifecycle validation and symlink refusal."""
+
+    exit_code = 2
+
+
+_LIFECYCLE_BACKUP_SEQ = 0
+
+
+def _normalize_preserving_symlinks_py(raw: Path) -> Path:
+    abs_p = raw if raw.is_absolute() else (Path.cwd() / raw)
+    out = Path("/")
+    hit_symlink = False
+    for part in abs_p.parts[1:]:
+        if hit_symlink:
+            out = out / part
+            continue
+        if part in ("", "."):
+            continue
+        if part == "..":
+            out = out.parent
+            continue
+        out = out / part
+        if str(out) not in ("/", "/tmp", "/var"):
+            try:
+                if stat.S_ISLNK(os.lstat(out).st_mode):
+                    hit_symlink = True
+            except OSError:
+                pass
+    return out
+
+
+def _ensure_no_symlink_components_lifecycle(path: Path, label: str) -> None:
+    parts = path.parts
+    acc = Path(parts[0])
+    for idx, part in enumerate(parts[1:], 1):
+        if part == "..":
+            raise LifecycleConfigError(f"Refusing parent traversal in {label}: {path}")
+        if part in ("", "."):
+            continue
+        acc = acc / part
+        is_leaf = idx == len(parts) - 1
+        if sys.platform == "darwin" and not is_leaf and str(acc) in ("/tmp", "/var"):
+            continue
+        try:
+            st = os.lstat(acc)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise LifecycleConfigError(f"Refusing symlinked {label} component '{acc}': {path}")
+
+
+def _validate_lifecycle_directory(path: Path, label: str) -> None:
+    _ensure_no_symlink_components_lifecycle(path, label)
+    for candidate in (path, *path.parents):
+        try:
+            info = candidate.stat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise LifecycleConfigError(f"Invalid {label} '{candidate}': {exc}") from exc
+        if not stat.S_ISDIR(info.st_mode):
+            raise LifecycleConfigError(f"{label} path is not a directory: {candidate}")
+
+
+def _resolve_lifecycle_home_py(
+    explicit_home: Optional[Union[str, Path]],
+    env: Mapping[str, str],
+) -> Path:
+    if explicit_home is not None:
+        raw_str = str(explicit_home)
+        if not raw_str.strip():
+            raise LifecycleConfigError("--home requires a non-empty path.")
+        raw = Path(raw_str)
+    else:
+        ov = env.get("VESPER_HOME_OVERRIDE", "").strip() or env.get("HOME", "").strip()
+        if not ov:
+            raise LifecycleConfigError("Unable to resolve target home directory (pass --home or set HOME).")
+        raw = Path(ov)
+    norm = _normalize_preserving_symlinks_py(raw)
+    if str(norm) == "/":
+        raise LifecycleConfigError("Refusing root '/' as target --home directory.")
+    _validate_lifecycle_directory(norm, "--home")
+    return norm
+
+
+def _resolve_lifecycle_state_dir_py(
+    home: Path,
+    explicit_state_dir: Optional[Union[str, Path]],
+    env: Mapping[str, str],
+) -> Path:
+    if explicit_state_dir is not None:
+        raw = Path(explicit_state_dir)
+    else:
+        env_sd = env.get("VESPER_STATE_DIR", "").strip()
+        raw = Path(env_sd) if env_sd else (home / ".vesper")
+    norm = _normalize_preserving_symlinks_py(raw)
+    if str(norm) == "/":
+        raise LifecycleConfigError("Refusing root '/' as target state directory.")
+    _validate_lifecycle_directory(norm, "state directory")
+    return norm
+
+
+def _resolve_active_vesper_bin_py(
+    explicit_bin: Optional[Union[str, Path]],
+    env: Mapping[str, str],
+) -> Path:
+    if explicit_bin is not None:
+        s = str(explicit_bin)
+        if not s.strip() or "\x00" in s or "\n" in s or "\r" in s:
+            raise LifecycleConfigError("--bin-path must be a valid single-line executable path.")
+        bp = Path(s)
+        return bp if bp.is_absolute() else (Path.cwd() / bp)
+    arg0 = Path(sys.argv[0]) if sys.argv else Path("")
+    if arg0.name in ("vesper", "vesper-rust"):
+        cand = arg0 if arg0.is_absolute() else (Path.cwd() / arg0)
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return cand
+    for key in ("VESPER_RUST_BIN", "VESPER_PREBUILT_RUST_BIN"):
+        val = env.get(key, "").strip()
+        if val and val.lower() not in ("0", "none", "disable", "disabled"):
+            cp = Path(val)
+            if cp.is_file() and os.access(str(cp), os.X_OK):
+                return cp if cp.is_absolute() else (Path.cwd() / cp)
+    which_v = shutil.which("vesper", path=env.get("PATH"))
+    if which_v:
+        return Path(which_v)
+    return (Path(__file__).resolve().parents[1] / "vesper.py").resolve()
+
+
+def _format_hook_command_py(bin_path: Path, host: str) -> str:
+    raw = str(bin_path)
+    safe = bool(raw) and all(
+        ch.isalnum() or ch in "_./:@+-" for ch in raw
+    )
+    if safe:
+        return f"{raw} hook {host}"
+    quoted = "'" + raw.replace("'", "'\"'\"'") + "'"
+    return f"{quoted} hook {host}"
+
+
+def is_vesper_hook_command(cmd: str) -> bool:
+    if "redline_guard.py" in cmd:
+        return True
+    toks = cmd.replace("'", " ").replace('"', " ").split()
+    for idx in range(len(toks) - 1):
+        base = os.path.basename(toks[idx])
+        if base in ("vesper", "vesper-rust", "vesper.py") and toks[idx + 1] == "hook":
+            return True
+    return False
+
+
+def _parse_host_selection_py(raw: str) -> str:
+    val = str(raw).strip().lower()
+    if val in ("claude", "claude-code"):
+        return "claude"
+    if val == "cursor":
+        return "cursor"
+    if val == "all":
+        return "all"
+    raise LifecycleConfigError(
+        f"Invalid --host value '{raw}': expected 'claude', 'cursor', or 'all'."
+    )
+
+
+def _preflight_host_config_py(home: Path, dot_dir: str, file_name: str) -> Dict[str, Any]:
+    parent_dir = home / dot_dir
+    config_path = parent_dir / file_name
+    try:
+        pst = os.lstat(parent_dir)
+    except OSError:
+        pst = None
+    if pst is not None:
+        if stat.S_ISLNK(pst.st_mode):
+            raise LifecycleConfigError(f"Refusing symlinked host config directory: {parent_dir}")
+        if not stat.S_ISDIR(pst.st_mode):
+            raise LifecycleConfigError(f"Host config parent path exists and is not a directory: {parent_dir}")
+    _ensure_no_symlink_components_lifecycle(parent_dir, "host config directory")
+
+    try:
+        cst = os.lstat(config_path)
+    except FileNotFoundError:
+        return {
+            "parent_dir": parent_dir,
+            "config_path": config_path,
+            "existed_before": False,
+            "had_0600_mode": False,
+            "raw_bytes": b"",
+            "doc": {},
+        }
+    except OSError as exc:
+        raise LifecycleConfigError(f"Unable to inspect host config '{config_path}': {exc}") from exc
+
+    if stat.S_ISLNK(cst.st_mode):
+        raise LifecycleConfigError(f"Refusing symlinked host config file: {config_path}")
+    if not stat.S_ISREG(cst.st_mode):
+        raise LifecycleConfigError(f"Host config path exists and is not a regular file: {config_path}")
+
+    try:
+        fd = os.open(str(config_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise LifecycleConfigError(f"Failed to read host config '{config_path}': {exc}") from exc
+    try:
+        chunks = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        raw_bytes = b"".join(chunks)
+    finally:
+        os.close(fd)
+
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise LifecycleConfigError(f"Host config '{config_path}' is not valid UTF-8.") from exc
+
+    if not text.strip():
+        doc: Any = {}
+    else:
+        try:
+            doc = json.loads(text)
+        except ValueError as exc:
+            raise LifecycleConfigError(f"Host config '{config_path}' contains malformed JSON: {exc}") from exc
+
+    if not isinstance(doc, dict):
+        raise LifecycleConfigError(f"Host config '{config_path}' root must be a JSON object.")
+    if "hooks" in doc and not isinstance(doc["hooks"], dict):
+        raise LifecycleConfigError(f"Host config '{config_path}' field 'hooks' must be a JSON object.")
+    return {
+        "parent_dir": parent_dir,
+        "config_path": config_path,
+        "existed_before": True,
+        "had_0600_mode": stat.S_IMODE(cst.st_mode) == 0o600,
+        "raw_bytes": raw_bytes,
+        "doc": doc,
+    }
+
+
+def _atomic_write_0600_nofollow_py(dest: Path, payload: bytes) -> None:
+    _ensure_no_symlink_components_lifecycle(dest, "target file")
+    parent = dest.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if stat.S_ISLNK(os.lstat(parent).st_mode):
+        raise LifecycleConfigError(f"Refusing symlinked directory: {parent}")
+    try:
+        os.chmod(parent, 0o700)
+    except OSError:
+        pass
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp_", dir=str(parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            dst_st = os.lstat(dest)
+            if stat.S_ISLNK(dst_st.st_mode):
+                raise LifecycleConfigError(f"Refusing symlinked target file: {dest}")
+        except FileNotFoundError:
+            pass
+        os.replace(tmp_name, str(dest))
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def _strip_claude_event_entries_py(
+    arr: Sequence[Any],
+    config_path: Path,
+    event_name: str,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    out: List[Dict[str, Any]] = []
+    removed = False
+    for item in arr:
+        if not isinstance(item, dict):
+            raise LifecycleConfigError(
+                f"Host config '{config_path}' hooks.{event_name} entry must be a JSON object."
+            )
+        if "hooks" in item:
+            inner = item["hooks"]
+            if not isinstance(inner, list):
+                raise LifecycleConfigError(
+                    f"Host config '{config_path}' hooks.{event_name}[].hooks must be a JSON array."
+                )
+            kept = []
+            for h in inner:
+                cmd = h.get("command") if isinstance(h, dict) else None
+                if isinstance(cmd, str) and is_vesper_hook_command(cmd):
+                    removed = True
+                else:
+                    kept.append(h)
+            if kept:
+                cloned = dict(item)
+                cloned["hooks"] = kept
+                out.append(cloned)
+            elif len(inner) == 0:
+                out.append(dict(item))
+            else:
+                removed = True
+        elif isinstance(item.get("command"), str) and is_vesper_hook_command(item["command"]):
+            removed = True
+        else:
+            out.append(dict(item))
+    return out, removed
+
+
+def _merge_claude_activate_py(
+    orig_doc: Mapping[str, Any],
+    hook_cmd: str,
+    config_path: Path,
+) -> Dict[str, Any]:
+    doc = json.loads(json.dumps(dict(orig_doc)))
+    hooks_map = dict(doc.get("hooks") or {})
+    for ev, matcher_opt, timeout_sec in (("PreToolUse", "*", 10), ("Stop", None, 5)):
+        existing = hooks_map.get(ev, [])
+        if not isinstance(existing, list):
+            raise LifecycleConfigError(f"Host config '{config_path}' hooks.{ev} must be a JSON array.")
+        cleaned, _ = _strip_claude_event_entries_py(existing, config_path, ev)
+        entry: Dict[str, Any] = {}
+        if matcher_opt is not None:
+            entry["matcher"] = matcher_opt
+        entry["hooks"] = [{"type": "command", "command": hook_cmd, "timeout": timeout_sec}]
+        cleaned.append(entry)
+        hooks_map[ev] = cleaned
+    if isinstance(hooks_map.get("UserPromptSubmit"), list):
+        cleaned_up, removed_up = _strip_claude_event_entries_py(
+            hooks_map["UserPromptSubmit"], config_path, "UserPromptSubmit"
+        )
+        if removed_up:
+            if cleaned_up:
+                hooks_map["UserPromptSubmit"] = cleaned_up
+            else:
+                hooks_map.pop("UserPromptSubmit", None)
+    doc["hooks"] = hooks_map
+    return doc
+
+
+def _strip_claude_deactivate_py(
+    orig_doc: Mapping[str, Any],
+    config_path: Path,
+) -> Tuple[Dict[str, Any], bool]:
+    doc = json.loads(json.dumps(dict(orig_doc)))
+    hooks_obj = doc.get("hooks")
+    if not isinstance(hooks_obj, dict):
+        return doc, False
+    new_hooks: Dict[str, Any] = {}
+    any_removed = False
+    for ev, val in hooks_obj.items():
+        if isinstance(val, list):
+            cleaned, removed = _strip_claude_event_entries_py(val, config_path, ev)
+            if removed:
+                any_removed = True
+            if cleaned or not removed:
+                new_hooks[ev] = cleaned
+        else:
+            new_hooks[ev] = val
+    if any_removed and not new_hooks:
+        doc.pop("hooks", None)
+    else:
+        doc["hooks"] = new_hooks
+    return doc, any_removed
+
+
+def _strip_cursor_event_entries_py(
+    arr: Sequence[Any],
+    config_path: Path,
+    event_name: str,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    out: List[Dict[str, Any]] = []
+    removed = False
+    for item in arr:
+        if not isinstance(item, dict):
+            raise LifecycleConfigError(
+                f"Host config '{config_path}' hooks.{event_name} entry must be a JSON object."
+            )
+        if isinstance(item.get("command"), str) and is_vesper_hook_command(item["command"]):
+            removed = True
+            continue
+        if isinstance(item.get("hooks"), list):
+            inner = item["hooks"]
+            kept = []
+            for h in inner:
+                cmd = h.get("command") if isinstance(h, dict) else None
+                if isinstance(cmd, str) and is_vesper_hook_command(cmd):
+                    removed = True
+                else:
+                    kept.append(h)
+            if kept:
+                cloned = dict(item)
+                cloned["hooks"] = kept
+                out.append(cloned)
+            elif len(inner) == 0:
+                out.append(dict(item))
+            else:
+                removed = True
+            continue
+        out.append(dict(item))
+    return out, removed
+
+
+def _merge_cursor_activate_py(
+    orig_doc: Mapping[str, Any],
+    hook_cmd: str,
+    config_path: Path,
+) -> Dict[str, Any]:
+    doc = json.loads(json.dumps(dict(orig_doc)))
+    if "version" not in doc:
+        doc["version"] = 1
+    hooks_map = dict(doc.get("hooks") or {})
+    for ev in ("beforeShellExecution", "stop"):
+        existing = hooks_map.get(ev, [])
+        if not isinstance(existing, list):
+            raise LifecycleConfigError(f"Host config '{config_path}' hooks.{ev} must be a JSON array.")
+        cleaned, _ = _strip_cursor_event_entries_py(existing, config_path, ev)
+        cleaned.append({"command": hook_cmd})
+        hooks_map[ev] = cleaned
+    doc["hooks"] = hooks_map
+    return doc
+
+
+def _strip_cursor_deactivate_py(
+    orig_doc: Mapping[str, Any],
+    config_path: Path,
+) -> Tuple[Dict[str, Any], bool]:
+    doc = json.loads(json.dumps(dict(orig_doc)))
+    hooks_obj = doc.get("hooks")
+    if not isinstance(hooks_obj, dict):
+        return doc, False
+    new_hooks: Dict[str, Any] = {}
+    any_removed = False
+    for ev, val in hooks_obj.items():
+        if isinstance(val, list):
+            cleaned, removed = _strip_cursor_event_entries_py(val, config_path, ev)
+            if removed:
+                any_removed = True
+            if cleaned or not removed:
+                new_hooks[ev] = cleaned
+        else:
+            new_hooks[ev] = val
+    doc["hooks"] = new_hooks
+    return doc, any_removed
+
+
+def _write_timestamped_backup_0600_py(state_dir: Path, prefix_label: str, raw_bytes: bytes) -> Path:
+    global _LIFECYCLE_BACKUP_SEQ
+    _LIFECYCLE_BACKUP_SEQ += 1
+    backup_dir = state_dir / "backups" / "host_configs"
+    _ensure_no_symlink_components_lifecycle(backup_dir, "backup directory")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(backup_dir, 0o700)
+    epoch_ms = int(time.time() * 1000)
+    backup_path = backup_dir / f"{prefix_label}.{epoch_ms}_{os.getpid()}_{_LIFECYCLE_BACKUP_SEQ}.bak"
+    _atomic_write_0600_nofollow_py(backup_path, raw_bytes)
+    return backup_path
+
+
+def activate_host_hooks(
+    *,
+    host: str = "all",
+    home: Optional[Union[str, Path]] = None,
+    bin_path: Optional[Union[str, Path]] = None,
+    state_dir: Optional[Union[str, Path]] = None,
+    dry_run: bool = False,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Non-destructively merge VesperOS hooks into Claude Code and/or Cursor with 0600 backups."""
+    eff_env = os.environ if env is None else env
+    sel = _parse_host_selection_py(host)
+    home_p = _resolve_lifecycle_home_py(home, eff_env)
+    state_p = _resolve_lifecycle_state_dir_py(home_p, state_dir, eff_env)
+    bin_p = _resolve_active_vesper_bin_py(bin_path, eff_env)
+
+    inc_claude = sel in ("claude", "all")
+    inc_cursor = sel in ("cursor", "all")
+
+    claude_pre = None
+    if inc_claude:
+        pre = _preflight_host_config_py(home_p, ".claude", "settings.json")
+        merged = _merge_claude_activate_py(
+            pre["doc"], _format_hook_command_py(bin_p, "claude"), pre["config_path"]
+        )
+        claude_pre = (pre, merged)
+
+    cursor_pre = None
+    if inc_cursor:
+        pre = _preflight_host_config_py(home_p, ".cursor", "hooks.json")
+        merged = _merge_cursor_activate_py(
+            pre["doc"], _format_hook_command_py(bin_p, "cursor"), pre["config_path"]
+        )
+        cursor_pre = (pre, merged)
+
+    _ensure_no_symlink_components_lifecycle(state_p / "backups" / "host_configs", "backup directory")
+
+    def _apply(item: Optional[Tuple[Dict[str, Any], Dict[str, Any]]], default_p: Path, bak_prefix: str) -> Dict[str, Any]:
+        if item is None:
+            return {
+                "selected": False,
+                "config_path": str(default_p),
+                "existed_before": False,
+                "changed": False,
+                "already_active": False,
+                "backup_path": None,
+                "mode_octal": "0600",
+            }
+        pre_i, merged_i = item
+        same_json = bool(pre_i["existed_before"] and pre_i["doc"] == merged_i)
+        already_active = bool(same_json and pre_i["had_0600_mode"])
+        changed = not already_active
+        bak_str: Optional[str] = None
+        if changed and not dry_run:
+            if pre_i["existed_before"]:
+                bak_str = str(_write_timestamped_backup_0600_py(state_p, bak_prefix, pre_i["raw_bytes"]))
+            rendered = json.dumps(merged_i, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            _atomic_write_0600_nofollow_py(pre_i["config_path"], rendered.encode("utf-8"))
+        return {
+            "selected": True,
+            "config_path": str(pre_i["config_path"]),
+            "existed_before": bool(pre_i["existed_before"]),
+            "changed": changed,
+            "already_active": already_active,
+            "backup_path": bak_str,
+            "mode_octal": "0600",
+        }
+
+    claude_rep = _apply(claude_pre, home_p / ".claude" / "settings.json", "claude_settings.json")
+    cursor_rep = _apply(cursor_pre, home_p / ".cursor" / "hooks.json", "cursor_hooks.json")
+
+    return {
+        "ok": True,
+        "schema_version": "1.0",
+        "version": VESPER_VERSION,
+        "action": "activate",
+        "dry_run": bool(dry_run),
+        "host": sel,
+        "home": str(home_p),
+        "bin_path": str(bin_p),
+        "state_dir": str(state_p),
+        "targets": {
+            "claude": claude_rep,
+            "cursor": cursor_rep,
+        },
+    }
+
+
+def deactivate_host_hooks(
+    *,
+    host: str = "all",
+    home: Optional[Union[str, Path]] = None,
+    state_dir: Optional[Union[str, Path]] = None,
+    dry_run: bool = False,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Remove only VesperOS hook entries from Claude Code and/or Cursor, preserving user settings."""
+    eff_env = os.environ if env is None else env
+    sel = _parse_host_selection_py(host)
+    home_p = _resolve_lifecycle_home_py(home, eff_env)
+    state_p = _resolve_lifecycle_state_dir_py(home_p, state_dir, eff_env)
+
+    inc_claude = sel in ("claude", "all")
+    inc_cursor = sel in ("cursor", "all")
+
+    claude_pre = None
+    if inc_claude:
+        pre = _preflight_host_config_py(home_p, ".claude", "settings.json")
+        stripped, removed = (
+            _strip_claude_deactivate_py(pre["doc"], pre["config_path"])
+            if pre["existed_before"]
+            else ({}, False)
+        )
+        claude_pre = (pre, stripped, removed)
+
+    cursor_pre = None
+    if inc_cursor:
+        pre = _preflight_host_config_py(home_p, ".cursor", "hooks.json")
+        stripped, removed = (
+            _strip_cursor_deactivate_py(pre["doc"], pre["config_path"])
+            if pre["existed_before"]
+            else ({}, False)
+        )
+        cursor_pre = (pre, stripped, removed)
+
+    def _apply(item: Optional[Tuple[Dict[str, Any], Dict[str, Any], bool]], default_p: Path) -> Dict[str, Any]:
+        if item is None:
+            return {
+                "selected": False,
+                "config_path": str(default_p),
+                "existed_before": False,
+                "changed": False,
+                "already_inactive": True,
+                "mode_octal": "0600",
+            }
+        pre_i, stripped_i, removed_i = item
+        if not pre_i["existed_before"] or not removed_i:
+            return {
+                "selected": True,
+                "config_path": str(pre_i["config_path"]),
+                "existed_before": bool(pre_i["existed_before"]),
+                "changed": False,
+                "already_inactive": True,
+                "mode_octal": "0600",
+            }
+        if not dry_run:
+            rendered = json.dumps(stripped_i, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            _atomic_write_0600_nofollow_py(pre_i["config_path"], rendered.encode("utf-8"))
+        return {
+            "selected": True,
+            "config_path": str(pre_i["config_path"]),
+            "existed_before": True,
+            "changed": True,
+            "already_inactive": False,
+            "mode_octal": "0600",
+        }
+
+    claude_rep = _apply(claude_pre, home_p / ".claude" / "settings.json")
+    cursor_rep = _apply(cursor_pre, home_p / ".cursor" / "hooks.json")
+    already_inactive = (not claude_rep["selected"] or claude_rep["already_inactive"]) and (
+        not cursor_rep["selected"] or cursor_rep["already_inactive"]
+    )
+
+    return {
+        "ok": True,
+        "schema_version": "1.0",
+        "version": VESPER_VERSION,
+        "action": "deactivate",
+        "dry_run": bool(dry_run),
+        "host": sel,
+        "home": str(home_p),
+        "state_dir": str(state_p),
+        "already_inactive": already_inactive,
+        "targets": {
+            "claude": claude_rep,
+            "cursor": cursor_rep,
+        },
+    }
+
+
+def _remove_tree_nofollow_py(root: Path) -> None:
+    try:
+        st = os.lstat(root)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise LifecycleConfigError(f"Failed to inspect '{root}': {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        os.unlink(root)
+        return
+    with os.scandir(root) as it:
+        entries = list(it)
+    for entry in entries:
+        cst = entry.stat(follow_symlinks=False)
+        cp = Path(entry.path)
+        if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+            os.unlink(cp)
+        else:
+            _remove_tree_nofollow_py(cp)
+    os.rmdir(root)
+
+
+def uninstall_vesper(
+    *,
+    home: Optional[Union[str, Path]] = None,
+    bin_dir: Optional[Union[str, Path]] = None,
+    state_dir: Optional[Union[str, Path]] = None,
+    purge_data: bool = False,
+    dry_run: bool = False,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Deactivate host hooks, remove VesperOS binaries, and preserve state_dir unless purge_data."""
+    eff_env = os.environ if env is None else env
+    home_p = _resolve_lifecycle_home_py(home, eff_env)
+    state_p = _resolve_lifecycle_state_dir_py(home_p, state_dir, eff_env)
+    raw_bd = Path(bin_dir) if bin_dir is not None else (home_p / ".local" / "bin")
+    bin_p = _normalize_preserving_symlinks_py(raw_bd)
+    if str(bin_p) == "/" or bin_p == home_p:
+        raise LifecycleConfigError(f"Refusing unsafe --bin-dir target: {bin_p}")
+    _validate_lifecycle_directory(bin_p, "--bin-dir")
+
+    if purge_data and (state_p == home_p or state_p in home_p.parents or state_p == bin_p or state_p in bin_p.parents):
+        raise LifecycleConfigError(f"Refusing unsafe --purge-data state directory: {state_p}")
+
+    dot_local = home_p / ".local"
+    dot_share = dot_local / "share"
+    for anc in (dot_local, dot_share):
+        try:
+            if stat.S_ISLNK(os.lstat(anc).st_mode):
+                raise LifecycleConfigError(f"Refusing symlinked share ancestor: {anc}")
+        except FileNotFoundError:
+            pass
+
+    deact = deactivate_host_hooks(
+        host="all",
+        home=home_p,
+        state_dir=state_p,
+        dry_run=dry_run,
+        env=eff_env,
+    )
+
+    removed_paths: List[str] = []
+    for bname in ("vesper", "vesper-rust"):
+        bp = bin_p / bname
+        try:
+            bst = os.lstat(bp)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(bst.st_mode) or stat.S_ISREG(bst.st_mode):
+            if not dry_run:
+                os.unlink(bp)
+            removed_paths.append(str(bp))
+
+    share_vesper = dot_share / "vesper-os"
+    try:
+        sst = os.lstat(share_vesper)
+    except FileNotFoundError:
+        sst = None
+    if sst is not None:
+        if not dry_run:
+            if stat.S_ISLNK(sst.st_mode) or not stat.S_ISDIR(sst.st_mode):
+                os.unlink(share_vesper)
+            else:
+                _remove_tree_nofollow_py(share_vesper)
+        removed_paths.append(str(share_vesper))
+
+    try:
+        os.lstat(state_p)
+        state_existed = True
+    except FileNotFoundError:
+        state_existed = False
+
+    if purge_data:
+        if state_existed and not dry_run:
+            _remove_tree_nofollow_py(state_p)
+        if state_existed:
+            removed_paths.append(str(state_p))
+        state_data_preserved = False
+        state_data_purged = state_existed
+    else:
+        state_data_preserved = True
+        state_data_purged = False
+
+    return {
+        "ok": True,
+        "schema_version": "1.0",
+        "version": VESPER_VERSION,
+        "action": "uninstall",
+        "dry_run": bool(dry_run),
+        "purge_data": bool(purge_data),
+        "home": str(home_p),
+        "bin_dir": str(bin_p),
+        "state_dir": str(state_p),
+        "deactivated": deact["targets"],
+        "removed_paths": removed_paths,
+        "state_data_preserved": state_data_preserved,
+        "state_data_purged": state_data_purged,
     }

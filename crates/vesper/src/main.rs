@@ -2,6 +2,8 @@
 //! Implements a zero-overhead `argv` pre-dispatch fast path for `vesper hook <host>`
 //! so cold-start hook invocations complete in `< 2.5 ms` without initializing `clap`, SQLite, or TUI.
 
+mod lifecycle_cmd;
+mod rules_cmd;
 mod vtx;
 
 use std::env;
@@ -723,6 +725,97 @@ enum Commands {
         #[command(subcommand)]
         action: TxCommands,
     },
+    /// Inspect the 38-lock Mechanical Displacement Receipt and local 3-bucket prose audit
+    Rules {
+        /// Target workspace directory (defaults to current working directory)
+        #[arg(long = "workspace", visible_alias = "repo", global = true)]
+        workspace: Option<PathBuf>,
+        /// Explicit Markdown/rule file(s) to scan instead of workspace auto-discovery
+        #[arg(long = "file", global = true)]
+        files: Vec<PathBuf>,
+        /// Optional explicit `rule_ledger.json` path
+        #[arg(long, global = true)]
+        ledger: Option<PathBuf>,
+        /// Scan workspace rule files only (skip home host files)
+        #[arg(long, global = true)]
+        workspace_only: bool,
+        /// Expand all 38 factory runtime locks in the ASCII table
+        #[arg(long, global = true)]
+        all: bool,
+        /// Append read-only `- [file:line -> lock]` preview lines
+        #[arg(long, global = true)]
+        diff: bool,
+        /// Write share-safe `0600` dark industrial SVG receipt card
+        #[arg(long, global = true)]
+        svg: Option<PathBuf>,
+        /// Emit structured JSON output
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<RulesSubcommands>,
+    },
+    /// Non-destructively install VesperOS hooks into Claude Code and/or Cursor (`0600` atomic merge + backup)
+    Activate {
+        /// Target host editor (`claude`, `cursor`, or `all`)
+        #[arg(long, default_value = "all")]
+        host: String,
+        /// Target home directory override (defaults to `$VESPER_HOME_OVERRIDE` or `$HOME`)
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Explicit `vesper` executable path recorded in hook commands
+        #[arg(long)]
+        bin_path: Option<PathBuf>,
+        /// Preview activation changes without modifying disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Non-destructively remove only VesperOS hooks from Claude Code and/or Cursor, preserving user settings
+    #[command(visible_alias = "disable")]
+    Deactivate {
+        /// Target host editor (`claude`, `cursor`, or `all`)
+        #[arg(long, default_value = "all")]
+        host: String,
+        /// Target home directory override (defaults to `$VESPER_HOME_OVERRIDE` or `$HOME`)
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Preview deactivation changes without modifying disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deactivate host hooks, remove VesperOS binaries, and preserve `<state_dir>` data unless `--purge-data`
+    Uninstall {
+        /// Target home directory override (defaults to `$VESPER_HOME_OVERRIDE` or `$HOME`)
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Target binary installation directory (defaults to `<home>/.local/bin`)
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        /// Explicitly delete `<state_dir>` (`<home>/.vesper`) user audit logs, CAS blobs, and VTX history
+        #[arg(long)]
+        purge_data: bool,
+        /// Preview uninstall actions without modifying disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RulesSubcommands {
+    /// Print the 38-lock mechanical displacement receipt and local 3-bucket prose audit
+    List,
+    /// Run 3-bucket workspace/host prose audit
+    Scan,
+    /// Print dual-ledger displacement receipt
+    Report,
 }
 
 #[derive(Debug, Subcommand)]
@@ -987,8 +1080,7 @@ fn discover_python_control_plane() -> Option<PythonControlPlane> {
 fn is_python_only_subcommand(sub: &str) -> bool {
     matches!(
         sub,
-        "rules"
-            | "down"
+        "down"
             | "ui"
             | "xray"
             | "slim"
@@ -997,8 +1089,6 @@ fn is_python_only_subcommand(sub: &str) -> bool {
             | "ablate"
             | "principles"
             | "council"
-            | "activate"
-            | "deactivate"
             | "harden"
             | "unharden"
             | "audit"
@@ -1023,6 +1113,122 @@ fn is_python_only_subcommand(sub: &str) -> bool {
             | "tournament"
             | "policy"
     )
+}
+
+fn rules_has_python_control_args(tail: &[OsString]) -> bool {
+    let mut i = 0usize;
+    let mut sub_act: Option<&str> = None;
+    let mut saw_ledger = false;
+    let mut saw_scan_positional = false;
+    while i < tail.len() {
+        let Some(s) = tail[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if matches!(
+            s,
+            "--workspace" | "--repo" | "--file" | "--svg" | "--state-dir" | "--baseline-bytes"
+        ) {
+            i += 2;
+            continue;
+        }
+        if s == "--ledger" {
+            saw_ledger = true;
+            i += 2;
+            continue;
+        }
+        if s.starts_with("--ledger=") {
+            saw_ledger = true;
+            i += 1;
+            continue;
+        }
+        if s.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if sub_act.is_none() {
+            sub_act = Some(s);
+            if matches!(
+                s,
+                "compile"
+                    | "mutate"
+                    | "verify"
+                    | "gate"
+                    | "hash-slice"
+                    | "init-spec"
+                    | "apply"
+                    | "promote"
+                    | "demote"
+                    | "show"
+            ) {
+                return true;
+            }
+        } else if sub_act == Some("scan") {
+            saw_scan_positional = true;
+        }
+        i += 1;
+    }
+    if sub_act == Some("report") && saw_ledger {
+        return true;
+    }
+    if sub_act == Some("scan") && saw_scan_positional {
+        return true;
+    }
+    false
+}
+
+fn activate_has_python_shim_flags(tail: &[OsString]) -> bool {
+    for tok in tail {
+        let Some(s) = tok.to_str() else {
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if matches!(
+            s,
+            "--policy"
+                | "--commands"
+                | "--preset"
+                | "--rule-ledger"
+                | "--mode"
+                | "--bin-dir"
+                | "--state-file"
+                | "--profile"
+                | "--no-profile"
+                | "--persist-hint"
+                | "--print-env"
+                | "--force"
+        ) || s.starts_with("--policy=")
+            || s.starts_with("--preset=")
+            || s.starts_with("--rule-ledger=")
+            || s.starts_with("--mode=")
+            || s.starts_with("--bin-dir=")
+            || s.starts_with("--state-file=")
+            || s.starts_with("--profile=")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn deactivate_has_python_shim_flags(tail: &[OsString]) -> bool {
+    for tok in tail {
+        let Some(s) = tok.to_str() else {
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if matches!(s, "--state-file" | "--force") || s.starts_with("--state-file=") {
+            return true;
+        }
+    }
+    false
 }
 
 fn up_has_python_control_flags(tail: &[OsString]) -> bool {
@@ -1286,11 +1492,26 @@ fn preprocess_and_maybe_delegate(raw_args: Vec<OsString>) -> PreDispatchOutcome 
     if root_json
         && matches!(
             subcmd.as_deref(),
-            Some("up" | "card" | "gain" | "exec" | "run" | "page" | "search" | "doctor" | "tx")
+            Some(
+                "up"
+                    | "card"
+                    | "gain"
+                    | "exec"
+                    | "run"
+                    | "page"
+                    | "search"
+                    | "doctor"
+                    | "tx"
+                    | "rules"
+                    | "activate"
+                    | "deactivate"
+                    | "disable"
+                    | "uninstall"
+            )
         )
         && !sub_already_has_json
     {
-        if is_exec || is_tx {
+        if is_exec || is_tx || subcmd.as_deref() == Some("rules") {
             cleaned.insert(2, OsString::from("--json"));
         } else {
             cleaned.push(OsString::from("--json"));
@@ -1313,7 +1534,13 @@ fn preprocess_and_maybe_delegate(raw_args: Vec<OsString>) -> PreDispatchOutcome 
             .is_some_and(|s| is_python_only_subcommand(s))
         || (subcmd.as_deref() == Some("up") && up_has_python_control_flags(tail_after_sub))
         || (subcmd.as_deref() == Some("doctor")
-            && doctor_has_python_control_flags(tail_after_sub));
+            && doctor_has_python_control_flags(tail_after_sub))
+        || (subcmd.as_deref() == Some("rules")
+            && rules_has_python_control_args(tail_after_sub))
+        || (subcmd.as_deref() == Some("activate")
+            && activate_has_python_shim_flags(tail_after_sub))
+        || (matches!(subcmd.as_deref(), Some("deactivate" | "disable"))
+            && deactivate_has_python_shim_flags(tail_after_sub));
 
     if needs_python {
         let label = if help_all {
@@ -1327,7 +1554,7 @@ fn preprocess_and_maybe_delegate(raw_args: Vec<OsString>) -> PreDispatchOutcome 
             );
         }
         let msg = format!(
-            "subcommand '{label}' requires the VesperOS Python control plane (not installed in this Rust-only topology). Install the 'vesper-os' Python package or use native Rust commands (hook, exec, page, search, card, gain, up, top, doctor)."
+            "subcommand '{label}' requires the VesperOS Python control plane (not installed in this Rust-only topology). Install the 'vesper-os' Python package or use native Rust commands (hook, exec, page, search, card, gain, up, top, doctor, tx, rules, activate, deactivate, uninstall)."
         );
         if want_json {
             println!(
@@ -1887,7 +2114,10 @@ fn probe_json_hook_mentions_vesper(path: &Path) -> (bool, bool, bool) {
     }
     let ser = serde_json::to_string(&outbound_slices).unwrap_or_default();
     let has_py = ser.contains("redline_guard.py");
-    let has_rs = ser.contains("vesper hook") || ser.contains("vesper-rust hook");
+    let has_rs = ser.contains("vesper hook")
+        || ser.contains("vesper-rust hook")
+        || ser.contains("vesper' hook")
+        || ser.contains("vesper-rust' hook");
     (has_py || has_rs, has_py, false)
 }
 
@@ -1952,6 +2182,7 @@ fn probe_rust_doctor_takeover_scope(cwd: &Path) -> Value {
     let home = env::var_os("VESPER_DOCTOR_PROBE_HOME")
         .filter(|v| !v.is_empty())
         .or_else(|| env::var_os("VESPER_UP_HOOK_PROBE_HOME").filter(|v| !v.is_empty()))
+        .or_else(|| env::var_os("VESPER_HOME_OVERRIDE").filter(|v| !v.is_empty()))
         .or_else(|| env::var_os("HOME"))
         .map(PathBuf::from);
 
@@ -2459,12 +2690,88 @@ fn main() -> ExitCode {
             json: as_json,
             action,
         }) => run_tx_command(action, as_json),
+        Some(Commands::Rules {
+            workspace,
+            files,
+            ledger,
+            workspace_only,
+            all,
+            diff,
+            svg,
+            json: as_json,
+            action: _action,
+        }) => {
+            if STATE_DIR_OVERRIDE.get().is_some()
+                || env::var_os("VESPER_STATE_DIR").is_some_and(|path| !path.is_empty())
+            {
+                if let Some(error) = state_directory_error(&resolve_state_root()) {
+                    if let PreDispatchOutcome::ExitNow(code) =
+                        emit_state_dir_arg_error(as_json, &error)
+                    {
+                        return code;
+                    }
+                }
+            }
+            rules_cmd::run_rules_command(
+                VERSION,
+                workspace.as_deref(),
+                &files,
+                ledger.as_deref(),
+                workspace_only,
+                all,
+                diff,
+                svg.as_deref(),
+                as_json,
+            )
+        },
+        Some(Commands::Activate {
+            host,
+            home,
+            bin_path,
+            dry_run,
+            json: as_json,
+        }) => lifecycle_cmd::run_activate_command(
+            VERSION,
+            &host,
+            home.as_deref(),
+            bin_path.as_deref(),
+            STATE_DIR_OVERRIDE.get().map(PathBuf::as_path),
+            dry_run,
+            as_json,
+        ),
+        Some(Commands::Deactivate {
+            host,
+            home,
+            dry_run,
+            json: as_json,
+        }) => lifecycle_cmd::run_deactivate_command(
+            VERSION,
+            &host,
+            home.as_deref(),
+            STATE_DIR_OVERRIDE.get().map(PathBuf::as_path),
+            dry_run,
+            as_json,
+        ),
+        Some(Commands::Uninstall {
+            home,
+            bin_dir,
+            purge_data,
+            dry_run,
+            json: as_json,
+        }) => lifecycle_cmd::run_uninstall_command(
+            VERSION,
+            home.as_deref(),
+            bin_dir.as_deref(),
+            STATE_DIR_OVERRIDE.get().map(PathBuf::as_path),
+            purge_data,
+            dry_run,
+            as_json,
+        ),
     }
 }
 
-fn run_tx_command(action: TxCommands, as_json: bool) -> ExitCode {
-    let state_dir = resolve_state_root();
-    let state_error = vesper_core::fs_safe::ensure_no_symlink_components(&state_dir)
+fn state_directory_error(state_dir: &Path) -> Option<String> {
+    ensure_no_symlink_components(state_dir)
         .err()
         .map(|err| err.to_string())
         .or_else(|| {
@@ -2478,8 +2785,12 @@ fn run_tx_command(action: TxCommands, as_json: bool) -> ExitCode {
                     Err(err) if err.kind() == io::ErrorKind::NotFound => None,
                     Err(err) => Some(format!("Invalid state directory {}: {err}", path.display())),
                 })
-        });
-    if let Some(error) = state_error {
+        })
+}
+
+fn run_tx_command(action: TxCommands, as_json: bool) -> ExitCode {
+    let state_dir = resolve_state_root();
+    if let Some(error) = state_directory_error(&state_dir) {
         if let PreDispatchOutcome::ExitNow(code) = emit_state_dir_arg_error(as_json, &error) {
             return code;
         }

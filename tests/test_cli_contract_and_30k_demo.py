@@ -505,7 +505,7 @@ class TestCliContractAnd30kDemo(unittest.TestCase):
                         self.assertEqual(up_p.returncode, 0, msg=up_p.stderr)
                         self.assertTrue(json.loads(up_p.stdout)["ok"])
 
-                    # 6: rules --json
+                    # 6: rules --json (native Rust in T2_rust_only + Python/dual topologies)
                     rp = subprocess.run(
                         _wrap("rules", ["--workspace-only", "--json"]),
                         cwd=str(case_ws),
@@ -514,16 +514,10 @@ class TestCliContractAnd30kDemo(unittest.TestCase):
                         text=True,
                         check=False,
                     )
-                    if topo_name == "T2_rust_only":
-                        self.assertEqual(rp.returncode, 2)
-                        rdoc = json.loads(rp.stdout)
-                        self.assertFalse(rdoc["ok"])
-                        self.assertIn("Python control plane", rdoc["error"])
-                    else:
-                        self.assertEqual(rp.returncode, 0, msg=rp.stderr)
-                        rdoc = json.loads(rp.stdout)
-                        self.assertTrue(rdoc["ok"])
-                        self.assertEqual(rdoc["factory_capability"]["total_factory_locks"], 38)
+                    self.assertEqual(rp.returncode, 0, msg=f"{topo_name}/{placement}: {rp.stderr}")
+                    rdoc = json.loads(rp.stdout)
+                    self.assertTrue(rdoc["ok"])
+                    self.assertEqual(rdoc["factory_capability"]["total_factory_locks"], 38)
 
     def test_04_historical_v0014_db_tamper_corrupt_broken_rust_fallback_and_passthrough(self) -> None:
         py_cli = [sys.executable, "-B", str(VESPER_PY)]

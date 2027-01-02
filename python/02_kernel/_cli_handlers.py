@@ -1548,11 +1548,27 @@ def cmd_rules(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
         rr_mod = _load_repo_module("rule_receipt")
         ws = getattr(args, "repo", None) or getattr(args, "rules_repo", None) or Path(".")
         led = getattr(args, "ledger", None) or getattr(args, "rules_ledger", None)
+        files_list = list(getattr(args, "rules_files", None) or []) + list(getattr(args, "files", None) or [])
         ws_only = bool(getattr(args, "workspace_only", False) or getattr(args, "rules_workspace_only", False))
         show_all = bool(getattr(args, "all", False) or getattr(args, "rules_all", False))
         show_diff = bool(getattr(args, "diff", False) or getattr(args, "rules_diff", False))
         svg_out = getattr(args, "svg", None) or getattr(args, "rules_svg", None)
-        res = rr_mod.build_rules_receipt(ws, explicit_ledger=led, workspace_only=ws_only)
+        expanded_ws = rr_mod._expand_tilde(ws)
+        error = None
+        if expanded_ws.is_symlink() or not expanded_ws.is_dir():
+            error = f"Invalid rules workspace directory: {ws}"
+        raw_state = _explicit_cli_state_dir(args) or os.environ.get("VESPER_STATE_DIR")
+        if error is None and raw_state:
+            manager = _load_repo_module("activation_manager")
+            state_path = manager._normalize_preserving_symlinks_py(Path(raw_state))
+            try:
+                manager._validate_lifecycle_directory(state_path, "state directory")
+            except manager.LifecycleConfigError as exc:
+                error = str(exc)
+        if error is not None:
+            _emit_output({"ok": False, "error": error, "error_type": "ArgumentError"}, as_json=as_json, plain_text=f"error: {error}")
+            return 2
+        res = rr_mod.build_rules_receipt(ws, explicit_ledger=led, workspace_only=ws_only, explicit_files=files_list or None)
         if svg_out is not None:
             res["svg_path"] = str(rr_mod.write_rules_svg_0600(res, svg_out))
         _emit_output(res, as_json=as_json, plain_text=rr_mod.format_rules_ascii(res, show_all=show_all, show_diff=show_diff))
@@ -1635,12 +1651,52 @@ def cmd_policy(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     return 2
 
 
+def _explicit_cli_state_dir(args: argparse.Namespace) -> Optional[Path]:
+    return getattr(args, "leaf_state_dir", None) or getattr(args, "sub_state_dir", None) or getattr(args, "root_state_dir", None)
+
+
 def cmd_activate(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     am_mod = _load_repo_module("activation_manager")
+    has_legacy_shim_flag = any(
+        [
+            args.policy is not None,
+            args.commands is not None,
+            args.preset is not None,
+            args.rule_ledger is not None,
+            args.mode is not None,
+            args.bin_dir is not None,
+            args.state_file is not None,
+            args.profile is not None,
+            bool(args.no_profile),
+            bool(args.persist_hint),
+            bool(args.print_env),
+            bool(args.force),
+        ]
+    )
+    has_host_hook_flag = any([args.host is not None, args.home is not None, args.bin_path is not None])
+    if not has_legacy_shim_flag or has_host_hook_flag:
+        res = am_mod.activate_host_hooks(
+            host=args.host or "all",
+            home=args.home,
+            bin_path=args.bin_path,
+            state_dir=_explicit_cli_state_dir(args),
+            dry_run=args.dry_run,
+        )
+        lines = [
+            f"VesperOS Host Hooks: {'DRY-RUN' if res['dry_run'] else 'ACTIVE'} (host={res['host']})",
+            f"  bin_path  : {res['bin_path']}",
+        ]
+        for hkey in ("claude", "cursor"):
+            t = res["targets"][hkey]
+            if t["selected"]:
+                lines.append(f"  {hkey:<9} : {t['config_path']} ({'already active' if t['already_active'] else 'merged 0600'})")
+        _emit_output(res, as_json=as_json, plain_text="\n".join(lines))
+        return 0
+
     try:
         res = am_mod.activate(
             policy_path=args.policy, commands=args.commands, preset=args.preset, rule_ledger_path=args.rule_ledger,
-            mode=args.mode, bin_dir=args.bin_dir, state_file=args.state_file, profile_path=args.profile,
+            mode=args.mode or "auto", bin_dir=args.bin_dir, state_file=args.state_file, profile_path=args.profile,
             no_profile=args.no_profile, persist_hint=args.persist_hint, print_env=args.print_env,
             dry_run=args.dry_run, force=args.force, guard_path=(REPO_ROOT / "03_guards" / "redline_guard.py").resolve(),
             python_bin=sys.executable, cwd=os.getcwd(),
@@ -1667,9 +1723,41 @@ def cmd_activate(args: argparse.Namespace, state_dir: Path, as_json: bool) -> in
 
 
 def cmd_deactivate(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
-    res = _load_repo_module("activation_manager").deactivate(state_file=args.state_file, force=args.force, dry_run=args.dry_run)
-    plain = f"VesperOS already inactive (state_file={res['state_file']})." if res.get("already_inactive") else f"VesperOS {'dry-run ' if res['dry_run'] else ''}deactivated: removed {len(res['removed_shims'])} shim(s), updated {len(res['updated_profiles'])} profile(s)."
-    _emit_output(res, as_json=as_json, plain_text=plain)
+    am_mod = _load_repo_module("activation_manager")
+    if (args.state_file is not None or args.force) and args.host is None and args.home is None:
+        res = am_mod.deactivate(state_file=args.state_file, force=args.force, dry_run=args.dry_run)
+        plain = f"VesperOS already inactive (state_file={res['state_file']})." if res.get("already_inactive") else f"VesperOS {'dry-run ' if res['dry_run'] else ''}deactivated: removed {len(res['removed_shims'])} shim(s), updated {len(res['updated_profiles'])} profile(s)."
+        _emit_output(res, as_json=as_json, plain_text=plain)
+        return 0
+    res = am_mod.deactivate_host_hooks(
+        host=args.host or "all",
+        home=args.home,
+        state_dir=_explicit_cli_state_dir(args),
+        dry_run=args.dry_run,
+    )
+    lines = [f"VesperOS Host Hooks: {'DRY-RUN' if res['dry_run'] else 'INACTIVE'} (host={res['host']})"]
+    for hkey in ("claude", "cursor"):
+        t = res["targets"][hkey]
+        if t["selected"]:
+            lines.append(f"  {hkey:<9} : {t['config_path']} ({'already clean' if t['already_inactive'] else 'hooks removed'})")
+    _emit_output(res, as_json=as_json, plain_text="\n".join(lines))
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    res = _load_repo_module("activation_manager").uninstall_vesper(
+        home=args.home,
+        bin_dir=args.bin_dir,
+        state_dir=_explicit_cli_state_dir(args),
+        purge_data=args.purge_data,
+        dry_run=args.dry_run,
+    )
+    lines = [
+        f"VesperOS Uninstall: {'DRY-RUN' if res['dry_run'] else 'UNINSTALLED'}",
+        f"  removed   : {len(res['removed_paths'])} item(s)",
+        f"  state_dir : {res['state_dir']} ({'preserved; pass --purge-data to remove' if res['state_data_preserved'] else 'purged'})",
+    ]
+    _emit_output(res, as_json=as_json, plain_text="\n".join(lines))
     return 0
 
 
@@ -2766,7 +2854,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ru.add_argument("--workspace-only", action="store_true", default=False, dest="rules_workspace_only", help="Scan workspace rule files only (skip home host files).")
     p_ru.add_argument("--svg", type=Path, default=None, dest="rules_svg", help="Write share-safe 0600 dark industrial SVG receipt card.")
     p_ru.add_argument("--diff", action="store_true", default=False, dest="rules_diff", help="Show read-only '-' preview lines with file:line -> lock_id.")
-    p_ru.add_argument("--repo", type=Path, default=None, dest="rules_repo", help="Target workspace directory (default: current directory).")
+    p_ru.add_argument("--repo", "--workspace", type=Path, default=None, dest="rules_repo", help="Target workspace directory (default: current directory).")
+    p_ru.add_argument("--file", type=Path, action="append", default=None, dest="rules_files", help="Explicit rule file path to scan (repeatable).")
     p_ru.add_argument("--ledger", type=Path, default=None, dest="rules_ledger", help="Optional explicit rule_ledger.json path.")
     rsub = p_ru.add_subparsers(dest="rules_action", required=False)
     p_rl = _add_sub(rsub, "list", "Print the 38-lock mechanical displacement receipt and local 3-bucket prose audit.", prefix="leaf_")
@@ -2774,11 +2863,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rl.add_argument("--workspace-only", action="store_true", default=False, help="Scan workspace rule files only.")
     p_rl.add_argument("--svg", type=Path, default=None, help="Write share-safe 0600 dark industrial SVG receipt card.")
     p_rl.add_argument("--diff", action="store_true", default=False, help="Show read-only '-' preview lines with file:line -> lock_id.")
-    p_rl.add_argument("--repo", type=Path, default=None, help="Target workspace directory.")
+    p_rl.add_argument("--repo", "--workspace", type=Path, default=None, help="Target workspace directory.")
+    p_rl.add_argument("--file", type=Path, action="append", default=None, dest="files", help="Explicit rule file path to scan (repeatable).")
     p_rl.add_argument("--ledger", type=Path, default=None, help="Optional explicit rule_ledger.json path.")
     p_rs = _add_sub(rsub, "scan", "Run 3-bucket workspace/host prose audit, or scan an explicit Markdown prompt file.", prefix="leaf_")
     p_rs.add_argument("prompt_file", nargs="?", type=Path, default=None, help="Optional Markdown prompt file (omit to run 3-bucket workspace/host scan).")
-    p_rs.add_argument("--repo", type=Path, default=None, help="Optional repository root for relative path reporting.")
+    p_rs.add_argument("--repo", "--workspace", type=Path, default=None, help="Optional repository root for relative path reporting.")
+    p_rs.add_argument("--file", type=Path, action="append", default=None, dest="files", help="Explicit rule file path to scan (repeatable).")
     p_rs.add_argument("--diff", action="store_true", default=False, help="Show read-only '-' removable preview lines.")
     p_rs.add_argument("--workspace-only", action="store_true", default=False, help="Scan workspace rule files only.")
     p_rc = _add_sub(rsub, "compile", "Compile a declarative mechanical rule_spec JSON into a stdlib validator and unittest suite.", prefix="leaf_")
@@ -2801,7 +2892,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rr = _add_sub(rsub, "report", "Print dual-ledger displacement receipt, or quantify shrinkage from an explicit --ledger.", prefix="leaf_")
     p_rr.add_argument("--ledger", type=Path, default=None, help="Optional path to rule_ledger.json (omit for dual-ledger displacement receipt).")
     p_rr.add_argument("--baseline-bytes", type=int, default=None, help="Optional pre-shrink prompt byte total.")
-    p_rr.add_argument("--repo", type=Path, default=None, help="Target repository directory.")
+    p_rr.add_argument("--repo", "--workspace", type=Path, default=None, help="Target repository directory.")
+    p_rr.add_argument("--file", type=Path, action="append", default=None, dest="files", help="Explicit rule file path to scan (repeatable).")
     p_rr.add_argument("--workspace-only", action="store_true", default=False, help="Scan workspace rule files only.")
     p_rr.add_argument("--all", action="store_true", default=False, help="Expand all 38 factory runtime locks.")
     p_rr.add_argument("--diff", action="store_true", default=False, help="Show read-only '-' removable preview lines.")
@@ -2853,12 +2945,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_pol = _add_sub(sub, "policy", "Validate VesperOS protected_paths.json policy files (validate).")
     _add_sub(p_pol.add_subparsers(dest="policy_action", required=True), "validate", "Strictly validate a protected_paths.json policy file against runtime rules.", prefix="leaf_").add_argument("file", type=Path, help="Path to protected_paths.json policy file.")
 
-    p_act = _add_sub(sub, "activate", "Transactionally install VesperOS PATH shims, update shell profile idempotently, run live probe, and record activation state.")
+    p_act = _add_sub(sub, "activate", "Non-destructively install VesperOS host editor hooks (Claude Code / Cursor) or transactional PATH shims.")
+    p_act.add_argument("--host", type=str, default=None, help="Target host editor for hook merge: claude, cursor, or all (default: all).")
+    p_act.add_argument("--home", type=Path, default=None, help="Target home directory override (default: $VESPER_HOME_OVERRIDE or $HOME).")
+    p_act.add_argument("--bin-path", type=Path, default=None, help="Explicit vesper executable path recorded in host hook commands.")
     p_act.add_argument("--policy", type=Path, default=None, help="Optional protected_paths.json policy file (validated before any write).")
     p_act.add_argument("--commands", nargs="+", default=None, help="Command name(s) to wrap (default: rm mv cp dd).")
     p_act.add_argument("--preset", choices=("recommended", "writes"), default=None, help="Wrap the recommended 13-command write preset (rm mv cp dd truncate sed tee ln install rsync patch tar unzip).")
     p_act.add_argument("--rule-ledger", type=Path, default=None, help="Optional rule_ledger.json path pinned for G8 runtime enforcement.")
-    p_act.add_argument("--mode", choices=("auto", "interactive", "unattended"), default="auto", help="Supervision mode passed to redline_guard.py (default: auto).")
+    p_act.add_argument("--mode", choices=("auto", "interactive", "unattended"), default=None, help="Supervision mode passed to redline_guard.py (default: auto).")
     p_act.add_argument("--bin-dir", type=Path, default=None, help="Target shim directory (default: $XDG_DATA_HOME/vesper/shims or ~/.local/share/vesper/shims).")
     p_act.add_argument("--state-file", type=Path, default=None, help="Activation state file path (default: $XDG_STATE_HOME/vesper/activation.json).")
     p_act.add_argument("--profile", type=Path, default=None, help="Target POSIX shell profile file (default: auto-detected .zshrc/.bashrc/.profile).")
@@ -2868,10 +2963,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_act.add_argument("--dry-run", action="store_true", default=False, help="Preview activation plan without writing files.")
     p_act.add_argument("--force", action="store_true", default=False, help="Allow overwriting existing non-VesperOS files in --bin-dir.")
 
-    p_de = _add_sub(sub, "deactivate", "Idempotently remove VesperOS-managed shims, verified shell profile block, and activation state file.")
+    p_de = _add_sub(sub, "deactivate", "Idempotently remove VesperOS host editor hooks (or managed PATH shims when --state-file/--force is passed).", aliases=("disable",))
+    p_de.add_argument("--host", type=str, default=None, help="Target host editor for hook removal: claude, cursor, or all (default: all).")
+    p_de.add_argument("--home", type=Path, default=None, help="Target home directory override (default: $VESPER_HOME_OVERRIDE or $HOME).")
     p_de.add_argument("--state-file", type=Path, default=None, help="Activation state file path (default: $XDG_STATE_HOME/vesper/activation.json).")
     p_de.add_argument("--force", action="store_true", default=False, help="Remove modified profile blocks and recorded shims that retain the managed marker.")
     p_de.add_argument("--dry-run", action="store_true", default=False, help="Preview deactivation actions without modifying disk.")
+
+    p_un = _add_sub(sub, "uninstall", "Deactivate host hooks, remove VesperOS binaries, and preserve user state data unless --purge-data.")
+    p_un.add_argument("--home", type=Path, default=None, help="Target home directory override (default: $VESPER_HOME_OVERRIDE or $HOME).")
+    p_un.add_argument("--bin-dir", type=Path, default=None, help="Target binary directory (default: <home>/.local/bin).")
+    p_un.add_argument("--purge-data", action="store_true", default=False, help="Explicitly remove <state_dir> (<home>/.vesper) user audit logs, CAS blobs, and VTX history.")
+    p_un.add_argument("--dry-run", action="store_true", default=False, help="Preview uninstall actions without modifying disk.")
 
     p_ha = _add_sub(sub, "harden", "Reversibly harden static defense files with a WAL journal (chmod a-w or user-reversible immutable flags; never schg).")
     p_ha.add_argument("--level", choices=("standard", "immutable"), default="immutable", help="Hardening level: standard (chmod a-w) or immutable (auto-probe uchg/chattr +i with honest degradation).")
@@ -2989,7 +3092,7 @@ def format_help_all() -> str:
         "   evolve (ruminate | ablate | principles | init | verify-receipt | check-diff | breaker-status | breaker-record | digest),\n"
         "   ruminate, ablate, principles, council (models | ask | review)\n\n"
         "4. Guardrails, Activation, Hardening & Audit:\n"
-        "   activate, deactivate, doctor, audit, harden, unharden, install-hooks, install-shims, policy (validate), sign-envelope, privacy-lint, triage\n\n"
+        "   activate, deactivate (alias: disable), uninstall, doctor, audit, harden, unharden, install-hooks, install-shims, policy (validate), sign-envelope, privacy-lint, triage\n\n"
         "5. Prompt-to-Code Rules & Constitution Compiler:\n"
         "   rules (scan | compile | mutate | verify | gate | report | hash-slice | init-spec | apply | promote | demote | show), compile-rules\n\n"
         "6. Verification, Rollback & Local Event Kernel:\n"
@@ -3027,7 +3130,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "install-hooks": cmd_install_hooks, "emit-timer": cmd_emit_timer, "jit": cmd_jit, "tournament": cmd_tournament,
         "evolve": cmd_evolve, "ruminate": cmd_ruminate, "ablate": cmd_ablate, "principles": cmd_principles,
         "council": cmd_council, "install-shims": cmd_install_shims, "rules": cmd_rules, "policy": cmd_policy,
-        "activate": cmd_activate, "deactivate": cmd_deactivate, "harden": cmd_harden, "unharden": cmd_unharden,
+        "activate": cmd_activate, "deactivate": cmd_deactivate, "disable": cmd_deactivate, "uninstall": cmd_uninstall,
+        "harden": cmd_harden, "unharden": cmd_unharden,
         "audit": cmd_audit, "xray": cmd_xray, "slim": cmd_slim, "tx": cmd_tx,
     }
     try:

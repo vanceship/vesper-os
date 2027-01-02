@@ -49,6 +49,50 @@ def _load_sibling(alias: str, fname: str) -> ModuleType:
         spec.loader.exec_module(mod)
         return mod
 
+class InvalidRuleFileError(ValueError):
+    exit_code = 2
+
+
+def _resolve_home_dir() -> Path:
+    ov = os.environ.get("VESPER_HOME_OVERRIDE", "").strip()
+    if ov:
+        return Path(ov).expanduser()
+    hm = os.environ.get("HOME", "").strip()
+    if hm:
+        return Path(hm).expanduser()
+    return Path.home()
+
+
+def _expand_tilde(p: Union[str, Path]) -> Path:
+    s = str(p)
+    if s == "~":
+        return _resolve_home_dir()
+    if s.startswith("~/"):
+        return _resolve_home_dir() / s[2:]
+    return Path(s)
+
+
+def _ensure_no_symlink_components_py(path: Path) -> None:
+    abs_p = path if path.is_absolute() else (Path.cwd() / path)
+    parts = abs_p.parts
+    acc = Path(parts[0])
+    for idx, part in enumerate(parts[1:], 1):
+        if part == "..":
+            raise InvalidRuleFileError(f"Refusing parent traversal in rule path: {path}")
+        if part == ".":
+            continue
+        acc = acc / part
+        is_leaf = idx == len(parts) - 1
+        if sys.platform == "darwin" and not is_leaf and str(acc) in ("/tmp", "/var"):
+            continue
+        try:
+            st = os.lstat(acc)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise InvalidRuleFileError(f"Refusing symlink component '{acc}' in rule path: {path}")
+
+
 def _active_version() -> str:
     v_py = REPO_ROOT / "vesper.py"
     m = re.search(r'^__version__\s*=\s*"([^"]+)"', v_py.read_text(encoding="utf-8"), re.M) if v_py.is_file() else None
@@ -81,15 +125,16 @@ def load_builtin_catalog(catalog_path: Optional[Path] = None) -> List[Dict[str, 
     return [dict(item) for item in locks if isinstance(item, dict)]
 
 def resolve_optional_ledger(workspace: Union[str, Path], explicit_ledger: Optional[Union[str, Path]] = None, *, workspace_only: bool = False) -> Dict[str, Any]:
-    ws = Path(workspace).expanduser()
+    ws = _expand_tilde(workspace)
+    home = _resolve_home_dir()
     inv = lambda p, w: {"ledger_status": "invalid", "ledger_path": p, "verified_custom_g8": 0, "draft_pending_g8": 0, "warning": w}
-    if explicit_ledger is not None: cands = [Path(explicit_ledger).expanduser()]
+    if explicit_ledger is not None: cands = [_expand_tilde(explicit_ledger)]
     else:
         cands = [ws / ".vesper" / "rule_ledger.json", ws / "rule_ledger.json"]
         if not workspace_only:
             xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-            cfg = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
-            cands.extend([cfg / "vesper" / "rule_ledger.json", Path.home() / ".vesper" / "rule_ledger.json"])
+            cfg = _expand_tilde(xdg) if xdg else (home / ".config")
+            cands.extend([cfg / "vesper" / "rule_ledger.json", home / ".vesper" / "rule_ledger.json"])
     for cand in cands:
         try: lst = os.lstat(cand)
         except OSError:
@@ -140,15 +185,64 @@ def _extract_file_clauses(label: str, raw: bytes) -> Tuple[List[Dict[str, Any]],
         i = j
     return clauses, line_bytes
 
-def scan_host_prose_rules(workspace: Union[str, Path], *, workspace_only: bool = False) -> Dict[str, Any]:
-    ws = Path(workspace).expanduser()
+def _normalize_explicit_file_label(raw_arg: Path, resolved_cand: Path, ws_abs: Path) -> str:
+    if not raw_arg.is_absolute() and ".." not in raw_arg.parts:
+        clean_parts = [p for p in raw_arg.parts if p not in ("", ".")]
+        if clean_parts:
+            return "/".join(clean_parts)
+    try:
+        rel = resolved_cand.relative_to(ws_abs)
+        rel_parts = [p for p in rel.parts if p not in ("", ".")]
+        if rel_parts:
+            return "/".join(rel_parts)
+    except ValueError:
+        pass
+    return resolved_cand.name or "RULE.md"
+
+
+def _scan_explicit_files(workspace: Union[str, Path], explicit_files: Sequence[Union[str, Path]]) -> Dict[str, Any]:
+    ws_exp = _expand_tilde(workspace)
+    ws_abs = ws_exp if ws_exp.is_absolute() else (Path.cwd() / ws_exp)
+    seen_inodes, files, all_clauses, line_map, total_b = set(), [], [], {}, 0
+    for item in explicit_files:
+        raw_p = Path(item)
+        exp_p = _expand_tilde(raw_p)
+        cand = exp_p if exp_p.is_absolute() else (ws_abs / exp_p)
+        _ensure_no_symlink_components_py(cand)
+        try:
+            lst = os.lstat(cand)
+        except OSError as exc:
+            raise InvalidRuleFileError(f"Rule file not found: {raw_p}") from exc
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            raise InvalidRuleFileError(f"Rule file must be a regular non-symlink file: {raw_p}")
+        loaded = _read_regular_utf8_nofollow(cand.parent, (cand.name,), MAX_HOST_RULE_BYTES)
+        if loaded is None:
+            raise InvalidRuleFileError(f"Rule file exceeds {MAX_HOST_RULE_BYTES} bytes or is not valid UTF-8 text: {raw_p}")
+        if loaded[1] in seen_inodes:
+            continue
+        seen_inodes.add(loaded[1])
+        label = _normalize_explicit_file_label(raw_p, cand, ws_abs)
+        total_b += len(loaded[0])
+        f_clauses, f_lbytes = _extract_file_clauses(label, loaded[0])
+        files.append({"file": label, "bytes": len(loaded[0]), "clauses": len(f_clauses)})
+        all_clauses.extend(f_clauses)
+        for lno, bsz in f_lbytes.items():
+            line_map[(label, lno)] = bsz
+    return {"files": files, "clauses": all_clauses, "line_bytes": line_map, "turn0_total_bytes": total_b}
+
+
+def scan_host_prose_rules(workspace: Union[str, Path], *, workspace_only: bool = False, explicit_files: Optional[Sequence[Union[str, Path]]] = None) -> Dict[str, Any]:
+    if explicit_files:
+        return _scan_explicit_files(workspace, explicit_files)
+    ws = _expand_tilde(workspace)
+    home = _resolve_home_dir()
     if os.path.islink(ws) or not ws.is_dir(): return {"files": [], "clauses": [], "line_bytes": {}, "turn0_total_bytes": 0}
     specs: List[Tuple[str, Path, Tuple[str, ...]]] = [(rel, ws, tuple(rel.split("/"))) for rel in WORKSPACE_RULE_PATHS]
     cdir = ws / ".cursor" / "rules"
     if not os.path.islink(ws / ".cursor") and not os.path.islink(cdir) and cdir.is_dir():
         specs.extend((f".cursor/rules/{p.name}", ws, (".cursor", "rules", p.name)) for p in sorted(cdir.iterdir(), key=lambda x: x.name) if p.name.endswith(".mdc") and not os.path.islink(p))
-    if not workspace_only and not os.path.islink(Path.home()) and Path.home().is_dir():
-        specs.extend((lbl, Path.home(), parts) for lbl, parts in GLOBAL_RULE_SPECS)
+    if not workspace_only and not os.path.islink(home) and home.is_dir():
+        specs.extend((lbl, home, parts) for lbl, parts in GLOBAL_RULE_SPECS)
     seen_inodes, files, all_clauses, line_map, total_b = set(), [], [], {}, 0
     for label, base, parts in specs:
         loaded = _read_regular_utf8_nofollow(base, parts, MAX_HOST_RULE_BYTES)
@@ -172,10 +266,10 @@ def _compile_anchor_patterns(catalog: Sequence[Mapping[str, Any]]) -> List[Tuple
         if pats: out.append((str(lock["id"]), pats))
     return out
 
-def build_rules_receipt(workspace: Union[str, Path] = Path("."), *, explicit_ledger: Optional[Union[str, Path]] = None, workspace_only: bool = False) -> Dict[str, Any]:
+def build_rules_receipt(workspace: Union[str, Path] = Path("."), *, explicit_ledger: Optional[Union[str, Path]] = None, workspace_only: bool = False, explicit_files: Optional[Sequence[Union[str, Path]]] = None) -> Dict[str, Any]:
     lex, rc = _load_sibling("vesper_rule_lexicon", "_rule_lexicon.py"), _load_sibling("vesper_rule_crystallizer", "rule_crystallizer.py")
     catalog = load_builtin_catalog()
-    anchor_index, ledger_info, scanned = _compile_anchor_patterns(catalog), resolve_optional_ledger(workspace, explicit_ledger, workspace_only=workspace_only), scan_host_prose_rules(workspace, workspace_only=workspace_only)
+    anchor_index, ledger_info, scanned = _compile_anchor_patterns(catalog), resolve_optional_ledger(workspace, explicit_ledger, workspace_only=workspace_only), scan_host_prose_rules(workspace, workspace_only=workspace_only, explicit_files=explicit_files)
     buckets: Dict[str, List[Dict[str, Any]]] = {"COVERED_BY_BUILTIN": [], "CODIFIABLE_TO_G8": [], "KEEP_AS_PROSE": []}
     matched_lines: Dict[Tuple[str, int], List[str]] = {}
     for cl in scanned["clauses"]:
