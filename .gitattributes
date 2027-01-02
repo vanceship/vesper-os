@@ -1,0 +1,6 @@
+# VesperOS ships as a pure-Rust single binary + POSIX install.sh.
+# Exclude offline conformance harnesses, test suites, and maintainer lint/diagram scripts from GitHub Linguist language stats.
+conformance/** linguist-vendored
+tests/** linguist-vendored
+scripts/*.py linguist-vendored
+docs/*.png binary
