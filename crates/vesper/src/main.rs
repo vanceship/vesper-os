@@ -2,6 +2,8 @@
 //! Implements a zero-overhead `argv` pre-dispatch fast path for `vesper hook <host>`
 //! so cold-start hook invocations complete in `< 2.5 ms` without initializing `clap`, SQLite, or TUI.
 
+mod vtx;
+
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -713,6 +715,91 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Execute, undo, read, or inspect Layer 2.5 VTX speculative capability transactions
+    Tx {
+        /// Emit structured JSON output
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: TxCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TxCommands {
+    /// Run a command inside an ephemeral capability envelope with CoW staging and causal log folding
+    Run {
+        /// Capability tier (`L1` CoW write transaction by default; `L0` zero-snapshot read-only)
+        #[arg(long, default_value = "L1")]
+        tier: String,
+        /// Target workspace directory (defaults to current working directory)
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Maximum deleted managed files allowed before Blast-Radius Auto-Breaker aborts (`exit 70`)
+        #[arg(long, default_value_t = 25)]
+        max_deletes: usize,
+        /// Upstream transaction ID(s) required to remain `COMMITTED` (`exit 75` if invalidated)
+        #[arg(long = "depends-on")]
+        depends_on: Vec<String>,
+        /// Minimum output bytes before causal anchor folding (default: 4096)
+        #[arg(long, default_value_t = vtx::cas_fold::DEFAULT_VTX_THRESHOLD_BYTES)]
+        threshold_bytes: usize,
+        /// Minimum output lines before causal anchor folding (default: 80)
+        #[arg(long, default_value_t = vtx::cas_fold::DEFAULT_VTX_THRESHOLD_LINES)]
+        threshold_lines: usize,
+        /// Force causal receipt folding even below byte/line thresholds
+        #[arg(long)]
+        force_fold: bool,
+        /// Optional explicit transaction identifier
+        #[arg(long)]
+        tx_id: Option<String>,
+        /// Command and arguments to execute
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
+    /// Selectively revert `<tx_id>` with `19+1` MVCC human-edit protection, diff disclosure, and `--verify-cmd` gate
+    Undo {
+        /// Transaction identifier to revert
+        tx_id: String,
+        /// Optional workspace directory override
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Preview `would_revert` and `would_preserve_conflicts` without modifying disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Optional post-undo shell verification command required for `deliverable_ready: true` (`exit 76` on failure)
+        #[arg(long)]
+        verify_cmd: Option<String>,
+        /// Force revert even on MVCC post-transaction edit conflicts
+        #[arg(long)]
+        force: bool,
+    },
+    /// Recall lossless CAS output lines (`< 2 ms`) for `<tx_id>` with optional SHA-256 `--verify`
+    Read {
+        /// Transaction identifier (or 64-hex CAS blob SHA-256)
+        tx_id: String,
+        /// Optional 1-based inclusive line range (`START:END` or `START-END`)
+        #[arg(long)]
+        lines: Option<String>,
+        /// Optional case-insensitive regex (or literal fallback) line filter
+        #[arg(long)]
+        grep: Option<String>,
+        /// Optional maximum bytes to emit (`0` for unbounded)
+        #[arg(long, default_value_t = 0)]
+        max_bytes: usize,
+        /// Cryptographically verify CAS blob and SQLite/ledger SHA-256 before output
+        #[arg(long)]
+        verify: bool,
+    },
+    /// List recent VTX transactions, delta counts, retained undo bytes, `cap_backend`, and lineage health
+    Status {
+        /// Optional workspace filter
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Maximum number of recent transactions to list
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1037,14 +1124,14 @@ fn preprocess_and_maybe_delegate(raw_args: Vec<OsString>) -> PreDispatchOutcome 
             break;
         }
         if tok_str == Some("--state-dir") {
-            if i + 1 >= raw_args.len() || raw_args[i + 1].to_str() == Some("--") {
+            if i + 1 >= raw_args.len() || raw_args[i + 1].to_str().is_some_and(|s| s.starts_with('-')) {
                 return emit_state_dir_arg_error(
                     want_json,
                     "a value is required for '--state-dir <PATH>' but none was supplied",
                 );
             }
             let val = PathBuf::from(&raw_args[i + 1]);
-            if val.as_os_str().is_empty() {
+            if val.as_os_str().is_empty() || val.to_str().is_some_and(|s| s.trim().is_empty()) {
                 return emit_state_dir_arg_error(
                     want_json,
                     "'--state-dir <PATH>' requires a non-empty path",
@@ -1055,7 +1142,7 @@ fn preprocess_and_maybe_delegate(raw_args: Vec<OsString>) -> PreDispatchOutcome 
             continue;
         }
         if let Some(rest) = tok_str.and_then(|s| s.strip_prefix("--state-dir=")) {
-            if rest.is_empty() {
+            if rest.trim().is_empty() {
                 return emit_state_dir_arg_error(
                     want_json,
                     "'--state-dir=<PATH>' requires a non-empty path",
@@ -1090,6 +1177,8 @@ fn preprocess_and_maybe_delegate(raw_args: Vec<OsString>) -> PreDispatchOutcome 
 
     let mut exec_opt_end: Option<usize> = None;
     let is_exec = matches!(subcmd.as_deref(), Some("exec" | "run"));
+    let is_tx = subcmd.as_deref() == Some("tx");
+    let mut tx_action: Option<String> = None;
     while i < raw_args.len() {
         let tok_str = raw_args[i].to_str();
         if tok_str == Some("--") {
@@ -1098,14 +1187,14 @@ fn preprocess_and_maybe_delegate(raw_args: Vec<OsString>) -> PreDispatchOutcome 
             break;
         }
         if tok_str == Some("--state-dir") {
-            if i + 1 >= raw_args.len() || raw_args[i + 1].to_str() == Some("--") {
+            if i + 1 >= raw_args.len() || raw_args[i + 1].to_str().is_some_and(|s| s.starts_with('-')) {
                 return emit_state_dir_arg_error(
                     want_json,
                     "a value is required for '--state-dir <PATH>' but none was supplied",
                 );
             }
             let val = PathBuf::from(&raw_args[i + 1]);
-            if val.as_os_str().is_empty() {
+            if val.as_os_str().is_empty() || val.to_str().is_some_and(|s| s.trim().is_empty()) {
                 return emit_state_dir_arg_error(
                     want_json,
                     "'--state-dir <PATH>' requires a non-empty path",
@@ -1116,7 +1205,7 @@ fn preprocess_and_maybe_delegate(raw_args: Vec<OsString>) -> PreDispatchOutcome 
             continue;
         }
         if let Some(rest) = tok_str.and_then(|s| s.strip_prefix("--state-dir=")) {
-            if rest.is_empty() {
+            if rest.trim().is_empty() {
                 return emit_state_dir_arg_error(
                     want_json,
                     "'--state-dir=<PATH>' requires a non-empty path",
@@ -1125,6 +1214,45 @@ fn preprocess_and_maybe_delegate(raw_args: Vec<OsString>) -> PreDispatchOutcome 
             sub_state = Some(PathBuf::from(rest));
             i += 1;
             continue;
+        }
+        if is_tx {
+            if tx_action.is_none() {
+                if let Some(s) = tok_str {
+                    if !s.starts_with('-') {
+                        tx_action = Some(s.to_string());
+                        cleaned.push(raw_args[i].clone());
+                        i += 1;
+                        continue;
+                    }
+                }
+            } else if tx_action.as_deref() == Some("run") {
+                if matches!(
+                    tok_str,
+                    Some(
+                        "--tier"
+                            | "--workspace"
+                            | "--max-deletes"
+                            | "--depends-on"
+                            | "--threshold-bytes"
+                            | "--threshold-lines"
+                            | "--tx-id"
+                    )
+                ) {
+                    cleaned.push(raw_args[i].clone());
+                    if i + 1 < raw_args.len() {
+                        cleaned.push(raw_args[i + 1].clone());
+                        i += 2;
+                        continue;
+                    }
+                }
+                if let Some(s) = tok_str {
+                    if !s.starts_with('-') {
+                        exec_opt_end = Some(cleaned.len());
+                        cleaned.extend_from_slice(&raw_args[i..]);
+                        break;
+                    }
+                }
+            }
         }
         if is_exec {
             if matches!(tok_str, Some("--threshold-bytes" | "--threshold-lines")) {
@@ -1158,11 +1286,11 @@ fn preprocess_and_maybe_delegate(raw_args: Vec<OsString>) -> PreDispatchOutcome 
     if root_json
         && matches!(
             subcmd.as_deref(),
-            Some("up" | "card" | "gain" | "exec" | "run" | "page" | "search" | "doctor")
+            Some("up" | "card" | "gain" | "exec" | "run" | "page" | "search" | "doctor" | "tx")
         )
         && !sub_already_has_json
     {
-        if is_exec {
+        if is_exec || is_tx {
             cleaned.insert(2, OsString::from("--json"));
         } else {
             cleaned.push(OsString::from("--json"));
@@ -2043,10 +2171,12 @@ fn run_rust_doctor(as_json: bool) -> ExitCode {
         warnings.push("WARN: .vesper/redlines.json is malformed.".to_string());
     }
 
+    let vtx_cap_backend = vtx::active_vtx_cap_backend();
     let overall_ok = fts5_ok && redlines_ok;
     let doc = json!({
         "ok": overall_ok,
         "version": VERSION,
+        "vtx_capability_backend": vtx_cap_backend,
         "version_detail": {
             "cli_version": VERSION,
             "rust_version": VERSION,
@@ -2059,6 +2189,7 @@ fn run_rust_doctor(as_json: bool) -> ExitCode {
             "topology": topo,
             "degraded_fallback": false,
             "version_skew": ver_skew,
+            "vtx_capability_backend": vtx_cap_backend,
             "rust_engine": {
                 "available": true,
                 "status": "available",
@@ -2324,5 +2455,120 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Commands::Doctor { json: as_json }) => run_rust_doctor(as_json),
+        Some(Commands::Tx {
+            json: as_json,
+            action,
+        }) => run_tx_command(action, as_json),
+    }
+}
+
+fn run_tx_command(action: TxCommands, as_json: bool) -> ExitCode {
+    let state_dir = resolve_state_root();
+    let state_error = vesper_core::fs_safe::ensure_no_symlink_components(&state_dir)
+        .err()
+        .map(|err| err.to_string())
+        .or_else(|| {
+            state_dir
+                .ancestors()
+                .find_map(|path| match fs::metadata(path) {
+                    Ok(meta) if !meta.is_dir() => {
+                        Some(format!("State path is not a directory: {}", path.display()))
+                    }
+                    Ok(_) => None,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                    Err(err) => Some(format!("Invalid state directory {}: {err}", path.display())),
+                })
+        });
+    if let Some(error) = state_error {
+        if let PreDispatchOutcome::ExitNow(code) = emit_state_dir_arg_error(as_json, &error) {
+            return code;
+        }
+    }
+    let res = match action {
+        TxCommands::Run {
+            tier,
+            workspace,
+            max_deletes,
+            depends_on,
+            threshold_bytes,
+            threshold_lines,
+            force_fold,
+            tx_id,
+            argv,
+        } => {
+            let ws = workspace
+                .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let eff_tx_id = tx_id.unwrap_or_else(vtx::tx_engine::generate_tx_id);
+            vtx::tx_engine::execute_tx_run(&vtx::tx_engine::TxRunOptions {
+                tx_id: eff_tx_id,
+                tier,
+                workspace: ws,
+                state_dir,
+                max_deletes,
+                depends_on,
+                threshold_bytes,
+                threshold_lines,
+                force_fold,
+                as_json,
+                cmd_argv: argv,
+            })
+        }
+        TxCommands::Undo {
+            tx_id,
+            workspace,
+            dry_run,
+            verify_cmd,
+            force,
+        } => vtx::tx_engine::execute_tx_undo(&vtx::tx_engine::TxUndoOptions {
+            tx_id,
+            state_dir,
+            workspace_override: workspace,
+            dry_run,
+            verify_cmd,
+            force,
+            as_json,
+        }),
+        TxCommands::Read {
+            tx_id,
+            lines,
+            grep,
+            max_bytes,
+            verify,
+        } => vtx::tx_engine::execute_tx_read(&vtx::tx_engine::TxReadOptions {
+            tx_or_sha: tx_id,
+            state_dir,
+            lines,
+            grep,
+            max_bytes,
+            verify,
+            as_json,
+        }),
+        TxCommands::Status { workspace, limit } => {
+            vtx::tx_engine::execute_tx_status(&vtx::tx_engine::TxStatusOptions {
+                state_dir,
+                workspace_filter: workspace,
+                limit,
+                as_json,
+            })
+        }
+    };
+
+    match res {
+        Ok(rc) => ExitCode::from((rc.clamp(0, 255)) as u8),
+        Err(err) => {
+            if as_json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "error": err,
+                        "error_type": "VtxError",
+                    })
+                );
+            } else {
+                eprintln!("error: {err}");
+            }
+            ExitCode::from(1)
+        }
     }
 }

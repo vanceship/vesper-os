@@ -555,7 +555,7 @@ def render_hybrid_cli_router(rust_bin: Union[str, Path], py_bin: Union[str, Path
             "  exit 1",
             "fi",
             'case "$subcmd" in',
-            "  -V|--version|hook|top|rewind|card|gain|search|exec|run|page)",
+            "  -V|--version|hook|top|rewind|card|gain|search|exec|run|page|tx)",
             '    if [ "$rust_ok" -eq 1 ]; then',
             '      exec "$RUST_BIN" "$@"',
             "    fi",

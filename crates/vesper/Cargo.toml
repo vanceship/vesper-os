@@ -12,8 +12,12 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+hex.workspace = true
+libc.workspace = true
 regex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 vesper-core.workspace = true
 vesper-ctx.workspace = true
 vesper-guard.workspace = true

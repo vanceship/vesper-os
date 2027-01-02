@@ -933,8 +933,12 @@ name = "vesper"
 version = "0.0.15"
 dependencies = [
  "clap",
+ "hex",
+ "libc",
  "regex",
+ "serde",
  "serde_json",
+ "sha2",
  "vesper-core",
  "vesper-ctx",
  "vesper-guard",

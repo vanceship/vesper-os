@@ -18,7 +18,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B python/03_guards/fast_verify.py --tier 0 --
 # Multi-core Tier 1 (dev & QA): isolated-TMPDIR parallel test pool + serial latency tail + conformance oracle
 PYTHONDONTWRITEBYTECODE=1 python3 -B python/03_guards/fast_verify.py --tier 1 --json
 
-# Pre-release Tier 2: dual-Python (3.12 + 3.9) + cold --no-index wheel install & doctor (scanned_files == 61)
+# Pre-release Tier 2: dual-Python (3.12 + 3.9) + cold --no-index wheel install & doctor (scanned_files == 62)
 PYTHONDONTWRITEBYTECODE=1 python3 -B python/03_guards/fast_verify.py --tier 2 --json
 
 # Health check (privacy lint + SQLite FTS5 + redline guard self-tests + adapter probes)

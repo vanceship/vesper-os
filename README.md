@@ -134,7 +134,7 @@ Strictly built on **macOS / Linux + Git + Python 3.9+ stdlib** (`requires = []`,
 
 ## Zero-Dependency Install (uv / pipx / Source)
 
-Both build (`requires = []`) and runtime (`dependencies = []`) use only Python stdlib. The wheel installs into an isolated `vesper_os/` namespace so `vesper doctor` scans only packaged core files (`61` files, excluding `contrib/`, `crates/`, and `conformance/`).
+Both build (`requires = []`) and runtime (`dependencies = []`) use only Python stdlib. The wheel installs into an isolated `vesper_os/` namespace so `vesper doctor` scans only packaged core files (`62` files, excluding `contrib/`, `crates/`, and `conformance/`).
 
 - **Python Wheel (`uv tool install` / `pipx` / `pip`)**: Ships the 100% Python stdlib runtime (`<= 19.0 ms` `-B -S` guard, `vesper up` 2-drill onboarding and 13-command shim setup, `vesper ui`, `vesper xray`/`slim`, `vesper evolve`/`council`, `vesper rules`, plus pure-stdlib fallbacks for `vesper card`/`gain` and SQLite FTS5 `vesper search`).
 - **Offline Rust Binary (`cargo build --release --offline` -> `target/release/vesper`)**: Adds the `<= 2.5 ms` native Rust G1-G8 zero-mangling hook (`target/release/vesper hook <host>`), SHA-256 CAS + Dual-FTS5 indexing `exec`/`page` and `< 2.0 ms` `search`, and the `< 5 s` 7-day transcript waste & near-miss audit:
@@ -232,7 +232,7 @@ vesper undo snapshot --target /path/to/draft.md --json
 
 ## Local Verification, CI & Contributing
 
-GitHub Actions tests Python `3.9` on `ubuntu-24.04` and Python `3.11` and `3.12` on `ubuntu-latest`, covering the core and archived lab unit suites, `privacy_lint`, `doc_parity_lint`, `vesper doctor`, offline zero-dependency wheel install (`61` files), pure-English doc and CLI lint, and Linux `systemd` unit generation. See [the CI workflow](.github/workflows/ci.yml).
+GitHub Actions tests Python `3.9` on `ubuntu-24.04` and Python `3.11` and `3.12` on `ubuntu-latest`, covering the core and archived lab unit suites, `privacy_lint`, `doc_parity_lint`, `vesper doctor`, offline zero-dependency wheel install (`62` files), pure-English doc and CLI lint, and Linux `systemd` unit generation. See [the CI workflow](.github/workflows/ci.yml).
 
 ```sh
 # 1. Multi-core tiered verification runner (< 5s Tier 0 static/docs, Tier 1 dev/QA, Tier 2 dual-Python + cold wheel)

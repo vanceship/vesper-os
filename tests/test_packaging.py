@@ -217,7 +217,7 @@ class TestStdlibPackaging(unittest.TestCase):
             self.assertTrue(doc["ok"], msg=doc)
             self.assertEqual(doc["version"], "0.0.15")
             scanned = doc["checks"]["privacy_lint"]["scanned_files"]
-            self.assertEqual(scanned, 61)
+            self.assertEqual(scanned, 62)
             self.assertGreaterEqual(scanned, 10)
             self.assertLess(scanned, 80)
             for check_key in ("redline_guard", "constitution_compiler", "evolution_guard", "undo_tombstone"):

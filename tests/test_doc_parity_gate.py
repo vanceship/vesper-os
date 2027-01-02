@@ -253,7 +253,7 @@ class TestDocParityMechanicalGate(unittest.TestCase):
         report = doc_parity_lint.scan_doc_parity(REPO_ROOT)
         self.assertTrue(report.ok, msg=[v.to_dict() for v in report.violations])
         self.assertEqual(report.version, "0.0.15")
-        self.assertEqual(report.wheel_scanned_files, 61)
+        self.assertEqual(report.wheel_scanned_files, 62)
         self.assertEqual(report.conformance_counts["total"], 161)
         self.assertEqual(report.conformance_counts["hook_guard_vectors.json"], 68)
         self.assertEqual(report.conformance_counts["pager_exec_vectors.json"], 30)

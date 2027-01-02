@@ -23,6 +23,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -54,6 +55,7 @@ _MODULE_REGISTRY: Dict[str, Tuple[str, str]] = {
     "event_kernel": ("vesper_event_kernel", "contrib/labs/event_kernel.py"),
     "ledger_spine": ("vesper_ledger_spine", "02_kernel/ledger_spine.py"),
     "output_pager": ("vesper_output_pager", "02_kernel/output_pager.py"),
+    "vtx_portable": ("vesper_vtx_portable", "02_kernel/vtx_portable.py"),
     "privacy_lint": ("vesper_privacy_lint", "03_guards/privacy_lint.py"),
     "heal_arbiter": ("vesper_heal_arbiter", "03_guards/heal_arbiter.py"),
     "undo_journal": ("vesper_undo_journal", "03_guards/undo_journal.py"),
@@ -107,6 +109,7 @@ LAYER_MANIFEST: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         "01_contracts/protected_paths.schema.json", "01_contracts/rule_ledger.schema.json", "01_contracts/builtin_mechanical_catalog.json",
         "02_kernel/adapters.py", "02_kernel/constitution_compiler.py", "02_kernel/fast_scan_cache.py",
         "02_kernel/_cli_handlers.py", "02_kernel/ledger_spine.py", "02_kernel/output_pager.py",
+        "02_kernel/vtx_portable.py",
     )),
     ("L5_physical_constitution", "Dual-Layer Red-Line Rule Source", ("00_constitution/redlines.json",)),
 )
@@ -1003,11 +1006,24 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     if ver_skew and skew_msg:
         warnings.append(f"WARN: {skew_msg}")
 
+    force_port_vtx = os.environ.get("VESPER_VTX_FORCE_PORTABLE", "").strip().lower() in ("1", "true")
+    vtx_cap_backend = (
+        "macos_seatbelt"
+        if (
+            not force_port_vtx
+            and bool(rust_eng["available"])
+            and not ver_skew
+            and sys.platform == "darwin"
+            and Path("/usr/bin/sandbox-exec").is_file()
+        )
+        else "portable_tx_gate"
+    )
     engine_rep = {
         "entrypoint": "python",
         "topology": topo,
         "degraded_fallback": rust_eng["status"] == "degraded",
         "version_skew": ver_skew,
+        "vtx_capability_backend": vtx_cap_backend,
         "rust_engine": {
             "available": bool(rust_eng["available"]),
             "status": rust_eng["status"],
@@ -1044,7 +1060,7 @@ def cmd_doctor(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     req_fail = bool(req_act and act_rep["activation_status"] != "ACTIVE")
     overall_ok, elapsed_ms = bool(core_ok and not req_fail), round((time.perf_counter() - t0) * 1000.0, 3)
     res: Dict[str, Any] = {
-        "ok": overall_ok, "version": __version__, "version_detail": version_detail,
+        "ok": overall_ok, "version": __version__, "vtx_capability_backend": vtx_cap_backend, "version_detail": version_detail,
         "engine": engine_rep, "policy": policy_rep, "takeover_scope": takeover_scope,
         "elapsed_ms": elapsed_ms, "activation_status": act_rep["activation_status"],
         "protection_level": act_rep["protection_level"], "state_file": act_rep["state_file"],
@@ -1782,6 +1798,112 @@ def cmd_page(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
     return 0
 
 
+def cmd_tx(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
+    _require_strict_rust_if_requested()
+    spine = _load_repo_module("ledger_spine")
+    try:
+        sdir = spine.resolve_state_dir(_resolve_m1_state_dir(args))
+        for path in (sdir, *sdir.parents):
+            try:
+                mode = path.stat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(mode):
+                raise NotADirectoryError(f"State path is not a directory: {path}")
+            break
+    except (OSError, ValueError) as exc:
+        message = str(exc)
+        _emit_output({"ok": False, "error": message, "error_type": "ArgumentError"},
+                     as_json=as_json, plain_text=f"error: {message}")
+        return 2
+    act = args.tx_action
+
+    cmd_tokens: List[str] = []
+    if act == "run":
+        cmd_tokens = list(args.command or [])
+        if cmd_tokens and cmd_tokens[0] == "--":
+            cmd_tokens = cmd_tokens[1:]
+        if not cmd_tokens:
+            raise ValueError("vesper tx run requires a command after '--' (e.g. vesper tx run -- pytest -q)")
+
+    if os.environ.get("VESPER_DELEGATED_FROM_RUST", "").strip() != "1":
+        rbin = _discover_rust_vesper_bin()
+        if rbin is not None:
+            rcmd: List[str] = [str(rbin), "--state-dir", str(sdir), "tx"]
+            if as_json:
+                rcmd.append("--json")
+            if act == "run":
+                rcmd.extend([
+                    "run", "--tier", str(args.tier),
+                    "--max-deletes", str(args.max_deletes),
+                    "--threshold-bytes", str(args.threshold_bytes),
+                    "--threshold-lines", str(args.threshold_lines),
+                ])
+                if args.workspace is not None:
+                    rcmd.extend(["--workspace", str(args.workspace)])
+                for dep in args.depends_on or ():
+                    rcmd.extend(["--depends-on", str(dep)])
+                if args.force_fold:
+                    rcmd.append("--force-fold")
+                if args.tx_id:
+                    rcmd.extend(["--tx-id", str(args.tx_id)])
+                rcmd.extend(["--", *cmd_tokens])
+            elif act == "undo":
+                rcmd.extend(["undo", str(args.tx_id)])
+                if args.workspace is not None:
+                    rcmd.extend(["--workspace", str(args.workspace)])
+                if args.dry_run:
+                    rcmd.append("--dry-run")
+                if args.verify_cmd is not None:
+                    rcmd.extend(["--verify-cmd", str(args.verify_cmd)])
+                if args.force:
+                    rcmd.append("--force")
+            elif act == "read":
+                rcmd.extend(["read", str(args.tx_id)])
+                if args.lines is not None:
+                    rcmd.extend(["--lines", str(args.lines)])
+                if args.grep is not None:
+                    rcmd.extend(["--grep", str(args.grep)])
+                if args.max_bytes:
+                    rcmd.extend(["--max-bytes", str(args.max_bytes)])
+                if args.verify:
+                    rcmd.append("--verify")
+            else:
+                rcmd.extend(["status", "--limit", str(args.limit)])
+                if args.workspace is not None:
+                    rcmd.extend(["--workspace", str(args.workspace)])
+            try:
+                proc = subprocess.run(rcmd, check=False)
+                return (128 + abs(proc.returncode)) if proc.returncode < 0 else int(proc.returncode)
+            except OSError:
+                if os.environ.get("VESPER_STRICT_RUST", "").strip() == "1":
+                    raise RuntimeError("[VESPER ENGINE ERROR] Strict Rust engine failed during tx execution")
+
+    vtx_mod = _load_repo_module("vtx_portable")
+    if act == "run":
+        _, rc = vtx_mod.run_tx(
+            cmd_tokens, tier=args.tier, workspace=args.workspace, state_dir=sdir,
+            max_deletes=args.max_deletes, depends_on=args.depends_on,
+            threshold_bytes=args.threshold_bytes, threshold_lines=args.threshold_lines,
+            force_fold=bool(args.force_fold), tx_id=args.tx_id, as_json=as_json,
+        )
+        return int(rc)
+    if act == "undo":
+        _, rc = vtx_mod.undo_tx(
+            args.tx_id, state_dir=sdir, workspace=args.workspace, dry_run=bool(args.dry_run),
+            verify_cmd=args.verify_cmd, force=bool(args.force), as_json=as_json,
+        )
+        return int(rc)
+    if act == "read":
+        _, rc = vtx_mod.read_tx(
+            args.tx_id, state_dir=sdir, lines=args.lines, grep=args.grep,
+            max_bytes=args.max_bytes, verify=bool(args.verify), as_json=as_json,
+        )
+        return int(rc)
+    _, rc = vtx_mod.status_tx(state_dir=sdir, workspace=args.workspace, limit=args.limit, as_json=as_json)
+    return int(rc)
+
+
 def _probe_single_rust_candidate(cand: Path, *, allow_symlink: bool = False) -> Tuple[Optional[Path], Optional[str], Optional[str]]:
     if not allow_symlink and cand.is_symlink():
         return None, None, f"refusing symlink VESPER_RUST_BIN: {_scrub_card_path(str(cand))}"
@@ -2264,7 +2386,7 @@ def cmd_slim(args: argparse.Namespace, state_dir: Path, as_json: bool) -> int:
 
 
 def _non_empty_state_dir_path(raw: str) -> Path:
-    if not raw:
+    if not raw.strip():
         raise argparse.ArgumentTypeError("'--state-dir <PATH>' requires a non-empty path")
     return Path(raw)
 
@@ -2821,6 +2943,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--idle-timeout", type=float, default=1800.0, help="Auto-shutdown timeout in seconds after last activity (default: 1800).")
     p_ui.add_argument("--export-html", type=Path, default=None, help="Export a self-contained 0600 offline HTML snapshot and exit without opening a socket.")
     p_ui.add_argument("--workspace", type=Path, default=None, help="Target workspace directory to inspect read-only (default: current directory).")
+
+    p_tx = _add_sub(sub, "tx", "Layer 2.5 VTX speculative capability transactions (run | undo | read | status).")
+    txsub = p_tx.add_subparsers(dest="tx_action", required=True)
+    p_txr = _add_sub(txsub, "run", "Run a command inside a capability envelope with CoW staging, blast-radius guard, and causal folding.", prefix="leaf_")
+    p_txr.add_argument("--tier", type=str, default="L1", help="Capability tier: L1 (speculative CoW write transaction, default) or L0 (zero-snapshot read-only).")
+    p_txr.add_argument("--workspace", type=Path, default=None, help="Target workspace directory (default: current directory).")
+    p_txr.add_argument("--max-deletes", type=int, default=25, help="Maximum deleted managed files before Blast-Radius Auto-Breaker aborts with exit 70 (default: 25).")
+    p_txr.add_argument("--depends-on", action="append", default=[], help="Upstream transaction ID required to remain COMMITTED (repeatable; exits 75 if invalidated).")
+    p_txr.add_argument("--threshold-bytes", type=int, default=4096, help="Minimum output bytes before causal anchor folding (default: 4096).")
+    p_txr.add_argument("--threshold-lines", type=int, default=80, help="Minimum output lines before causal anchor folding (default: 80).")
+    p_txr.add_argument("--force-fold", action="store_true", default=False, help="Force causal receipt folding even below byte and line thresholds.")
+    p_txr.add_argument("--tx-id", type=str, default=None, help="Optional explicit transaction identifier.")
+    p_txr.add_argument("command", nargs=argparse.REMAINDER, help="Command and arguments to execute (preceded by '--').")
+
+    p_txu = _add_sub(txsub, "undo", "Revert <tx_id> with 19+1 MVCC human-edit protection, conflict diff disclosure, and --verify-cmd gate.", prefix="leaf_")
+    p_txu.add_argument("tx_id", type=str, help="Transaction identifier to revert.")
+    p_txu.add_argument("--workspace", type=Path, default=None, help="Optional workspace directory override.")
+    p_txu.add_argument("--dry-run", action="store_true", default=False, help="Preview would_revert and would_preserve_conflicts without modifying disk.")
+    p_txu.add_argument("--verify-cmd", type=str, default=None, help="Optional post-undo verification command required for deliverable_ready=true (exits 76 on failure).")
+    p_txu.add_argument("--force", action="store_true", default=False, help="Force revert even when post-transaction human or sibling edits are detected.")
+
+    p_txrd = _add_sub(txsub, "read", "Recall raw output lines from unified CAS (< 2 ms) with optional SHA-256 --verify.", prefix="leaf_")
+    p_txrd.add_argument("tx_id", type=str, help="Transaction identifier (or 64-hex CAS blob SHA-256).")
+    p_txrd.add_argument("--lines", type=str, default=None, help="1-based inclusive line range START:END or START-END.")
+    p_txrd.add_argument("--grep", type=str, default=None, help="Case-insensitive regex (or literal fallback) line filter.")
+    p_txrd.add_argument("--max-bytes", type=int, default=0, help="Maximum UTF-8 bytes to emit (0 for unbounded; default: 0).")
+    p_txrd.add_argument("--verify", action="store_true", default=False, help="Cryptographically verify CAS blob and ledger/SQLite SHA-256 before output.")
+
+    p_txs = _add_sub(txsub, "status", "List recent VTX transactions, delta counts, retained undo bytes, cap_backend, and lineage health.", prefix="leaf_")
+    p_txs.add_argument("--workspace", type=Path, default=None, help="Optional workspace directory filter.")
+    p_txs.add_argument("--limit", type=int, default=20, help="Maximum number of recent transactions to list (default: 20).")
     return parser
 
 
@@ -2828,8 +2981,8 @@ def format_help_all() -> str:
     groups = (
         "VesperOS Full Command Reference (Porcelain + Plumbing)\n"
         "======================================================\n\n"
-        "1. Onboarding, Cockpit & Output Paging:\n"
-        "   up, down, card (alias: gain), ui, exec (alias: run), page, search\n\n"
+        "1. Onboarding, Cockpit, VTX Transactions & Output Paging:\n"
+        "   up, down, tx (run | undo | read | status), card (alias: gain), ui, exec (alias: run), page, search\n\n"
         "2. Context X-Ray & Lossless Slimming:\n"
         "   xray, slim (memory | skills | rules | undo | status)\n\n"
         "3. Self-Evolution Loop & Zero-Key Multi-Model Council:\n"
@@ -2875,7 +3028,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "evolve": cmd_evolve, "ruminate": cmd_ruminate, "ablate": cmd_ablate, "principles": cmd_principles,
         "council": cmd_council, "install-shims": cmd_install_shims, "rules": cmd_rules, "policy": cmd_policy,
         "activate": cmd_activate, "deactivate": cmd_deactivate, "harden": cmd_harden, "unharden": cmd_unharden,
-        "audit": cmd_audit, "xray": cmd_xray, "slim": cmd_slim,
+        "audit": cmd_audit, "xray": cmd_xray, "slim": cmd_slim, "tx": cmd_tx,
     }
     try:
         state_dir = _resolve_state_dir(explicit_state_dir)

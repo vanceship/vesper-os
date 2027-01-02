@@ -557,7 +557,7 @@ class TestFastVerifyRunner(unittest.TestCase):
                     with self.subTest(paths=paths), patch.object(
                         fast_verify, "collect_git_changed_files", return_value=("HEAD", paths),
                     ), patch.object(
-                        fast_verify, "run_tier0", return_value=([], "0.0.15", 61),
+                        fast_verify, "run_tier0", return_value=([], "0.0.15", 62),
                     ), patch.object(
                         fast_verify, "_find_offline_cargo", return_value=None,
                     ) as find_cargo:

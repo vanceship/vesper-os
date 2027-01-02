@@ -105,7 +105,7 @@ jobs:
           assert d["ok"] is True, d
           assert d["version"] == "0.0.15", d
           scanned = d["checks"]["privacy_lint"]["scanned_files"]
-          assert scanned == 61, f"Unexpected scanned_files={scanned}"
+          assert scanned == 62, f"Unexpected scanned_files={scanned}"
           print(f"Installed wheel doctor OK (scanned_files={scanned})")
           PYEOF
           "$VENV_DIR/bin/vesper" install-hooks --client claude-code --dry-run > "$RUNNER_TEMP/pkg_hooks.json"

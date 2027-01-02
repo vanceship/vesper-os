@@ -132,7 +132,7 @@ VesperOS 全部安全锁以纯标准库代码落实，并明确标出覆盖范�
 
 ## 零依赖安装（uv / pipx / 源码直跑）
 
-构建（`requires = []`）与运行（`dependencies = []`）均为 100% 标准库，wheel 隔离安装在 `vesper_os/` 命名空间内（`vesper doctor` 扫描包内 `61` 个核心文件，不包含 `contrib/`、`crates/` 与 `conformance/`）。
+构建（`requires = []`）与运行（`dependencies = []`）均为 100% 标准库，wheel 隔离安装在 `vesper_os/` 命名空间内（`vesper doctor` 扫描包内 `62` 个核心文件，不包含 `contrib/`、`crates/` 与 `conformance/`）。
 
 - **Python Wheel（`uv tool install` / `pipx` / `pip`）**：提供 100% Python 标准库运行时（`<= 19.0 ms` `-B -S` 护栏、`vesper up` 双演练体检与 13 命令写垫片配置、`vesper ui`、`vesper xray`/`slim`、`vesper evolve`/`council`、`vesper rules`，以及标准库版 `vesper card`/`gain` 与 SQLite FTS5 `vesper search` 回退实现）。
 - **离线 Rust 单二进制（`cargo build --release --offline` -> `target/release/vesper`）**：提供 `<= 2.5 ms` 原生 Rust G1-G8 零篡改钩子（`target/release/vesper hook <host>`）、SHA-256 CAS + 双 FTS5 索引 `exec`/`page` 与 `< 2.0 ms` `search`，以及 `< 5 s` 7 天真实会话浪费与险情审计：
@@ -230,7 +230,7 @@ vesper undo snapshot --target /path/to/draft.md --json
 
 ## 本地验收、持续集成与贡献
 
-GitHub Actions 在 `ubuntu-24.04` 上测试 Python `3.9`，在 `ubuntu-latest` 上测试 Python `3.11` 与 `3.12`，覆盖核心与归档实验室单测、`privacy_lint`、`doc_parity_lint`、`vesper doctor`、离线零依赖 wheel 安装（`61` 个文件）、纯英文文档与 CLI 帮助门禁以及 Linux `systemd` 单元生成。详见 [CI 工作流](.github/workflows/ci.yml)。
+GitHub Actions 在 `ubuntu-24.04` 上测试 Python `3.9`，在 `ubuntu-latest` 上测试 Python `3.11` 与 `3.12`，覆盖核心与归档实验室单测、`privacy_lint`、`doc_parity_lint`、`vesper doctor`、离线零依赖 wheel 安装（`62` 个文件）、纯英文文档与 CLI 帮助门禁以及 Linux `systemd` 单元生成。详见 [CI 工作流](.github/workflows/ci.yml)。
 
 ```sh
 # 1. 多核分层快验执行器（< 5s Tier 0 文档静态门禁、Tier 1 多核开发质检、Tier 2 双版本 Python + 冷装 wheel）
