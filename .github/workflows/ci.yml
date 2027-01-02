@@ -127,7 +127,7 @@ jobs:
           "$VENV_DIR/bin/python" -m pip install --no-index --no-cache-dir --no-build-isolation --no-deps --no-compile .
           REPO_DIR="$PWD"
           cd "$RUNNER_TEMP"
-          test "$("$VENV_DIR/bin/vesper" --version)" = "vesper 0.0.16"
+          test "$("$VENV_DIR/bin/vesper" --version)" = "vesper 0.0.17"
           "$VENV_DIR/bin/vesper" doctor --json > "$RUNNER_TEMP/pkg_doctor.json"
           VESPER_RUST_BIN=disabled VESPER_STATE_DIR="$VENV_DIR/empty-state" \
             "$VENV_DIR/bin/vesper" gain --json > "$VENV_DIR/gain.json"
@@ -148,7 +148,7 @@ jobs:
           d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_doctor.json"), encoding="utf-8"))
           assert d["ok"] is True, d
           assert d["activation_status"] == "INACTIVE", d
-          assert d["version"] == "0.0.16", d
+          assert d["version"] == "0.0.17", d
           scanned = d["checks"]["privacy_lint"]["scanned_files"]
           assert scanned == 62, f"Unexpected scanned_files={scanned}"
           print(f"Installed wheel doctor OK (scanned_files={scanned})")
@@ -288,3 +288,26 @@ jobs:
               f"recommended_max_workers={rt['recommended_max_workers']}"
           )
           PYEOF
+
+  single-binary-lifecycle:
+    name: ubuntu-24.04 / Rust Single-Binary Lifecycle
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build single-binary vesper and verify tarball + checksum + install/upgrade/disable/uninstall lifecycle
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo build --release --locked --bin vesper
+          VESPER_PREBUILT_RUST_BIN="$RUNNER_TEMP/cargo-target/release/vesper" \
+            python -B -m unittest -v tests.test_single_binary_lifecycle

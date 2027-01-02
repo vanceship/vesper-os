@@ -1,0 +1,91 @@
+{
+  "suite": "lifecycle",
+  "schema_version": "1.0",
+  "description": "Cross-engine Rust and Python conformance vectors for pure-Rust `vesper rules` (38-lock mechanical displacement receipt) and non-destructive `vesper activate`, `vesper deactivate` / `disable`, and `vesper uninstall` host lifecycle commands.",
+  "vector_count": 8,
+  "vectors": [
+    {
+      "id": "LC-001",
+      "kind": "rules_clean_room_38_catalog",
+      "description": "Empty workspace `vesper rules --workspace <ws> --workspace-only --json` emits identical 38-lock catalog (28 outbound + 10 return/cockpit) and 0 removable bytes across Rust and Python.",
+      "expect": {
+        "exit_code": 0,
+        "badge_state": "CLEAN_ROOM",
+        "outbound_locks": 28,
+        "return_cockpit_locks": 10,
+        "total_factory_locks": 38,
+        "removable_bytes": 0
+      }
+    },
+    {
+      "id": "LC-002",
+      "kind": "rules_three_bucket_and_exception_guard",
+      "description": "`vesper rules --workspace <ws> --file CLAUDE.md --json` classifies G1 removable prose, preserves `unless` and CJK exception continuations in KEEP_AS_PROSE, and detects G8 codifiable forbid_path identically across Rust and Python.",
+      "expect": {
+        "exit_code": 0,
+        "badge_state": "DISPLACEMENT_READY",
+        "removable_lines_count": 1,
+        "codifiable_clause_count": 1,
+        "keep_prose_clause_count": 3
+      }
+    },
+    {
+      "id": "LC-003",
+      "kind": "rules_explicit_file_symlink_and_missing_fail_closed",
+      "description": "`vesper rules --file <symlink_or_missing> --json` fails closed with exit code 2 and `InvalidRuleFileError` across Rust and Python.",
+      "expect": {
+        "exit_code": 2,
+        "error_type": "InvalidRuleFileError"
+      }
+    },
+    {
+      "id": "LC-004",
+      "kind": "activate_additive_merge_backup_and_0600",
+      "description": "`vesper activate --home <home> --bin-path <bin> --json` creates 0600 timestamped backups under `<state_dir>/backups/host_configs/`, preserves 100% of user MCP/permissions/third-party hooks, writes 0600 configs, and turns `vesper doctor` active across Claude Code and Cursor.",
+      "expect": {
+        "exit_code": 0,
+        "backup_count": 2,
+        "mode_octal": "0600",
+        "doctor_outbound_guard": "active"
+      }
+    },
+    {
+      "id": "LC-005",
+      "kind": "activate_idempotent_second_run_zero_duplicates",
+      "description": "Running `vesper activate` twice with identical `--bin-path` sets `already_active: true`, `changed: false` on the second run and never duplicates VesperOS hook entries.",
+      "expect": {
+        "exit_code": 0,
+        "second_already_active": true,
+        "second_changed": false
+      }
+    },
+    {
+      "id": "LC-006",
+      "kind": "activate_and_deactivate_symlink_refusal_exit_2",
+      "description": "Symlinked `~/.claude/settings.json` or `~/.cursor` parent directory fails closed (`exit 2`, `LifecycleConfigError`) on both `activate` and `deactivate` with zero disk mutations.",
+      "expect": {
+        "exit_code": 2,
+        "error_type": "LifecycleConfigError"
+      }
+    },
+    {
+      "id": "LC-007",
+      "kind": "deactivate_and_disable_alias_preserve_user_keys_idempotent",
+      "description": "`vesper disable` and `vesper deactivate` remove only VesperOS hook entries, preserve user settings and third-party hooks with 0600 mode, and exit 0 idempotently when already clean or absent.",
+      "expect": {
+        "exit_code": 0,
+        "second_already_inactive": true
+      }
+    },
+    {
+      "id": "LC-008",
+      "kind": "uninstall_default_preserves_state_and_purge_data_removes_state",
+      "description": "`vesper uninstall` deactivates host hooks first, removes binaries in `--bin-dir`, and preserves `<state_dir>` data by default (`state_data_preserved: true`), deleting `<state_dir>` only when `--purge-data` is explicitly passed.",
+      "expect": {
+        "exit_code": 0,
+        "default_state_data_preserved": true,
+        "purge_state_data_purged": true
+      }
+    }
+  ]
+}

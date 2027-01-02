@@ -1,6 +1,6 @@
 # VesperOS Python Control Plane (`python/`)
 
-100% Python 3.9+ stdlib control plane for VesperOS (`v0.0.16`), packaged directly into `vesper_os/` by `python/_vesper_build.py` with zero external runtime or build dependencies.
+100% Python 3.9+ stdlib control plane for VesperOS (`v0.0.17`), packaged directly into `vesper_os/` by `python/_vesper_build.py` with zero external runtime or build dependencies.
 
 ## Directory Layout
 

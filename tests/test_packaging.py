@@ -33,7 +33,7 @@ class TestStdlibPackaging(unittest.TestCase):
         self.assertIn('build-backend = "_vesper_build"', pyproject)
         self.assertIn('backend-path = ["python"]', pyproject)
         self.assertIn('name = "vesper-os"', pyproject)
-        self.assertIn('version = "0.0.16"', pyproject)
+        self.assertIn('version = "0.0.17"', pyproject)
         self.assertIn("dependencies = []", pyproject)
         self.assertIn('vesper = "vesper_os.vesper:main"', pyproject)
 
@@ -198,7 +198,7 @@ class TestStdlibPackaging(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(ver_proc.returncode, 0, msg=ver_proc.stderr)
-            self.assertEqual(ver_proc.stdout.strip(), "vesper 0.0.16")
+            self.assertEqual(ver_proc.stdout.strip(), "vesper 0.0.17")
 
             doc_proc = subprocess.run(
                 [str(vesper_bin), "doctor", "--json"],
@@ -215,7 +215,7 @@ class TestStdlibPackaging(unittest.TestCase):
             )
             doc = json.loads(doc_proc.stdout)
             self.assertTrue(doc["ok"], msg=doc)
-            self.assertEqual(doc["version"], "0.0.16")
+            self.assertEqual(doc["version"], "0.0.17")
             scanned = doc["checks"]["privacy_lint"]["scanned_files"]
             self.assertEqual(scanned, 62)
             self.assertGreaterEqual(scanned, 10)

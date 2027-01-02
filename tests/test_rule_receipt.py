@@ -121,7 +121,7 @@ class TestMechanicalDisplacementReceiptAndCursorHooks(unittest.TestCase):
         self.assertEqual(jproc.returncode, 0, msg=jproc.stderr)
         doc = json.loads(jproc.stdout)
         self.assertTrue(doc["ok"])
-        self.assertEqual(doc["version"], "0.0.16")
+        self.assertEqual(doc["version"], "0.0.17")
         self.assertEqual(doc["badge_state"], "CLEAN_ROOM")
         self.assertEqual(doc["badge_label"], "38 LOCKS ARMED // CLEAN ROOM")
 

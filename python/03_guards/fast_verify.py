@@ -51,6 +51,7 @@ SERIAL_TAIL_ORDER: Tuple[str, ...] = (
     "test_rule_receipt.py",
     "test_nightwatch_racer.py",
     "test_vtx_transactions.py",
+    "test_single_binary_lifecycle.py",
     "test_e2e_vesper.py",
 )
 SERIAL_TAIL_SET: frozenset[str] = frozenset(SERIAL_TAIL_ORDER)

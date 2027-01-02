@@ -15,7 +15,7 @@ Mechanically verifies on every test and CI run:
       path across all `.md` files (excluding historical `CHANGELOG.md` entries)
       resolves to a real file/directory on disk, with zero unqualified active
       listings of the 10 archived `contrib/labs/` modules.
-  (c) Quoted conformance vector counts (`173` total + `68`, `30`, `32`, `17`, `14`, `12`)
+  (c) Quoted conformance vector counts (`181` total + `68`, `30`, `32`, `17`, `14`, `12`, `8`)
       and packaged wheel `scanned_files` (`62`) in `README.md` & `README.zh-CN.md`
       match live `conformance/*.json` vector counts and `_vesper_build.py` scan
       counts dynamically.
@@ -78,6 +78,7 @@ CONFORMANCE_SUITES: Tuple[Tuple[str, str], ...] = (
     ("cockpit_http_vectors.json", "cockpit_http"),
     ("ablate_scoring_vectors.json", "ablate_scoring"),
     ("vtx_vectors.json", "vtx"),
+    ("lifecycle_vectors.json", "lifecycle"),
 )
 
 CORE_CLI_COMMANDS: Tuple[str, ...] = (
@@ -123,6 +124,7 @@ REPO_PATH_PREFIXES: Tuple[str, ...] = (
     "conformance/",
     "contrib/labs/",
     "docs/",
+    "scripts/",
     ".github/",
 )
 
@@ -476,8 +478,13 @@ def _check_version_parity(
                 )
             )
 
-    # Required active version mentions in README.md, README.zh-CN.md, docs/HOOK_PROTOCOL.md.
-    for req_doc in ("README.md", "README.zh-CN.md", "docs/HOOK_PROTOCOL.md"):
+    # Required active version mentions in README.md, README.zh-CN.md, docs/HOOK_PROTOCOL.md, docs/INSTALL_AND_LIFECYCLE.md.
+    for req_doc in (
+        "README.md",
+        "README.zh-CN.md",
+        "docs/HOOK_PROTOCOL.md",
+        "docs/INSTALL_AND_LIFECYCLE.md",
+    ):
         txt = md_texts.get(req_doc)
         if txt is None:
             violations.append(
@@ -505,6 +512,88 @@ def _check_version_parity(
                     line=1,
                     rule_id="README_MISSING_INSTALL_TAG",
                     detail=f"Expected pinned install tag @v{canonical_ver} in {req_doc}",
+                )
+            )
+
+    # Verify scripts/install.sh and .github/workflows/release.yml active version alignment.
+    install_sh = root / "scripts" / "install.sh"
+    if not install_sh.is_file() or install_sh.is_symlink():
+        violations.append(
+            ParityViolation(
+                file="scripts/install.sh",
+                line=1,
+                rule_id="INSTALLER_SCRIPT_MISSING",
+                detail="Missing scripts/install.sh checksum-verifying POSIX installer",
+            )
+        )
+    else:
+        inst_lines = install_sh.read_text(encoding="utf-8", errors="replace").splitlines()
+        found_inst_default = False
+        for idx, line in enumerate(inst_lines, start=1):
+            m_def = re.match(r'^\s*DEFAULT_VERSION="v?([^"]+)"', line)
+            if m_def:
+                found_inst_default = True
+                if m_def.group(1) != canonical_ver:
+                    violations.append(
+                        ParityViolation(
+                            file="scripts/install.sh",
+                            line=idx,
+                            rule_id="VERSION_SOURCE_MISMATCH",
+                            detail=f"scripts/install.sh DEFAULT_VERSION v{m_def.group(1)} != v{canonical_ver}",
+                        )
+                    )
+            for vm in re.finditer(r"\bv?([0-9]+\.[0-9]+\.[0-9]+)\b", line):
+                if vm.group(1) != canonical_ver:
+                    violations.append(
+                        ParityViolation(
+                            file="scripts/install.sh",
+                            line=idx,
+                            rule_id="VERSION_SOURCE_MISMATCH",
+                            detail=f"scripts/install.sh quotes {vm.group(0)} instead of v{canonical_ver}",
+                        )
+                    )
+        if not found_inst_default:
+            violations.append(
+                ParityViolation(
+                    file="scripts/install.sh",
+                    line=1,
+                    rule_id="VERSION_SOURCE_MISSING",
+                    detail="Missing DEFAULT_VERSION declaration in scripts/install.sh",
+                )
+            )
+
+    release_yml = root / ".github" / "workflows" / "release.yml"
+    if not release_yml.is_file() or release_yml.is_symlink():
+        violations.append(
+            ParityViolation(
+                file=".github/workflows/release.yml",
+                line=1,
+                rule_id="RELEASE_WORKFLOW_MISSING",
+                detail="Missing .github/workflows/release.yml release pipeline",
+            )
+        )
+    else:
+        rel_lines = release_yml.read_text(encoding="utf-8", errors="replace").splitlines()
+        found_rel_ver = False
+        for idx, line in enumerate(rel_lines, start=1):
+            for vm in re.finditer(r"\bv?(0\.0\.[0-9]+)\b", line):
+                found_rel_ver = True
+                if vm.group(1) != canonical_ver:
+                    violations.append(
+                        ParityViolation(
+                            file=".github/workflows/release.yml",
+                            line=idx,
+                            rule_id="WORKFLOW_VERSION_MISMATCH",
+                            detail=f"release.yml quotes {vm.group(0)} instead of v{canonical_ver}",
+                        )
+                    )
+        if not found_rel_ver:
+            violations.append(
+                ParityViolation(
+                    file=".github/workflows/release.yml",
+                    line=1,
+                    rule_id="WORKFLOW_VERSION_MISSING",
+                    detail=f"Expected default release version v{canonical_ver} in .github/workflows/release.yml",
                 )
             )
 
@@ -695,7 +784,7 @@ def _check_links_and_paths(
             else:
                 # Inside fenced code blocks, still verify explicit repo script paths (e.g. python/03_guards/*.py).
                 for piece in re.split(r"[\s|\"']+", line):
-                    if any(piece.startswith(p) for p in ("python/", "00_constitution/", "01_contracts/", "02_kernel/", "03_guards/", "04_cockpit/", "05_engines/", "06_playbooks/", "07_context/", "08_evolve/", "conformance/", "contrib/labs/")):
+                    if any(piece.startswith(p) for p in ("python/", "00_constitution/", "01_contracts/", "02_kernel/", "03_guards/", "04_cockpit/", "05_engines/", "06_playbooks/", "07_context/", "08_evolve/", "conformance/", "contrib/labs/", "scripts/")):
                         _validate_repo_path_token(root_resolved, md_dir, rel_md, lineno, piece, violations)
 
             # 3. Catch archived v1.x lab modules listed outside contrib/labs/ without qualification.

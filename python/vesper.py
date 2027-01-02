@@ -20,7 +20,7 @@ from types import ModuleType
 from typing import Any, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent
-__version__ = "0.0.16"
+__version__ = "0.0.17"
 
 _HANDLERS_ALIAS = "vesper_cli_handlers"
 _HANDLERS_MOD: Optional[ModuleType] = None

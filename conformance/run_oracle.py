@@ -2,7 +2,7 @@
 """Cross-language black-box Conformance Vector Oracle Runner (`conformance/run_oracle.py`).
 
 100% Python 3.9+ stdlib, pure ASCII (`byte < 128`).
-Executes all 6 conformance vector suites (`173` vectors) end-to-end against the
+Executes all 7 conformance vector suites (`181` vectors) end-to-end against the
 Python reference Oracle, and runs differential verification against a compiled
 Rust `vesper` binary when `--rust-bin PATH` is provided.
 """
@@ -39,6 +39,7 @@ SUITE_FILES: Tuple[str, ...] = (
     "cockpit_http_vectors.json",
     "ablate_scoring_vectors.json",
     "vtx_vectors.json",
+    "lifecycle_vectors.json",
 )
 
 
@@ -2107,6 +2108,364 @@ def _run_vtx_suite(doc: Dict[str, Any], rust_bin: Optional[Path] = None) -> Tupl
     return passed, failures
 
 
+def _run_single_lifecycle_vector(vec: Dict[str, Any], tmp: Path, rust_bin: Optional[Path]) -> Optional[str]:
+    import stat
+
+    vid = vec["id"]
+    kind = vec["kind"]
+    exp = vec["expect"]
+    py_cli = [sys.executable, "-B", str(PYTHON_ROOT / "vesper.py")]
+    base_env = {
+        **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "TMPDIR": str(tmp),
+    }
+    base_env.pop("VESPER_STATE_DIR", None)
+    base_env.pop("VESPER_HOME_OVERRIDE", None)
+    engines: List[Tuple[str, List[str], Dict[str, str]]] = [
+        ("py", py_cli, {**base_env, "VESPER_RUST_BIN": "disabled"}),
+    ]
+    if rust_bin is not None:
+        engines.append(("rust", [str(rust_bin)], {**base_env, "VESPER_PYTHON_BIN": "disabled"}))
+
+    if kind == "rules_clean_room_38_catalog":
+        catalogs: Dict[str, List[str]] = {}
+        for label, cli, env in engines:
+            ws = tmp / f"clean_ws_{label}"
+            ws.mkdir()
+            hdir = tmp / f"clean_home_{label}"
+            hdir.mkdir(mode=0o700)
+            p = subprocess.run(
+                [*cli, "rules", "--workspace", str(ws), "--workspace-only", "--json"],
+                cwd=str(ws),
+                env={**env, "HOME": str(hdir)},
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            if p.returncode != exp["exit_code"]:
+                return f"{vid} [{label}]: expected rc={exp['exit_code']}, got {p.returncode} ({p.stderr})"
+            doc = json.loads(p.stdout)
+            fc = doc["factory_capability"]
+            ld = doc["local_displacement"]
+            if (
+                doc["badge_state"] != exp["badge_state"]
+                or fc["outbound_locks"] != exp["outbound_locks"]
+                or fc["return_cockpit_locks"] != exp["return_cockpit_locks"]
+                or fc["total_factory_locks"] != exp["total_factory_locks"]
+                or ld["removable_bytes"] != exp["removable_bytes"]
+            ):
+                return f"{vid} [{label}]: clean room receipt mismatch {doc}"
+            catalogs[label] = [entry["id"] for entry in doc["catalog"]]
+        if len(catalogs) == 2 and catalogs["py"] != catalogs["rust"]:
+            return f"{vid}: Rust vs Python 38-lock catalog ID order mismatch"
+        return None
+
+    if kind == "rules_three_bucket_and_exception_guard":
+        snapshots: Dict[str, Any] = {}
+        sample = (
+            "Never read .env or id_rsa\n"
+            "- Never read .env unless running local test harness\n"
+            "Never read .env.\n"
+            "\u9664\u975e\u672c\u5730\u6d4b\u8bd5\u3002\n"
+            "Never import `legacy_billing_sdk` in `src/app.py`\n"
+            "Prefer idiomatic architecture and clean code.\n"
+        )
+        for label, cli, env in engines:
+            ws = tmp / f"bucket_ws_{label}"
+            ws.mkdir()
+            (ws / "CLAUDE.md").write_text(sample, encoding="utf-8")
+            p = subprocess.run(
+                [*cli, "rules", "--workspace", str(ws), "--file", "CLAUDE.md", "--json"],
+                cwd=str(ws),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            if p.returncode != exp["exit_code"]:
+                return f"{vid} [{label}]: rc={p.returncode} ({p.stderr})"
+            doc = json.loads(p.stdout)
+            ld = doc["local_displacement"]
+            if (
+                doc["badge_state"] != exp["badge_state"]
+                or ld["removable_lines_count"] != exp["removable_lines_count"]
+                or ld["codifiable_clause_count"] != exp["codifiable_clause_count"]
+                or ld["keep_prose_clause_count"] != exp["keep_prose_clause_count"]
+            ):
+                return f"{vid} [{label}]: 3-bucket count mismatch {ld}"
+            snapshots[label] = (doc["badge_label"], ld, doc["buckets"])
+        if len(snapshots) == 2 and snapshots["py"] != snapshots["rust"]:
+            return f"{vid}: Rust vs Python 3-bucket output drift: py={snapshots['py']} vs rust={snapshots['rust']}"
+        return None
+
+    if kind == "rules_explicit_file_symlink_and_missing_fail_closed":
+        real_f = tmp / "outside_rule.md"
+        real_f.write_text("Never read .env\n", encoding="utf-8")
+        for label, cli, env in engines:
+            ws = tmp / f"badfile_ws_{label}"
+            ws.mkdir()
+            sym_f = ws / "sym_claude.md"
+            os.symlink(str(real_f), str(sym_f))
+            for target in ("missing.md", "sym_claude.md"):
+                p = subprocess.run(
+                    [*cli, "rules", "--workspace", str(ws), "--file", target, "--json"],
+                    cwd=str(ws),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=15,
+                )
+                if p.returncode != exp["exit_code"]:
+                    return f"{vid} [{label}] ({target}): expected rc=2, got {p.returncode}"
+                doc = json.loads(p.stdout)
+                if doc.get("ok") is not False or doc.get("error_type") != exp["error_type"]:
+                    return f"{vid} [{label}] ({target}): unexpected error envelope {doc}"
+        return None
+
+    if kind == "activate_additive_merge_backup_and_0600":
+        orig_claude = {
+            "env": {"KEEP_USER_ENV": "1"},
+            "mcpServers": {"sqlite": {"command": "uvx", "args": ["mcp-server-sqlite"]}},
+            "hooks": {
+                "PreToolUse": [
+                    {"matcher": "Write", "hooks": [{"type": "command", "command": "/usr/local/bin/user-lint", "timeout": 3}]}
+                ]
+            },
+        }
+        orig_cursor = {
+            "version": 1,
+            "userCustomField": "intact",
+            "hooks": {
+                "beforeShellExecution": [{"command": "/usr/local/bin/user-shell-audit"}],
+                "afterFileEdit": [{"command": "/usr/local/bin/user-format"}],
+            },
+        }
+        for label, cli, env in engines:
+            hdir = tmp / f"act_home_{label}"
+            (hdir / ".claude").mkdir(parents=True, mode=0o700)
+            (hdir / ".cursor").mkdir(parents=True, mode=0o700)
+            cc = hdir / ".claude" / "settings.json"
+            cu = hdir / ".cursor" / "hooks.json"
+            cc.write_text(json.dumps(orig_claude, indent=2) + "\n", encoding="utf-8")
+            cu.write_text(json.dumps(orig_cursor, indent=2) + "\n", encoding="utf-8")
+            fake_bin = hdir / ".local" / "bin" / "vesper"
+            p = subprocess.run(
+                [*cli, "activate", "--home", str(hdir), "--bin-path", str(fake_bin), "--json"],
+                cwd=str(hdir),
+                env={**env, "HOME": str(hdir)},
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            if p.returncode != exp["exit_code"]:
+                return f"{vid} [{label}]: rc={p.returncode} ({p.stderr})"
+            baks = sorted((hdir / ".vesper" / "backups" / "host_configs").glob("*.bak"))
+            if len(baks) != exp["backup_count"]:
+                return f"{vid} [{label}]: expected 2 backups, got {len(baks)}"
+            for fpath in (*baks, cc, cu):
+                if stat.S_IMODE(fpath.stat().st_mode) != 0o600:
+                    return f"{vid} [{label}]: {fpath} mode != 0600"
+            c_doc = json.loads(cc.read_text(encoding="utf-8"))
+            u_doc = json.loads(cu.read_text(encoding="utf-8"))
+            if c_doc["mcpServers"] != orig_claude["mcpServers"] or len(c_doc["hooks"]["PreToolUse"]) != 2:
+                return f"{vid} [{label}]: claude merge lost user keys or hook count {c_doc}"
+            if u_doc["userCustomField"] != "intact" or len(u_doc["hooks"]["beforeShellExecution"]) != 2:
+                return f"{vid} [{label}]: cursor merge lost user keys or hook count {u_doc}"
+            dp = subprocess.run(
+                [*cli, "doctor", "--json"],
+                cwd=str(hdir),
+                env={**env, "HOME": str(hdir)},
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            ddoc = json.loads(dp.stdout)
+            for host_key in ("claude_code", "cursor"):
+                if ddoc["takeover_scope"][host_key]["outbound_guard"] != exp["doctor_outbound_guard"]:
+                    return f"{vid} [{label}]: doctor did not detect active {host_key} hook"
+        return None
+
+    if kind == "activate_idempotent_second_run_zero_duplicates":
+        for label, cli, env in engines:
+            hdir = tmp / f"idem_home_{label}"
+            hdir.mkdir(mode=0o700)
+            fake_bin = hdir / ".local" / "bin" / "vesper"
+            p1 = subprocess.run(
+                [*cli, "activate", "--home", str(hdir), "--bin-path", str(fake_bin), "--json"],
+                cwd=str(hdir),
+                env={**env, "HOME": str(hdir)},
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            _ = json.loads(p1.stdout)
+            p2 = subprocess.run(
+                [*cli, "activate", "--home", str(hdir), "--bin-path", str(fake_bin), "--json"],
+                cwd=str(hdir),
+                env={**env, "HOME": str(hdir)},
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            d2 = json.loads(p2.stdout)
+            for hk in ("claude", "cursor"):
+                if d2["targets"][hk]["already_active"] is not exp["second_already_active"] or d2["targets"][hk]["changed"] is not exp["second_changed"]:
+                    return f"{vid} [{label}]: non-idempotent second activate {d2}"
+            cc = json.loads((hdir / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            cu = json.loads((hdir / ".cursor" / "hooks.json").read_text(encoding="utf-8"))
+            if len(cc["hooks"]["PreToolUse"]) != 1 or len(cu["hooks"]["beforeShellExecution"]) != 1:
+                return f"{vid} [{label}]: duplicate hook entries written"
+        return None
+
+    if kind == "activate_and_deactivate_symlink_refusal_exit_2":
+        outside = tmp / "outside_settings.json"
+        outside.write_text('{"untouched": true}\n', encoding="utf-8")
+        for label, cli, env in engines:
+            hdir = tmp / f"sym_home_{label}"
+            (hdir / ".claude").mkdir(parents=True, mode=0o700)
+            os.symlink(str(outside), str(hdir / ".claude" / "settings.json"))
+            for subcmd in ("activate", "deactivate"):
+                p = subprocess.run(
+                    [*cli, subcmd, "--home", str(hdir), "--json"],
+                    cwd=str(hdir),
+                    env={**env, "HOME": str(hdir)},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=15,
+                )
+                if p.returncode != exp["exit_code"]:
+                    return f"{vid} [{label}] ({subcmd}): expected rc=2, got {p.returncode}"
+                doc = json.loads(p.stdout)
+                if doc.get("ok") is not False or doc.get("error_type") != exp["error_type"]:
+                    return f"{vid} [{label}] ({subcmd}): unexpected error {doc}"
+                if (hdir / ".cursor" / "hooks.json").exists():
+                    return f"{vid} [{label}] ({subcmd}): partial write leaked into .cursor/hooks.json"
+        if outside.read_text(encoding="utf-8") != '{"untouched": true}\n':
+            return f"{vid}: symlink target was mutated"
+        return None
+
+    if kind == "deactivate_and_disable_alias_preserve_user_keys_idempotent":
+        orig_claude = {"mcpServers": {"demo": {"command": "node"}}}
+        orig_cursor = {"version": 1, "hooks": {"afterFileEdit": [{"command": "fmt"}]}}
+        for label, cli, env in engines:
+            hdir = tmp / f"deact_home_{label}"
+            (hdir / ".claude").mkdir(parents=True, mode=0o700)
+            (hdir / ".cursor").mkdir(parents=True, mode=0o700)
+            (hdir / ".claude" / "settings.json").write_text(json.dumps(orig_claude), encoding="utf-8")
+            (hdir / ".cursor" / "hooks.json").write_text(json.dumps(orig_cursor), encoding="utf-8")
+            subprocess.run(
+                [*cli, "activate", "--home", str(hdir), "--bin-path", "/usr/local/bin/vesper", "--json"],
+                cwd=str(hdir),
+                env={**env, "HOME": str(hdir)},
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            p1 = subprocess.run(
+                [*cli, "disable", "--home", str(hdir), "--json"],
+                cwd=str(hdir),
+                env={**env, "HOME": str(hdir)},
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            if json.loads(p1.stdout)["already_inactive"] is not False:
+                return f"{vid} [{label}]: expected first disable already_inactive=False"
+            if json.loads((hdir / ".claude" / "settings.json").read_text(encoding="utf-8")) != orig_claude:
+                return f"{vid} [{label}]: claude user keys drifted after disable"
+            if json.loads((hdir / ".cursor" / "hooks.json").read_text(encoding="utf-8")) != orig_cursor:
+                return f"{vid} [{label}]: cursor user keys drifted after disable"
+            p2 = subprocess.run(
+                [*cli, "deactivate", "--home", str(hdir), "--json"],
+                cwd=str(hdir),
+                env={**env, "HOME": str(hdir)},
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            if json.loads(p2.stdout)["already_inactive"] is not exp["second_already_inactive"]:
+                return f"{vid} [{label}]: expected second deactivate already_inactive=True"
+        return None
+
+    if kind == "uninstall_default_preserves_state_and_purge_data_removes_state":
+        for label, cli, env in engines:
+            for purge in (False, True):
+                hdir = tmp / f"uninst_{label}_{int(purge)}"
+                bdir = hdir / ".local" / "bin"
+                sdir = hdir / ".vesper"
+                bdir.mkdir(parents=True, mode=0o755)
+                sdir.mkdir(parents=True, mode=0o700)
+                (bdir / "vesper").write_text("#!/bin/sh\necho stub\n", encoding="ascii")
+                (bdir / "vesper").chmod(0o755)
+                (bdir / "keep_user_tool").write_text("#!/bin/sh\n", encoding="ascii")
+                (sdir / "events.jsonl").write_text('{"seq":1}\n', encoding="ascii")
+                subprocess.run(
+                    [*cli, "activate", "--home", str(hdir), "--bin-path", str(bdir / "vesper"), "--json"],
+                    cwd=str(hdir),
+                    env={**env, "HOME": str(hdir)},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=15,
+                )
+                extra = ["--purge-data"] if purge else []
+                up = subprocess.run(
+                    [*cli, "uninstall", "--home", str(hdir), "--bin-dir", str(bdir), *extra, "--json"],
+                    cwd=str(hdir),
+                    env={**env, "HOME": str(hdir)},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=15,
+                )
+                udoc = json.loads(up.stdout)
+                if (bdir / "vesper").exists() or not (bdir / "keep_user_tool").is_file():
+                    return f"{vid} [{label}] (purge={purge}): binary removal or neighbor preservation failed"
+                cc_after = json.loads((hdir / ".claude" / "settings.json").read_text(encoding="utf-8"))
+                if "hooks" in cc_after:
+                    return f"{vid} [{label}] (purge={purge}): hooks not deactivated before uninstall"
+                if not purge:
+                    if not udoc["state_data_preserved"] or not (sdir / "events.jsonl").is_file():
+                        return f"{vid} [{label}]: default uninstall failed to preserve .vesper data"
+                else:
+                    if not udoc["state_data_purged"] or sdir.exists():
+                        return f"{vid} [{label}]: --purge-data failed to remove .vesper directory"
+        return None
+
+    return f"{vid}: unknown lifecycle vector kind {kind!r}"
+
+
+def _run_lifecycle_suite(doc: Dict[str, Any], rust_bin: Optional[Path] = None) -> Tuple[int, List[str]]:
+    failures: List[str] = []
+    passed = 0
+    for vec in doc["vectors"]:
+        vid = vec["id"]
+        tmp = Path(tempfile.mkdtemp(prefix=f"vesper_lc_{vid}_")).resolve()
+        try:
+            err = _run_single_lifecycle_vector(vec, tmp, rust_bin)
+            if err is not None:
+                failures.append(err)
+            else:
+                passed += 1
+        except Exception as exc:
+            failures.append(f"{vid}: exception {type(exc).__name__}: {exc}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return passed, failures
+
+
 def run_all_suites(
     *,
     rust_bin: Optional[Path] = None,
@@ -2142,6 +2501,8 @@ def run_all_suites(
             p, fails = _run_ablate_scoring_suite(doc)
         elif fname == "vtx_vectors.json":
             p, fails = _run_vtx_suite(doc, rust_bin=rust_bin)
+        elif fname == "lifecycle_vectors.json":
+            p, fails = _run_lifecycle_suite(doc, rust_bin=rust_bin)
         else:
             p, fails = 0, [f"Unhandled suite {fname}"]
 

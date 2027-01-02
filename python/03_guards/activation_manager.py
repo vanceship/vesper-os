@@ -38,7 +38,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 ACTIVATION_SCHEMA_VERSION = "1.0"
 POINTER_SCHEMA_VERSION = "1.0"
 DEFENSE_MANIFEST_SCHEMA_VERSION = "1.0"
-VESPER_VERSION = "0.0.16"
+VESPER_VERSION = "0.0.17"
 DEFAULT_ACTIVATION_COMMANDS: Tuple[str, ...] = ("rm", "mv", "cp", "dd")
 PROFILE_MARKER_START = "# >>> vesper-activate v1 >>>"
 PROFILE_MARKER_END = "# <<< vesper-activate v1 <<<"

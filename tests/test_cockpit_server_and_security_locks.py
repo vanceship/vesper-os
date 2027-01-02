@@ -144,10 +144,10 @@ class TestV30M3StaticBudgetsAndQuarantine(unittest.TestCase):
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     self.assertNotIn(node.module.split(".")[0], QUARANTINED_NET_MODULES, msg=f"Network import {node.module} in {rel}")
 
-        # Version 0.0.16 parity
+        # Version 0.0.17 parity
         proc = subprocess.run([PY, "-B", str(VESPER_CLI), "--version"], capture_output=True, text=True, check=True)
-        self.assertEqual(proc.stdout.strip(), "vesper 0.0.16")
-        self.assertEqual(cockpit_mod.VESPER_VERSION, "0.0.16")
+        self.assertEqual(proc.stdout.strip(), "vesper 0.0.17")
+        self.assertEqual(cockpit_mod.VESPER_VERSION, "0.0.17")
 
 
 class TestV30M3CockpitRedTeamAndRuntime(unittest.TestCase):
@@ -321,7 +321,7 @@ class TestV30M3CockpitRedTeamAndRuntime(unittest.TestCase):
             self.assertEqual(code, 200)
             _assert_security_headers(self, hdrs)
             snap = json.loads(body.decode("utf-8"))
-            self.assertEqual(snap["version"], "0.0.16")
+            self.assertEqual(snap["version"], "0.0.17")
             self.assertEqual(snap["guardrails"]["guard_block_count"], 1)
             self.assertEqual(snap["guardrails"]["drill_guard_block_count"], 1)
             self.assertEqual(snap["pager"]["fold_count"], 1)

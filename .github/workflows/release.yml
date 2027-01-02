@@ -1,0 +1,210 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (default: v0.0.17)"
+        required: false
+        default: "v0.0.17"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build_and_verify:
+    name: Build & Verify (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14
+            target: aarch64-apple-darwin
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            RAW_TAG="${GITHUB_REF_NAME}"
+          else
+            RAW_TAG="${{ inputs.version || 'v0.0.17' }}"
+          fi
+          CLEAN_VER="${RAW_TAG#v}"
+          echo "tag=v${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build single-binary vesper release executable
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" --bin vesper
+
+      - name: Package deterministic release archive and SHA256SUMS.txt
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -B scripts/package_release.py \
+            --binary "target/${{ matrix.target }}/release/vesper" \
+            --target "${{ matrix.target }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --out-dir "$RUNNER_TEMP/release-dist" \
+            --json
+
+      - name: Verify clean-HOME air-gapped single-binary lifecycle
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          DIST_DIR="$RUNNER_TEMP/release-dist"
+          TARBALL="$DIST_DIR/vesper-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          CHECKSUMS="$DIST_DIR/SHA256SUMS.txt"
+          CLEAN_HOME="$RUNNER_TEMP/airgap-home"
+          BIN_DIR="$CLEAN_HOME/.local/bin"
+          mkdir -p "$CLEAN_HOME"
+          export VESPER_STATE_DIR="$CLEAN_HOME/.vesper"
+
+          # 1. Fail-closed check: 1-byte tampered tarball must be rejected
+          TAMPERED="$RUNNER_TEMP/vesper-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          python3 -B -c '
+          import pathlib, sys
+          src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          b = src.read_bytes()
+          dst.write_bytes(b[:-1] + bytes([b[-1] ^ 1]))
+          ' "$TARBALL" "$TAMPERED"
+          set +e
+          HOME="$CLEAN_HOME" PYTHONPATH="" PATH="$BIN_DIR:/usr/bin:/bin" \
+            sh "$DIST_DIR/install.sh" --home "$CLEAN_HOME" --bin-dir "$BIN_DIR" --tarball "$TAMPERED" --checksums "$CHECKSUMS"
+          TAMPER_RC=$?
+          set -e
+          test "$TAMPER_RC" -ne 0
+          test ! -e "$BIN_DIR/vesper"
+
+          # 2. Checksum-verified install + pure-Rust doctor, 19+1 VTX undo, rules, activate, deactivate, uninstall
+          HOME="$CLEAN_HOME" PYTHONPATH="" PATH="$BIN_DIR:/usr/bin:/bin" \
+            sh "$DIST_DIR/install.sh" --home "$CLEAN_HOME" --bin-dir "$BIN_DIR" --tarball "$TARBALL" --checksums "$CHECKSUMS"
+          test "$("$BIN_DIR/vesper" --version)" = "vesper ${{ steps.meta.outputs.version }}"
+          HOME="$CLEAN_HOME" PYTHONPATH="" PATH="$BIN_DIR:/usr/bin:/bin" \
+            "$BIN_DIR/vesper" doctor --json > "$RUNNER_TEMP/airgap_doctor.json"
+
+          TRY_WS="$RUNNER_TEMP/airgap-vtx-ws"
+          mkdir -p "$TRY_WS"
+          i=1
+          while [ "$i" -le 20 ]; do
+            printf 'orig_%02d\n' "$i" > "$TRY_WS/f_${i}.txt"
+            i=$((i + 1))
+          done
+          HOME="$CLEAN_HOME" PYTHONPATH="" PATH="$BIN_DIR:/usr/bin:/bin" \
+            "$BIN_DIR/vesper" tx --json run --workspace "$TRY_WS" --tx-id tx-rel-19p1 -- \
+            /bin/sh -c 'for f in f_*.txt; do echo "agent_$f" > "$f"; done'
+          printf 'human_keep\n' > "$TRY_WS/f_1.txt"
+          HOME="$CLEAN_HOME" PYTHONPATH="" PATH="$BIN_DIR:/usr/bin:/bin" \
+            "$BIN_DIR/vesper" tx --json undo tx-rel-19p1 --workspace "$TRY_WS" > "$RUNNER_TEMP/airgap_undo.json"
+          test "$(cat "$TRY_WS/f_1.txt")" = "human_keep"
+          test "$(cat "$TRY_WS/f_2.txt")" = "orig_02"
+
+          HOME="$CLEAN_HOME" PYTHONPATH="" PATH="$BIN_DIR:/usr/bin:/bin" \
+            "$BIN_DIR/vesper" rules --workspace "$TRY_WS" --workspace-only --json > "$RUNNER_TEMP/airgap_rules.json"
+          HOME="$CLEAN_HOME" PYTHONPATH="" PATH="$BIN_DIR:/usr/bin:/bin" \
+            "$BIN_DIR/vesper" activate --home "$CLEAN_HOME" --bin-path "$BIN_DIR/vesper" --json > "$RUNNER_TEMP/airgap_act.json"
+          HOME="$CLEAN_HOME" PYTHONPATH="" PATH="$BIN_DIR:/usr/bin:/bin" \
+            "$BIN_DIR/vesper" deactivate --home "$CLEAN_HOME" --json > "$RUNNER_TEMP/airgap_deact.json"
+          HOME="$CLEAN_HOME" PYTHONPATH="" PATH="$BIN_DIR:/usr/bin:/bin" \
+            "$BIN_DIR/vesper" uninstall --home "$CLEAN_HOME" --bin-dir "$BIN_DIR" --json > "$RUNNER_TEMP/airgap_uninst.json"
+          test ! -e "$BIN_DIR/vesper"
+          test -d "$CLEAN_HOME/.vesper"
+
+          # 3. Full single-binary lifecycle regression test module
+          VESPER_PREBUILT_RUST_BIN="$PWD/target/${{ matrix.target }}/release/vesper" \
+            python3 -B -m unittest -v tests.test_single_binary_lifecycle
+
+      - name: Upload platform release tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-tarball-${{ matrix.target }}
+          path: ${{ runner.temp }}/release-dist/vesper-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish_release_assets:
+    name: Publish Unified Checksums & Release Assets
+    needs: build_and_verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download platform tarball artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-tarball-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Assemble install.sh and unified SHA256SUMS.txt
+        run: |
+          cp scripts/install.sh release-assets/install.sh
+          chmod 0755 release-assets/install.sh
+          cd release-assets
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            REL_TAG="${GITHUB_REF_NAME}"
+          else
+            REL_TAG="${{ inputs.version || 'v0.0.17' }}"
+            case "$REL_TAG" in
+              v*) ;;
+              *) REL_TAG="v${REL_TAG}" ;;
+            esac
+          fi
+          TAR_MAC="vesper-${REL_TAG}-aarch64-apple-darwin.tar.gz"
+          TAR_LIN="vesper-${REL_TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          test -f "$TAR_MAC"
+          test -f "$TAR_LIN"
+          test -f "install.sh"
+          LC_ALL=C sha256sum "install.sh" "$TAR_MAC" "$TAR_LIN" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload unified release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vesper-release-bundle
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Upload assets to GitHub Release on tag push
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd release-assets
+          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" --title "VesperOS ${GITHUB_REF_NAME}" --generate-notes
+          fi
+          gh release upload "${GITHUB_REF_NAME}" \
+            "vesper-${GITHUB_REF_NAME}-aarch64-apple-darwin.tar.gz" \
+            "vesper-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz" \
+            "install.sh" \
+            "SHA256SUMS.txt" \
+            --clobber

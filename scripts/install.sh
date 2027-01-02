@@ -3,7 +3,7 @@
 # Enforces mandatory fail-closed SHA-256 verification before extracting any archive.
 set -eu
 
-DEFAULT_VERSION="v0.0.16"
+DEFAULT_VERSION="v0.0.17"
 GITHUB_REPO="${VESPER_GITHUB_REPO:-vanceship/vesper-os}"
 
 version_arg="$DEFAULT_VERSION"
@@ -27,7 +27,7 @@ Usage:
   sh install.sh [OPTIONS]
 
 Options:
-  --version <TAG>       Release version tag to install (default: v0.0.16)
+  --version <TAG>       Release version tag to install (default: v0.0.17)
   --tarball <PATH>      Install offline from a local .tar.gz release archive
   --checksums <PATH>    Path to local SHA256SUMS.txt (required for --tarball)
   --bin-dir <DIR>       Destination binary directory (default: <home>/.local/bin)

@@ -1,6 +1,6 @@
-# VesperOS Client-Neutral Hook Protocol (`--protocol generic`, `v0.0.16`)
+# VesperOS Client-Neutral Hook Protocol (`--protocol generic`, `v0.0.17`)
 
-VesperOS `python/03_guards/redline_guard.py` (`<= 19.0 ms` Python stdlib) and the `v0.0.16` native Rust hook binary (`target/release/vesper hook <host>`, `<= 2.5 ms` cold start, `68/68` strict conformance parity) are host-agnostic. In addition to native **Claude Code** (`--protocol claude-code` / `vesper hook claude`), **Codex** (`vesper hook codex`), **Cursor** (`vesper hook cursor`, plus seamless cross-host camelCase compatibility when Cursor loads `~/.claude/settings.json`), and **Antigravity** (`--protocol antigravity` / `vesper hook antigravity`) adapters, `v0.0.3+` ships a documented, client-neutral JSON stdin/stdout protocol (`--protocol generic` / `vesper hook generic`, `schema_version: "1.0"`) backed by [`python/01_contracts/hook_protocol.schema.json`](../python/01_contracts/hook_protocol.schema.json).
+VesperOS `python/03_guards/redline_guard.py` (`<= 19.0 ms` Python stdlib) and the `v0.0.17` native Rust hook binary (`target/release/vesper hook <host>`, `<= 2.5 ms` cold start, `68/68` strict conformance parity) are host-agnostic. In addition to native **Claude Code** (`--protocol claude-code` / `vesper hook claude`), **Codex** (`vesper hook codex`), **Cursor** (`vesper hook cursor`, plus seamless cross-host camelCase compatibility when Cursor loads `~/.claude/settings.json`), and **Antigravity** (`--protocol antigravity` / `vesper hook antigravity`) adapters, `v0.0.3+` ships a documented, client-neutral JSON stdin/stdout protocol (`--protocol generic` / `vesper hook generic`, `schema_version: "1.0"`) backed by [`python/01_contracts/hook_protocol.schema.json`](../python/01_contracts/hook_protocol.schema.json).
 
 Any coding agent, IDE extension, or custom orchestrator (Cursor, Codex CLI, Windsurf, OpenHands, or bespoke local runners) can integrate all G1-G8 red-line guardrails by piping one JSON object to stdin and reading one JSON object from stdout.
 
@@ -232,7 +232,7 @@ vesper install-hooks --client generic --dry-run
 printf '%s\n' '{"protocol":"generic","event":"PreToolUse","tool":"shell","tool_input":{"command":"git status"}}' \
   | PYTHONDONTWRITEBYTECODE=1 python3 -B -S python/03_guards/redline_guard.py --protocol generic --mode unattended
 
-# Or evaluate with the offline v0.0.16 native Rust hook binary (<= 2.5 ms, 68/68 strict parity, zero command mangling)
+# Or evaluate with the offline v0.0.17 native Rust hook binary (<= 2.5 ms, 68/68 strict parity, zero command mangling)
 printf '%s\n' '{"protocol":"generic","event":"PreToolUse","tool":"shell","tool_input":{"command":"git status"}}' \
   | target/release/vesper hook generic
 ```
@@ -244,7 +244,7 @@ printf '%s\n' '{"protocol":"generic","event":"PreToolUse","tool":"shell","tool_i
 `redline_guard.py` performs deterministic, zero-network static analysis:
 
 - **Analyzed statically**: inline `python -c` code, shell heredocs (`<<` / `<<-`), here-strings (`<<<`), input redirections (`<`), nested `sh -c` / `bash -lc` / `eval`, and literal pipes (`printf | python3`, `echo | sh`, `curl | sh`, `base64 -d | bash`).
-- **Not traced at runtime**: external script files already sitting on disk (for example `python3 scripts/promote.py` or `./deploy.sh`) are **not** executed or traced dynamically by the hook guard.
+- **Not traced at runtime**: external script files already sitting on disk (for example `python3 ops/promote.py` or `./deploy.sh`) are **not** executed or traced dynamically by the hook guard.
 
 To govern sensitive external scripts without adding fast-path overhead, declare `guarded_script_patterns` in `.vesper/protected_paths.json` (or `VESPER_PROTECTED_PATHS_FILE`; schema in `python/01_contracts/protected_paths.schema.json`):
 
@@ -252,7 +252,7 @@ To govern sensitive external scripts without adding fast-path overhead, declare 
 {
   "schema_version": "1.0",
   "protected_paths": ["deploy/prod/k8s.yaml"],
-  "guarded_script_patterns": ["promote.py", "scripts/deploy_*.sh", "**/release_*.py"]
+  "guarded_script_patterns": ["promote.py", "ops/deploy_*.sh", "**/release_*.py"]
 }
 ```
 
