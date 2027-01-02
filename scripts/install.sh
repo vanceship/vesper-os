@@ -29,7 +29,7 @@ Usage:
 Options:
   --version <TAG>       Release version tag to install (default: v0.0.17)
   --tarball <PATH>      Install offline from a local .tar.gz release archive
-  --checksums <PATH>    Path to local SHA256SUMS.txt (required for --tarball)
+  --checksums <PATH>    Path to local SHA256SUMS.txt (defaults to <tarball-dir>/SHA256SUMS.txt)
   --bin-dir <DIR>       Destination binary directory (default: <home>/.local/bin)
   --home <DIR>          Target home directory (default: $HOME)
   --state-dir <DIR>     Explicit VesperOS state directory override
@@ -139,13 +139,197 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+os_kernel_name="$(uname -s 2>/dev/null || echo unknown)"
+
+# Normalize a path to an absolute clean path while strictly refusing symlinked
+# ancestor/leaf components (allowing only macOS /tmp and /var intermediate root links)
+# and refusing existing non-directory components (exit 2).
+validate_and_normalize_dir() {
+  raw_p="$1"
+  label_p="$2"
+  if [ -z "$raw_p" ]; then
+    echo "[VESPER_INSTALL_ERR] Empty path refused for $label_p" >&2
+    exit 2
+  fi
+  case "$raw_p" in
+    /*) abs_p="$raw_p" ;;
+    *)  abs_p="$(pwd)/$raw_p" ;;
+  esac
+
+  # Check whether the raw path ends with a non-dot segment so intermediate /tmp is distinguished from leaf /tmp
+  trimmed_raw="$abs_p"
+  while [ "$trimmed_raw" != "/" ] && [ "${trimmed_raw%/}" != "$trimmed_raw" ]; do
+    trimmed_raw="${trimmed_raw%/}"
+  done
+
+  acc_p=""
+  old_ifs="$IFS"
+  IFS="/"
+  # shellcheck disable=SC2086
+  set -f
+  set -- $trimmed_raw
+  set +f
+  IFS="$old_ifs"
+
+  for seg in "$@"; do
+    case "$seg" in
+      ""|".")
+        continue
+        ;;
+      "..")
+        echo "[VESPER_INSTALL_ERR] Refusing parent traversal '..' in $label_p: $raw_p" >&2
+        exit 2
+        ;;
+    esac
+    acc_p="$acc_p/$seg"
+    if [ -L "$acc_p" ]; then
+      if [ "$os_kernel_name" = "Darwin" ] && [ "$acc_p" != "$trimmed_raw" ] && { [ "$acc_p" = "/tmp" ] || [ "$acc_p" = "/var" ]; }; then
+        continue
+      fi
+      echo "[VESPER_INSTALL_ERR] Refusing symlinked $label_p path component: $acc_p" >&2
+      exit 2
+    fi
+    if [ -e "$acc_p" ] && [ ! -d "$acc_p" ]; then
+      echo "[VESPER_INSTALL_ERR] $label_p path is not a directory: $acc_p" >&2
+      exit 2
+    fi
+  done
+
+  if [ -z "$acc_p" ]; then
+    acc_p="/"
+  fi
+  printf '%s\n' "$acc_p"
+}
+
+fallback_clean_host_hooks() {
+  target_home="$1"
+  is_dry="$2"
+  if [ -L "$target_home/.claude" ] || [ -L "$target_home/.claude/settings.json" ] || [ -L "$target_home/.cursor" ] || [ -L "$target_home/.cursor/hooks.json" ]; then
+    echo "[VESPER_INSTALL_ERR] Refusing symlinked host configuration path under $target_home" >&2
+    exit 2
+  fi
+  if { [ -e "$target_home/.claude" ] && [ ! -d "$target_home/.claude" ]; } || { [ -e "$target_home/.cursor" ] && [ ! -d "$target_home/.cursor" ]; }; then
+    echo "[VESPER_INSTALL_ERR] Host configuration directory under $target_home is not a directory" >&2
+    exit 2
+  fi
+
+  needs_hook_strip=0
+  for cfg_f in "$target_home/.claude/settings.json" "$target_home/.cursor/hooks.json"; do
+    if [ -f "$cfg_f" ]; then
+      if grep -Eq 'redline_guard\.py|vesper(-rust|\.py)?(['"'"'"])?[[:space:]]+hook' "$cfg_f" 2>/dev/null; then
+        needs_hook_strip=1
+      fi
+    fi
+  done
+
+  if [ "$needs_hook_strip" -eq 0 ]; then
+    return 0
+  fi
+
+  alt_vesper="$(command -v vesper 2>/dev/null || true)"
+  if [ -n "$alt_vesper" ] && [ -x "$alt_vesper" ] && [ ! -L "$alt_vesper" ]; then
+    if [ "$is_dry" -eq 1 ]; then
+      "$alt_vesper" deactivate --home "$target_home" --dry-run
+    else
+      "$alt_vesper" deactivate --home "$target_home"
+    fi
+    return 0
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -B -c '
+import json, os, pathlib, sys
+home = pathlib.Path(sys.argv[1])
+dry = sys.argv[2] == "1"
+
+def is_v(cmd):
+    if not isinstance(cmd, str):
+        return False
+    if "redline_guard.py" in cmd:
+        return True
+    toks = cmd.replace("\x27", " ").replace("\"", " ").split()
+    for a, b in zip(toks, toks[1:]):
+        if os.path.basename(a) in ("vesper", "vesper-rust", "vesper.py") and b == "hook":
+            return True
+    return False
+
+def atomic_0600(path, data):
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(str(tmp), str(path))
+
+cc = home / ".claude" / "settings.json"
+if cc.is_file() and not cc.is_symlink():
+    doc = json.loads(cc.read_text(encoding="utf-8"))
+    hooks = doc.get("hooks")
+    changed = False
+    if isinstance(hooks, dict):
+        for ev in list(hooks.keys()):
+            arr = hooks.get(ev)
+            if isinstance(arr, list):
+                new_arr = []
+                for item in arr:
+                    if isinstance(item, dict) and isinstance(item.get("hooks"), list):
+                        kept = [h for h in item["hooks"] if not (isinstance(h, dict) and is_v(h.get("command")))]
+                        if len(kept) != len(item["hooks"]):
+                            changed = True
+                        if kept:
+                            cp = dict(item)
+                            cp["hooks"] = kept
+                            new_arr.append(cp)
+                    else:
+                        new_arr.append(item)
+                if new_arr:
+                    hooks[ev] = new_arr
+                else:
+                    del hooks[ev]
+                    changed = True
+        if not hooks:
+            doc.pop("hooks", None)
+    if changed and not dry:
+        atomic_0600(cc, (json.dumps(doc, indent=2) + "\n").encode("utf-8"))
+
+cu = home / ".cursor" / "hooks.json"
+if cu.is_file() and not cu.is_symlink():
+    doc = json.loads(cu.read_text(encoding="utf-8"))
+    hooks = doc.get("hooks")
+    changed = False
+    if isinstance(hooks, dict):
+        for ev in list(hooks.keys()):
+            arr = hooks.get(ev)
+            if isinstance(arr, list):
+                kept = [h for h in arr if not (isinstance(h, dict) and is_v(h.get("command")))]
+                if len(kept) != len(arr):
+                    changed = True
+                if kept:
+                    hooks[ev] = kept
+                else:
+                    del hooks[ev]
+                    changed = True
+    if changed and not dry:
+        atomic_0600(cu, (json.dumps(doc, indent=2) + "\n").encode("utf-8"))
+' "$target_home" "$is_dry"
+    return 0
+  fi
+
+  echo "[VESPER_INSTALL_ERR] Active VesperOS hooks remain under $target_home, and neither vesper nor python3 is available to edit host JSON safely" >&2
+  exit 1
+}
+
 if [ -z "$home_dir" ] || [ "$home_dir" = "/" ]; then
   echo "[VESPER_INSTALL_ERR] Valid non-root --home (or \$HOME) is required" >&2
   exit 2
 fi
 
-if [ -L "$home_dir" ]; then
-  echo "[VESPER_INSTALL_ERR] Refusing symlinked --home directory: $home_dir" >&2
+home_dir="$(validate_and_normalize_dir "$home_dir" "--home")"
+if [ "$home_dir" = "/" ]; then
+  echo "[VESPER_INSTALL_ERR] Valid non-root --home (or \$HOME) is required" >&2
   exit 2
 fi
 
@@ -155,14 +339,18 @@ else
   bin_dir="$home_dir/.local/bin"
 fi
 
-if [ -z "$bin_dir" ] || [ "$bin_dir" = "/" ]; then
+bin_dir="$(validate_and_normalize_dir "$bin_dir" "--bin-dir")"
+if [ -z "$bin_dir" ] || [ "$bin_dir" = "/" ] || [ "$bin_dir" = "$home_dir" ]; then
   echo "[VESPER_INSTALL_ERR] Refusing unsafe --bin-dir: $bin_dir" >&2
   exit 2
 fi
 
-if [ -L "$bin_dir" ]; then
-  echo "[VESPER_INSTALL_ERR] Refusing symlinked --bin-dir: $bin_dir" >&2
-  exit 2
+if [ -n "$state_dir_arg" ]; then
+  state_dir_arg="$(validate_and_normalize_dir "$state_dir_arg" "--state-dir")"
+  if [ "$state_dir_arg" = "/" ]; then
+    echo "[VESPER_INSTALL_ERR] Refusing root '/' as --state-dir" >&2
+    exit 2
+  fi
 fi
 
 # Handle --deactivate / --uninstall lifecycle modes before any download/install.
@@ -185,10 +373,28 @@ if [ "$do_uninstall" -eq 1 ]; then
   if [ -z "$eff_state" ]; then
     eff_state="${VESPER_STATE_DIR:-$home_dir/.vesper}"
   fi
-  if [ -L "$home_dir/.claude" ] || [ -L "$home_dir/.claude/settings.json" ] || [ -L "$home_dir/.cursor" ] || [ -L "$home_dir/.cursor/hooks.json" ]; then
-    echo "[VESPER_INSTALL_ERR] Refusing symlinked host configuration path during uninstall" >&2
+  eff_state="$(validate_and_normalize_dir "$eff_state" "--state-dir")"
+  if [ "$eff_state" = "/" ]; then
+    echo "[VESPER_INSTALL_ERR] Refusing root '/' as state directory" >&2
     exit 2
   fi
+  if [ "$do_purge_data" -eq 1 ]; then
+    case "$home_dir/" in
+      "$eff_state/"*)
+        echo "[VESPER_INSTALL_ERR] Refusing unsafe --purge-data state directory enclosing --home: $eff_state" >&2
+        exit 2
+        ;;
+    esac
+    case "$bin_dir/" in
+      "$eff_state/"*)
+        echo "[VESPER_INSTALL_ERR] Refusing unsafe --purge-data state directory enclosing --bin-dir: $eff_state" >&2
+        exit 2
+        ;;
+    esac
+  fi
+
+  fallback_clean_host_hooks "$home_dir" "$dry_run"
+
   if [ "$dry_run" -eq 0 ]; then
     rm -f "$bin_dir/vesper" "$bin_dir/vesper-rust"
     if [ "$do_purge_data" -eq 1 ] && [ -d "$eff_state" ] && [ ! -L "$eff_state" ] && [ "$eff_state" != "/" ] && [ "$eff_state" != "$home_dir" ]; then
@@ -212,7 +418,8 @@ if [ "$do_deactivate" -eq 1 ]; then
     fi
     exec "$bin_dir/vesper" "$@"
   fi
-  echo "VesperOS Host Hooks: already inactive ($bin_dir/vesper not installed)"
+  fallback_clean_host_hooks "$home_dir" "$dry_run"
+  echo "VesperOS Host Hooks: INACTIVE ($bin_dir/vesper not installed)"
   exit 0
 fi
 
@@ -323,8 +530,9 @@ else
   fi
 fi
 
-expected_sha="$(VESPER_ARCHIVE_NAME="$tarball_base" awk '
-  substr($0, 65, 2) ~ /^ [ *]$/ && substr($0, 67) == ENVIRON["VESPER_ARCHIVE_NAME"] {
+escaped_tarball_base="$(printf '%s\n' "$tarball_base" | sed 's/\\/\\\\/g')"
+expected_sha="$(awk -v target="$escaped_tarball_base" '
+  substr($0, 65, 2) ~ /^ [ *]$/ && substr($0, 67) == target {
     digest = tolower(substr($0, 1, 64))
     count++
   }

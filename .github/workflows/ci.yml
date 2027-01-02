@@ -15,288 +15,20 @@ concurrency:
 
 jobs:
   verify:
-    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    name: ${{ matrix.os }} Pure-Rust Layer 2.5 Gate
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            python-version: "3.9"
-          - os: ubuntu-latest
-            python-version: "3.11"
-          - os: ubuntu-latest
-            python-version: "3.12"
+        os:
+          - ubuntu-24.04
+          - macos-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Run multi-core unit, archived lab, and conformance test suite
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          # Multi-core parallel pool + serial tail replacing serial unittest discover -s tests and discover -s contrib/labs/tests
-          python -B python/03_guards/fast_verify.py --tier 1 --no-rust --json > "$RUNNER_TEMP/fast_verify.json"
-          python -B - << 'PYEOF'
-          import json, os
-          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "fast_verify.json"), encoding="utf-8"))
-          assert d["ok"] is True, d
-          print(f"fast_verify Tier 1 OK in {d['total_elapsed_s']}s (workers={d['workers']})")
-          PYEOF
-
-      - name: Run Day-0 zero-privacy lint gate
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          python -B python/03_guards/privacy_lint.py --root . --json > "$RUNNER_TEMP/privacy_lint.json"
-          cat "$RUNNER_TEMP/privacy_lint.json"
-          python -B - << 'PYEOF'
-          import json, os
-          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "privacy_lint.json"), encoding="utf-8"))
-          assert d["ok"] is True and d["violation_count"] == 0, d
-          PYEOF
-
-      - name: Run documentation and version parity gate
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          python -B python/03_guards/doc_parity_lint.py --root . --json > "$RUNNER_TEMP/doc_parity_lint.json"
-          cat "$RUNNER_TEMP/doc_parity_lint.json"
-          python -B - << 'PYEOF'
-          import json, os
-          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "doc_parity_lint.json"), encoding="utf-8"))
-          assert d["ok"] is True and d["violation_count"] == 0, d
-          PYEOF
-
-      - name: Run vesper doctor self-check
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          python -B python/vesper.py doctor --json > "$RUNNER_TEMP/doctor.json"
-          cat "$RUNNER_TEMP/doctor.json"
-          python -B - << 'PYEOF'
-          import json, os
-          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "doctor.json"), encoding="utf-8"))
-          assert d["ok"] is True, d
-          assert d["activation_status"] == "INACTIVE", d
-          PYEOF
-          set +e
-          python -B python/vesper.py doctor --require-active --json > "$RUNNER_TEMP/doctor_req.json"
-          REQ_RC=$?
-          set -e
-          test "$REQ_RC" -eq 2
-          python -B - << 'PYEOF'
-          import json, os
-          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "doctor_req.json"), encoding="utf-8"))
-          assert d["ok"] is False and d["activation_status"] == "INACTIVE", d
-          PYEOF
-
-      - name: Smoke-test vesper policy validate
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          printf '%s\n' '{"protected_paths":["deploy/prod/k8s.yaml"]}' > "$RUNNER_TEMP/bad_policy.json"
-          printf '%s\n' '{"schema_version":"1.0","protected_paths":["deploy/prod/k8s.yaml"]}' > "$RUNNER_TEMP/good_policy.json"
-          set +e
-          python -B python/vesper.py policy validate "$RUNNER_TEMP/bad_policy.json" --json > "$RUNNER_TEMP/bad_policy_out.json"
-          BAD_RC=$?
-          set -e
-          test "$BAD_RC" -eq 2
-          python -B python/vesper.py policy validate "$RUNNER_TEMP/good_policy.json" --json > "$RUNNER_TEMP/good_policy_out.json"
-          python -B - << 'PYEOF'
-          import json, os
-          bad = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "bad_policy_out.json"), encoding="utf-8"))
-          good = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "good_policy_out.json"), encoding="utf-8"))
-          assert bad["ok"] is False and "schema_version" in bad["error"], bad
-          assert bad["minimal_valid_example"]["schema_version"] == "1.0", bad
-          assert good["ok"] is True and good["schema_version"] == "1.0", good
-          PYEOF
-
-      - name: Verify offline zero-dependency wheel install and CLI
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          VENV_DIR="$RUNNER_TEMP/vesper_pkg_venv"
-          python -m venv "$VENV_DIR"
-          "$VENV_DIR/bin/python" -m pip install --no-index --no-cache-dir --no-build-isolation --no-deps --no-compile .
-          REPO_DIR="$PWD"
-          cd "$RUNNER_TEMP"
-          test "$("$VENV_DIR/bin/vesper" --version)" = "vesper 0.0.17"
-          "$VENV_DIR/bin/vesper" doctor --json > "$RUNNER_TEMP/pkg_doctor.json"
-          VESPER_RUST_BIN=disabled VESPER_STATE_DIR="$VENV_DIR/empty-state" \
-            "$VENV_DIR/bin/vesper" gain --json > "$VENV_DIR/gain.json"
-          VESPER_RUST_BIN=disabled VESPER_STATE_DIR="$VENV_DIR/empty-state" \
-            "$VENV_DIR/bin/vesper" card --svg "$VENV_DIR/card.svg" > /dev/null
-          "$VENV_DIR/bin/python" -B - "$VENV_DIR" << 'PYEOF'
-          import json, pathlib, stat, sys, xml.etree.ElementTree as ET
-          root = pathlib.Path(sys.argv[1])
-          gain = json.loads((root / "gain.json").read_text(encoding="utf-8"))
-          assert gain["has_events"] is False and set(gain["savings"].values()) == {0}, gain
-          card = root / "card.svg"
-          svg = card.read_bytes()
-          assert stat.S_IMODE(card.stat().st_mode) == 0o600 and svg.isascii()
-          assert ET.fromstring(svg).tag == "{http://www.w3.org/2000/svg}svg"
-          PYEOF
-          "$VENV_DIR/bin/python" -B - << 'PYEOF'
-          import json, os
-          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_doctor.json"), encoding="utf-8"))
-          assert d["ok"] is True, d
-          assert d["activation_status"] == "INACTIVE", d
-          assert d["version"] == "0.0.17", d
-          scanned = d["checks"]["privacy_lint"]["scanned_files"]
-          assert scanned == 62, f"Unexpected scanned_files={scanned}"
-          print(f"Installed wheel doctor OK (scanned_files={scanned})")
-          PYEOF
-          "$VENV_DIR/bin/vesper" --help > "$RUNNER_TEMP/pkg_help.txt"
-          "$VENV_DIR/bin/python" -B - << 'PYEOF'
-          import os, re
-          txt = open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_help.txt"), encoding="utf-8").read()
-          assert not re.search(r"[\u4e00-\u9fff]", txt), "CJK found in installed vesper --help"
-          PYEOF
-          "$VENV_DIR/bin/vesper" install-hooks --client claude-code --dry-run > "$RUNNER_TEMP/pkg_hooks.json"
-          "$VENV_DIR/bin/python" -B - << 'PYEOF'
-          import json, os
-          h = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_hooks.json"), encoding="utf-8"))
-          cmd = h["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-          assert "-B -S" in cmd and "redline_guard.py" in cmd, cmd
-          print("Installed hook command verified:", cmd)
-          PYEOF
-          "$VENV_DIR/bin/vesper" install-hooks --client generic --dry-run > "$RUNNER_TEMP/pkg_hooks_generic.json"
-          "$VENV_DIR/bin/python" -B - << 'PYEOF'
-          import json, os
-          h = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_hooks_generic.json"), encoding="utf-8"))
-          assert h["protocol"] == "generic" and h["schema_version"] == "1.0", h
-          cmd = h["events"]["PreToolUse"]["command"]
-          assert "-B -S" in cmd and "--protocol generic" in cmd, cmd
-          print("Installed generic hook descriptor verified:", cmd)
-          PYEOF
-          "$VENV_DIR/bin/vesper" install-shims --help > /dev/null
-          "$VENV_DIR/bin/vesper" rules --help > /dev/null
-          "$VENV_DIR/bin/vesper" rules scan "$REPO_DIR/README.md" --json > "$RUNNER_TEMP/pkg_rules_scan.json"
-          "$VENV_DIR/bin/python" -B - << 'PYEOF'
-          import json, os
-          sc = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_rules_scan.json"), encoding="utf-8"))
-          assert sc["ok"] is True and sc["total_prompt_bytes"] > 0 and sc["total_clauses"] >= 1, sc
-          print(f"Installed rules scan OK (clauses={sc['total_clauses']}, bytes={sc['total_prompt_bytes']})")
-          PYEOF
-          "$VENV_DIR/bin/vesper" install-shims rm --dry-run --json > "$RUNNER_TEMP/pkg_shim_rm.json"
-          "$VENV_DIR/bin/python" -B - << 'PYEOF'
-          import json, os
-          s = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_shim_rm.json"), encoding="utf-8"))
-          assert s["ok"] is True and s["dry_run"] is True and s["commands"] == ["rm"], s
-          assert "VesperOS-Managed-Shim" in s["shims"][0]["content"], s
-          print("Installed shim dry-run verified")
-          PYEOF
-          cd "$REPO_DIR"
-          rm -rf "$VENV_DIR"
-
-      - name: Enforce pure-English documentation, workflow, and CLI help gate
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          python -B - << 'PYEOF'
-          import pathlib, re, subprocess, sys
-          cjk_re = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]")
-          allowed_nav = "[\u7b80\u4f53\u4e2d\u6587](README.zh-CN.md)"
-          root = pathlib.Path(".")
-          targets = (
-              sorted(root.rglob("*.md"))
-              + [root / "pyproject.toml"]
-              + sorted((root / ".github" / "workflows").glob("*.yml"))
-          )
-          violations = []
-          for p in targets:
-              if ".git" in p.parts:
-                  continue
-              if p.as_posix() == "README.zh-CN.md":
-                  continue
-              text = p.read_text(encoding="utf-8")
-              if p.as_posix() == "README.md":
-                  text = text.replace(allowed_nav, "", 1)
-              hits = cjk_re.findall(text)
-              if hits:
-                  violations.append((p.as_posix(), len(hits)))
-          import argparse
-          sys.path.insert(0, str((root / "python").resolve()))
-          import vesper
-
-          def command_paths(parser, prefix=()):
-              yield prefix
-              for action in parser._actions:
-                  if isinstance(action, argparse._SubParsersAction):
-                      for name, child in action.choices.items():
-                          yield from command_paths(child, prefix + (name,))
-
-          for sub in command_paths(vesper.build_parser()):
-              proc = subprocess.run(
-                  [sys.executable, "-B", "python/vesper.py", *sub, "--help"],
-                  capture_output=True, text=True, check=True,
-              )
-              hits = cjk_re.findall(proc.stdout + proc.stderr)
-              if hits:
-                  label = " ".join(sub)
-                  violations.append((f"python/vesper.py {label} --help", len(hits)))
-          assert not violations, f"Non-English CJK violations: {violations}"
-          print("English-only gate passed (0 CJK violations)")
-          PYEOF
-
-      - name: Verify Linux systemd emit-timer units
-        if: runner.os == 'Linux'
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          UNIT_DIR="$RUNNER_TEMP/vesper-systemd"
-          STATE_DIR="$RUNNER_TEMP/vesper-state"
-          python -B python/vesper.py emit-timer --target systemd --state-dir "$STATE_DIR" --output "$UNIT_DIR" --json
-          python -B - << 'PYEOF'
-          import os, pathlib
-          unit_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "vesper-systemd"
-          svc = (unit_dir / "vesper-event-tick.service").read_text(encoding="utf-8")
-          tmr = (unit_dir / "vesper-event-tick.timer").read_text(encoding="utf-8")
-          assert "[Unit]" in svc and "[Service]" in svc and "ExecStart=" in svc, svc
-          assert "[Unit]" in tmr and "[Timer]" in tmr and "[Install]" in tmr, tmr
-          print("systemd unit structure verified")
-          PYEOF
-          if command -v systemd-analyze >/dev/null 2>&1; then
-            systemd-analyze verify "$UNIT_DIR/vesper-event-tick.service" "$UNIT_DIR/vesper-event-tick.timer" || true
-          fi
-
-      - name: Verify Linux container memory & bwrap live probe reporting
-        if: runner.os == 'Linux'
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          python -B - << 'PYEOF'
-          import json, os
-          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "doctor.json"), encoding="utf-8"))
-          assert d["ok"] is True, d
-          rt = d["checks"]["runtime_environment"]
-          assert rt["default_sandbox_runner"] == "BubblewrapSandboxRunner", rt
-          assert isinstance(rt["bwrap_available"], bool), rt
-          assert isinstance(rt["bwrap_live_probe"], bool), rt
-          assert isinstance(rt["recommended_max_workers"], int) and rt["recommended_max_workers"] >= 1, rt
-          print(
-              f"Linux probe OK: runner={rt['default_sandbox_runner']} "
-              f"bwrap_available={rt['bwrap_available']} bwrap_live_probe={rt['bwrap_live_probe']} "
-              f"cgroup_mem={rt['cgroup_memory_limit_bytes']} host_mem={rt['host_memory_bytes']} "
-              f"recommended_max_workers={rt['recommended_max_workers']}"
-          )
-          PYEOF
-
-  single-binary-lifecycle:
-    name: ubuntu-24.04 / Rust Single-Binary Lifecycle
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
+      - name: Set up Python 3.12 (dev/CI verification driver only)
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -304,10 +36,37 @@ jobs:
       - name: Set up Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build single-binary vesper and verify tarball + checksum + install/upgrade/disable/uninstall lifecycle
+      - name: Run Day-0 zero-privacy and documentation parity gates
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
+          python -B scripts/privacy_lint.py --root . --json > "$RUNNER_TEMP/privacy_lint.json"
+          python -B scripts/doc_parity_lint.py --root . --json > "$RUNNER_TEMP/doc_parity_lint.json"
+          python -B - << 'PYEOF'
+          import json, os
+          for name in ("privacy_lint.json", "doc_parity_lint.json"):
+              d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], name), encoding="utf-8"))
+              assert d["ok"] is True and d["violation_count"] == 0, (name, d)
+          PYEOF
+
+      - name: Build single Rust binary and run Cargo unit tests
+        run: |
+          CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo test --locked
           CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo build --release --locked --bin vesper
-          VESPER_PREBUILT_RUST_BIN="$RUNNER_TEMP/cargo-target/release/vesper" \
-            python -B -m unittest -v tests.test_single_binary_lifecycle
+          test "$("$RUNNER_TEMP/cargo-target/release/vesper" --version)" = "vesper 0.0.17"
+
+      - name: Run strict 189-vector conformance oracle, parallel black-box suite, and tarball install smoke
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python -B scripts/fast_verify.py \
+            --tier 2 \
+            --rust-bin "$RUNNER_TEMP/cargo-target/release/vesper" \
+            --json > "$RUNNER_TEMP/fast_verify.json"
+          python -B - << 'PYEOF'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "fast_verify.json"), encoding="utf-8"))
+          assert d["ok"] is True, d
+          assert d["version"] == "0.0.17", d
+          print(f"fast_verify Tier 2 OK in {d['total_elapsed_s']}s (workers={d['workers']})")
+          PYEOF

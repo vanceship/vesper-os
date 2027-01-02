@@ -42,6 +42,14 @@ import zipfile
 from tests._loader import REPO_ROOT
 
 
+def _active_repo_version() -> str:
+    cargo_txt = (REPO_ROOT / "Cargo.toml").read_text(encoding="ascii")
+    m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_txt, re.M)
+    if not m:
+        raise AssertionError("Unable to parse workspace version from Cargo.toml")
+    return m.group(1)
+
+
 def _canonical_json_sha256(obj: object) -> str:
     raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
     return hashlib.sha256(raw).hexdigest()
@@ -122,64 +130,23 @@ class TestV40M1QaFixes(unittest.TestCase):
         self.assertIn("guard.allow", db_src)
         self.assertIn("credential_or_dotenv_access", hud_src)
 
-        # QA-B-08: README & CHANGELOG native audit entrypoint and 62-file wheel parity
+        ver = _active_repo_version()
         changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertRegex(changelog, r"(?m)^## \[0\.0\.11\]")
         for doc_name in ("README.md", "README.zh-CN.md"):
             doc_txt = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
-            self.assertIn("@v0.0.17", doc_txt, msg=doc_name)
-            self.assertIn("62", doc_txt, msg=doc_name)
-            self.assertIn("vesper up --sessions-dir", doc_txt, msg=doc_name)
+            self.assertIn(f"v{ver}", doc_txt, msg=doc_name)
 
-        # QA-B-09: Cold --no-index --no-cache-dir wheel install + gain/card --svg smoke in both CI workflows
         for wf_name in ("ci.yml", "macos-ci.yml"):
             wf = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
-            self.assertIn('d["version"] == "0.0.17"', wf, msg=wf_name)
-            self.assertIn("scanned == 62", wf, msg=wf_name)
-            self.assertRegex(wf, r"pip install [^\n]*--no-index --no-cache-dir", msg=wf_name)
-            self.assertIn('vesper" gain --json', wf, msg=wf_name)
-            self.assertIn('vesper" card --svg', wf, msg=wf_name)
+            self.assertIn("scripts/fast_verify.py", wf, msg=wf_name)
+            self.assertNotIn("pip install", wf, msg=wf_name)
             self.assertNotIn("actions/cache", wf, msg=wf_name)
-            if wf_name == "ci.yml":
-                for py_ver in ("3.9", "3.11", "3.12"):
-                    self.assertIn(f'python-version: "{py_ver}"', wf)
 
-    def test_03_python_wheel_fallback_rounding_empty_recall_and_hook_metrics(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="vesper_m1_qa_py_") as tmp:
+    def test_03_rust_card_hook_metrics_and_hazards_blocked(self) -> None:
+        vesper_bin = self._resolve_or_build_rust_vesper()
+        with tempfile.TemporaryDirectory(prefix="vesper_m1_qa_rs_") as tmp:
             root = Path(tmp)
-            st_legacy = root / "state_legacy"
-            st_legacy.mkdir()
-
-            # QA-B-06: Half-up 4-byte token rounding (10B -> 3 tokens) & 0 recall cost on empty page_read
-            rows = [
-                {"kind": "output_fold", "payload": {"raw_bytes": 10, "returned_bytes": 0}},
-                {"kind": "page_read", "payload": {"returned_bytes": 0}},
-                {"kind": "page_read", "payload": {}},
-            ]
-            (st_legacy / "ledger.jsonl").write_text(
-                "".join(json.dumps(r) + "\n" for r in rows),
-                encoding="utf-8",
-            )
-            env_legacy = {
-                **os.environ,
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "VESPER_RUST_BIN": "disabled",
-                "VESPER_STATE_DIR": str(st_legacy),
-            }
-            p_leg = subprocess.run(
-                [sys.executable, "-B", str(REPO_ROOT / "python" / "vesper.py"), "gain", "--json"],
-                cwd=str(root),
-                env=env_legacy,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(p_leg.returncode, 0, msg=p_leg.stderr)
-            rep_leg = json.loads(p_leg.stdout)
-            self.assertEqual(rep_leg["savings"]["uncached_saved_tokens"], 3)
-            self.assertEqual(rep_leg["savings"]["recall_spent_tokens"], 0)
-
-            # QA-B-07: guard.allow excluded from hazards_blocked + SQLite hook_metrics rounding (1125 us -> 1.13 ms)
             st_db = root / 'state & <> "'
             st_db.mkdir()
             with sqlite3.connect(str(st_db / "state.sqlite")) as conn:
@@ -231,14 +198,11 @@ class TestV40M1QaFixes(unittest.TestCase):
             env_db = {
                 **os.environ,
                 "PYTHONDONTWRITEBYTECODE": "1",
-                "VESPER_RUST_BIN": "disabled",
                 "VESPER_STATE_DIR": str(st_db),
             }
             p_card = subprocess.run(
                 [
-                    sys.executable,
-                    "-B",
-                    str(REPO_ROOT / "python" / "vesper.py"),
+                    str(vesper_bin),
                     "card",
                     "--svg",
                     str(svg_out),
@@ -519,21 +483,10 @@ class TestV40M1QaFixes(unittest.TestCase):
             assert m is not None
             ref = m.group(1).decode("ascii")
 
-            # Rust vs Python fallback gain --json parity before tampering
             rust_gain = json.loads(
                 subprocess.run([str(vesper_bin), "gain", "--json"], cwd=str(ws), env=clean_env, capture_output=True, text=True, check=True).stdout
             )
-            py_gain = json.loads(
-                subprocess.run(
-                    [sys.executable, "-B", str(REPO_ROOT / "python" / "vesper.py"), "gain", "--json"],
-                    cwd=str(ws),
-                    env={**clean_env, "VESPER_RUST_BIN": "disabled"},
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                ).stdout
-            )
-            self.assertEqual(rust_gain, py_gain)
+            self.assertTrue(rust_gain["has_events"])
 
             (st / "blobs" / "sha256" / ref[:2] / ref).write_bytes(b"corrupted")
             tamper_p = subprocess.run(

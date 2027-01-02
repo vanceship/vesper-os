@@ -1,12 +1,9 @@
-"""Permanent pure-ASCII regression suite for VesperOS v0.0.11 (M1):
-- 100% strict Rust G1-G8 zero-mangling hook parity (68/68 vectors, <= 2.5 ms release cold-start median);
-- Lossless SHA-256 CAS + Dual-FTS5 (`porter` + `trigram` RRF k=60, <= 2.0 ms) return pager & 3-strike
-  exit-125 retry circuit breaker (30/30 vectors via `run_oracle.py --rust-pager`, 181/181 overall);
+"""Permanent pure-ASCII regression suite for VesperOS Pure-Rust Customs, `vesper up`, and `vesper card`/`gain`:
+- 100% strict Rust G1-G8 zero-mangling hook parity (`68/68` vectors, `<= 2.5 ms` release cold-start median);
+- Lossless SHA-256 CAS + Dual-FTS5 (`porter` + `trigram` RRF k=60, `<= 2.0 ms`) return pager & 3-strike
+  `exit 125` retry circuit breaker (`30/30` vectors, `189/189` total strict vectors);
 - `< 5s` 7-day transcript waste & secret-redacted Top-3 near-miss `vesper up` + 3-shot `0700` sandbox drills;
-- Cache-honest `vesper card` / `vesper gain` ASCII & `0600` dark industrial SVG (plus Python wheel fallback).
-
-Runs unconditionally on cache-free Ubuntu Python 3.9/3.11/3.12 CI runners, and executes full live
-compiled Rust binary verification whenever `target/release/vesper` or an offline Cargo cache exists.
+- Cache-honest `vesper card` / `vesper gain` ASCII & `0600` dark industrial SVG.
 """
 
 from __future__ import annotations
@@ -26,9 +23,7 @@ import tempfile
 import time
 import unittest
 
-from tests._loader import REPO_ROOT, load_vesper_module
-
-VESPER_PY = REPO_ROOT / "python" / "vesper.py"
+from tests._loader import REPO_ROOT
 
 BANNED_NETWORK_CRATES = frozenset(
     {
@@ -47,7 +42,48 @@ BANNED_NETWORK_CRATES = frozenset(
 )
 
 
-class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
+def _active_repo_version() -> str:
+    cargo_txt = (REPO_ROOT / "Cargo.toml").read_text(encoding="ascii")
+    m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_txt, re.M)
+    if not m:
+        raise AssertionError("Unable to parse workspace version from Cargo.toml")
+    return m.group(1)
+
+
+class TestPureRustCustomsUpAndCard(unittest.TestCase):
+    def _resolve_or_build_rust_vesper(self) -> Path:
+        env_bin = os.environ.get("VESPER_PREBUILT_RUST_BIN", "").strip()
+        if env_bin:
+            env_path = Path(env_bin).expanduser()
+            if env_path.is_file() and os.access(str(env_path), os.X_OK):
+                return env_path.resolve()
+        prebuilt = REPO_ROOT / "target" / "release" / "vesper"
+        if prebuilt.is_file():
+            return prebuilt
+        cargo_bin = Path.home() / ".cargo" / "bin" / "cargo"
+        if not cargo_bin.is_file():
+            found = shutil.which("cargo")
+            if not found:
+                raise unittest.SkipTest("Cargo binary not installed on this runner")
+            cargo_bin = Path(found)
+        cache_dir = Path.home() / ".cargo" / "registry" / "cache"
+        if not cache_dir.is_dir() or not any(cache_dir.rglob("*.crate")):
+            raise unittest.SkipTest("Offline Cargo crate cache not populated on this runner")
+
+        tmp_target = tempfile.TemporaryDirectory(prefix="vesper_m1_rust_target_")
+        self.addCleanup(tmp_target.cleanup)
+        tpath = Path(tmp_target.name)
+        bproc = subprocess.run(
+            [str(cargo_bin), "build", "--release", "--offline"],
+            cwd=str(REPO_ROOT),
+            env={**os.environ, "CARGO_TARGET_DIR": str(tpath)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(bproc.returncode, 0, msg=bproc.stderr)
+        return tpath / "release" / "vesper"
+
     def test_00_pure_ascii_across_self_crates_and_conformance(self) -> None:
         targets = [
             Path(__file__),
@@ -61,10 +97,8 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
             raw = path.read_bytes()
             self.assertEqual([b for b in raw if b >= 128], [], msg=f"Non-ASCII byte in {path}")
 
-    def test_01_frozen_07_context_loc_zero_net_crates_and_0_0_11_parity(self) -> None:
-        ctx_loc = sum(len(p.read_bytes().splitlines()) for p in sorted((REPO_ROOT / "python" / "07_context").glob("*.py")))
-        self.assertEqual(ctx_loc, 1476, msg="07_context/*.py must stay frozen at exact 1476 LOC")
-
+    def test_01_zero_net_crates_and_cargo_lock_version_parity(self) -> None:
+        ver = _active_repo_version()
         lock_txt = (REPO_ROOT / "Cargo.lock").read_text(encoding="ascii")
         locked_names = set(re.findall(r'^name = "([^"]+)"$', lock_txt, re.M))
         self.assertEqual(locked_names.intersection(BANNED_NETWORK_CRATES), set())
@@ -72,16 +106,14 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
         for pkg in ("vesper-core", "vesper-guard", "vesper-ctx", "vesper-hud", "vesper"):
             self.assertRegex(
                 lock_txt,
-                rf'name = "{re.escape(pkg)}"\nversion = "0\.0\.17"',
+                rf'name = "{re.escape(pkg)}"\nversion = "{re.escape(ver)}"',
                 msg=f"Cargo.lock version mismatch for {pkg}",
             )
 
-        for wf_rel in (".github/workflows/ci.yml", ".github/workflows/macos-ci.yml"):
-            wf_txt = (REPO_ROOT / wf_rel).read_text(encoding="utf-8")
-            self.assertIn('d["version"] == "0.0.17"', wf_txt)
-
-    def test_02_python_cli_card_gain_svg_and_search_fallback_for_wheel_installs(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="vesper_m1_py_card_") as tmp:
+    def test_02_rust_cli_card_gain_svg_and_fts5_search(self) -> None:
+        vesper_bin = self._resolve_or_build_rust_vesper()
+        ver = _active_repo_version()
+        with tempfile.TemporaryDirectory(prefix="vesper_rs_card_") as tmp:
             root = Path(tmp)
             sdir = root / "state"
             sdir.mkdir(mode=0o700)
@@ -89,12 +121,10 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
                 **os.environ,
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "VESPER_STATE_DIR": str(sdir),
-                "VESPER_RUST_BIN": "disabled",
             }
 
-            # 1. Empty 0-event ledger reports honest 0 baseline (zero fabricated demo numbers!)
             c0 = subprocess.run(
-                [sys.executable, "-B", str(VESPER_PY), "card", "--json"],
+                [str(vesper_bin), "card", "--json"],
                 cwd=str(root),
                 env=env,
                 capture_output=True,
@@ -103,12 +133,11 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
             )
             self.assertEqual(c0.returncode, 0, msg=c0.stderr)
             d0 = json.loads(c0.stdout)
-            self.assertEqual(d0["version"], "0.0.17")
+            self.assertEqual(d0["version"], ver)
             self.assertFalse(d0["has_events"])
             self.assertEqual(d0["savings"]["net_honest_tokens"], 0)
             self.assertIsNotNone(d0["empty_ledger_hint"])
 
-            # 2. Seed SQLite WAL + CAS blob + FTS5 tables and verify `gain --svg` + `search`
             payload = b"ok line 1\nERROR: shard_777 migration timeout\nok line 3\n"
             digest = hashlib.sha256(payload).hexdigest()
             blob_p = sdir / "blobs" / "sha256" / digest[:2] / digest
@@ -157,7 +186,7 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
 
             svg_out = root / "tactical_card.svg"
             g_proc = subprocess.run(
-                [sys.executable, "-B", str(VESPER_PY), "gain", "--svg", str(svg_out), "--json"],
+                [str(vesper_bin), "gain", "--svg", str(svg_out), "--json"],
                 cwd=str(root),
                 env=env,
                 capture_output=True,
@@ -181,7 +210,7 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
                 self.assertNotIn(banned_svg, svg_txt)
 
             s_proc = subprocess.run(
-                [sys.executable, "-B", str(VESPER_PY), "search", "migrating shard_777", "--json"],
+                [str(vesper_bin), "search", "migrating shard_777", "--json"],
                 cwd=str(root),
                 env=env,
                 capture_output=True,
@@ -193,48 +222,14 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
             self.assertEqual(s_doc["count"], 1)
             self.assertEqual(s_doc["hits"][0]["ref_id"], digest)
 
-    def _resolve_or_build_rust_vesper(self) -> Path:
-        env_bin = os.environ.get("VESPER_PREBUILT_RUST_BIN", "").strip()
-        if env_bin:
-            env_path = Path(env_bin).expanduser()
-            if env_path.is_file() and os.access(str(env_path), os.X_OK):
-                return env_path.resolve()
-        prebuilt = REPO_ROOT / "target" / "release" / "vesper"
-        if prebuilt.is_file():
-            return prebuilt
-        cargo_bin = Path.home() / ".cargo" / "bin" / "cargo"
-        if not cargo_bin.is_file():
-            found = shutil.which("cargo")
-            if not found:
-                raise unittest.SkipTest("Cargo binary not installed on this runner")
-            cargo_bin = Path(found)
-        cache_dir = Path.home() / ".cargo" / "registry" / "cache"
-        if not cache_dir.is_dir() or not any(cache_dir.rglob("*.crate")):
-            raise unittest.SkipTest("Offline Cargo crate cache not populated on this runner")
-
-        tmp_target = tempfile.TemporaryDirectory(prefix="vesper_m1_rust_target_")
-        self.addCleanup(tmp_target.cleanup)
-        tpath = Path(tmp_target.name)
-        bproc = subprocess.run(
-            [str(cargo_bin), "build", "--release", "--offline"],
-            cwd=str(REPO_ROOT),
-            env={**os.environ, "CARGO_TARGET_DIR": str(tpath)},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(bproc.returncode, 0, msg=bproc.stderr)
-        return tpath / "release" / "vesper"
-
-    def test_03_live_rust_153_oracle_parity_speed_pager_up_and_card(self) -> None:
+    def test_03_live_rust_189_oracle_parity_speed_pager_up_and_card(self) -> None:
         vesper_bin = self._resolve_or_build_rust_vesper()
+        ver = _active_repo_version()
 
-        # 1. Version 0.0.17 parity
         vp = subprocess.run([str(vesper_bin), "--version"], capture_output=True, text=True, check=False)
         self.assertEqual(vp.returncode, 0)
-        self.assertEqual(vp.stdout.strip(), "vesper 0.0.17")
+        self.assertEqual(vp.stdout.strip(), f"vesper {ver}")
 
-        # 2. Full 181/181 conformance oracle with --strict-rust-decisions --rust-pager
         op = subprocess.run(
             [
                 sys.executable,
@@ -255,16 +250,13 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
         self.assertEqual(op.returncode, 0, msg=op.stdout + op.stderr)
         orep = json.loads(op.stdout)
         self.assertTrue(orep["ok"], msg=orep["failures"])
-        self.assertEqual(orep["total_vectors"], 181)
-        self.assertEqual(orep["total_passed"], 181)
+        self.assertEqual(orep["total_vectors"], 189)
+        self.assertEqual(orep["total_passed"], 189)
         self.assertEqual(orep["suites"]["hook_guard_vectors.json"]["passed"], 68)
         self.assertEqual(orep["suites"]["pager_exec_vectors.json"]["passed"], 30)
         self.assertEqual(orep["suites"]["vtx_vectors.json"]["passed"], 12)
-        self.assertEqual(orep["suites"]["lifecycle_vectors.json"]["passed"], 8)
+        self.assertEqual(orep["suites"]["lifecycle_vectors.json"]["passed"], 16)
 
-        # 3. 30-run `vesper hook claude` cold-start median <= 2.5 ms + zero command mangling
-        # Run from a fresh `-B -S` Python subprocess so we measure `vesper hook claude` cold start
-        # rather than the full `unittest discover` runner's 200 MB parent `fork()` page-table copy.
         probe_script = (
             "import json, statistics, subprocess, sys, time\n"
             "vbin = sys.argv[1]\n"
@@ -293,7 +285,6 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
         round_medians = json.loads(probe_proc.stdout)["medians"]
         self.assertLessEqual(min(round_medians), 2.5, msg=f"3x30 medians={round_medians}")
 
-        # 4. End-to-end Rust `exec` (already_sliced + exit 0/!=0 CAS + recall deduction) + `search` <= 2.0 ms + `card --svg`
         with tempfile.TemporaryDirectory(prefix="vesper_m1_e2e_") as tmp:
             root = Path(tmp)
             ws = root / "ws"
@@ -312,7 +303,6 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
                 "XDG_STATE_HOME": str(root / "clean_xdg"),
             }
 
-            # User head/tail command must NOT fold or steal credit (`0` pages created)
             sliced = subprocess.run(
                 [str(vesper_bin), "exec", "--", "/bin/sh", "-c", "yes row | head -n 90"],
                 cwd=str(ws),
@@ -327,7 +317,6 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
             )
             self.assertEqual(card_pre["savings"]["gross_raw_saved_tokens"], 0)
 
-            # Real oversized command folds, indexes Dual-FTS5, and deducts recall tokens on `vesper page`
             gen_py = (
                 "import sys\n"
                 "for i in range(1, 141):\n"
@@ -376,7 +365,6 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
                 card_before_page["savings"]["net_honest_tokens"],
             )
 
-            # Dual-FTS5 (`porter` + `trigram`) RRF search <= 2.0 ms query median
             q_samples = []
             for _ in range(15):
                 sp = subprocess.run(
@@ -392,7 +380,6 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
                 q_samples.append(float(sdoc["query_elapsed_ms"]))
             self.assertLessEqual(statistics.median(q_samples), 2.0)
 
-            # Export `0600` dark industrial SVG via `vesper gain --svg`
             svg_path = root / "rust_gain.svg"
             gp = subprocess.run(
                 [str(vesper_bin), "gain", "--svg", str(svg_path)],
@@ -406,7 +393,6 @@ class TestV40M1RustCustomsUpAndCard(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(svg_path.stat().st_mode), 0o600)
             self.assertIn("#0B0F14", svg_path.read_text(encoding="ascii"))
 
-            # `vesper up --sessions-dir <sess> --days 7 --json` (< 5s, secret redaction, 3 live drills PASS)
             secret_tok = "sk-" + "live-" + "SUPERSECRET99887766554433221100"
             big_blob = "NOISE_OUTPUT_" * 420
             (sess / "s1.jsonl").write_text(

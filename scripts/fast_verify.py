@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""VesperOS Multi-Core Tiered Verification Runner (`python/03_guards/fast_verify.py`).
+"""VesperOS Multi-Core Pure-Rust Tiered Verification Runner (`scripts/fast_verify.py`).
 
 100% Python 3.9+ stdlib, pure ASCII (`byte < 128`), zero external dependencies,
 and zero network stdlib imports.
 
 Tiers:
   --tier 0 : Sub-5s Docs & Static Gate (`doc_parity_lint`, `privacy_lint`,
-             pure-English doc/workflow/CLI `--help` check, `test_doc_parity_gate`).
-  --tier 1 : Multi-Core Dev & QA Gate (Tier 0 + optional one-shot offline Cargo
-             test/release pre-build + isolated-TMPDIR multi-core Python test pool +
-             uncontended serial timing tail + `conformance/run_oracle.py`, with
-             guaranteed `cargo clean` before exit).
-  --tier 2 : Pre-Release Dual-Python + Cold Wheel Gate (Tier 1 on primary Python +
-             multi-core pool & serial tail on secondary Python 3.9 when present +
-             isolated `--no-index --no-cache-dir` wheel install, `vesper doctor`
-             `scanned_files == 62`, `vesper gain --json`, and `0600` `card --svg`).
+             pure-English doc/workflow/source/CLI `--help` check, `test_doc_parity_gate`).
+  --tier 1 : Multi-Core Pure-Rust Dev & QA Gate (Tier 0 + offline Cargo unit tests &
+             release binary build + isolated-TMPDIR multi-core black-box test pool +
+             uncontended serial timing tail + strict `conformance/run_oracle.py`, with
+             guaranteed `cargo clean` before exit when `target/` was absent).
+  --tier 2 : Pre-Release Clean-HOME Tarball Lifecycle Gate (Tier 1 + deterministic
+             release tarball packaging via `scripts/package_release.py` + air-gapped
+             `scripts/install.sh` SHA-256 verified install, `vesper doctor --json`
+             `topology == "single-binary"`, `vesper rules --json`, `vesper gain --json`,
+             `0600` pure-ASCII `vesper card --svg`, and `vesper uninstall --purge-data`).
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import stat
@@ -35,24 +37,17 @@ import sys
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-import venv
 import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
 
 # Timing-sensitive or whole-tree residue suites run sequentially with zero concurrent CPU load.
 SERIAL_TAIL_ORDER: Tuple[str, ...] = (
-    "test_poteto_evolve_and_model_council.py",
-    "test_redline_guard_perf.py",
-    "test_redline_guard.py",
-    "test_prompt_budget_closure_and_state.py",
-    "test_fast_scan_cache.py",
     "test_rust_customs_up_and_card.py",
     "test_rule_receipt.py",
-    "test_nightwatch_racer.py",
+    "test_cli_contract_and_30k_demo.py",
     "test_vtx_transactions.py",
     "test_single_binary_lifecycle.py",
-    "test_e2e_vesper.py",
 )
 SERIAL_TAIL_SET: frozenset[str] = frozenset(SERIAL_TAIL_ORDER)
 
@@ -89,7 +84,17 @@ def _load_script_module(alias: str, path: Path) -> Any:
     return mod
 
 
-def _check_pure_english_gate(root: Path) -> StepResult:
+def _detect_host_target() -> Optional[str]:
+    sys_name = platform.system()
+    mach = platform.machine().lower()
+    if sys_name == "Darwin" and mach in ("arm64", "aarch64"):
+        return "aarch64-apple-darwin"
+    if sys_name == "Linux" and mach in ("x86_64", "amd64"):
+        return "x86_64-unknown-linux-gnu"
+    return None
+
+
+def _check_pure_english_gate(root: Path, rust_bin: Optional[Path] = None) -> StepResult:
     t0 = time.perf_counter()
     violations: List[Tuple[str, int]] = []
 
@@ -103,20 +108,23 @@ def _check_pure_english_gate(root: Path) -> StepResult:
             and not d.startswith(".vesper_")
         )
         for fname in sorted(filenames):
-            if fname.endswith(".md") and not fname.startswith("._"):
+            if fname.startswith("._"):
+                continue
+            if fname.endswith((".md", ".rs", ".py", ".sh")) or fname in {"Cargo.toml", "deny.toml"}:
                 targets.append(Path(dirpath) / fname)
 
-    pyproj = root / "pyproject.toml"
-    if pyproj.is_file():
-        targets.append(pyproj)
     wf_dir = root / ".github" / "workflows"
     if wf_dir.is_dir():
         targets.extend(sorted(wf_dir.glob("*.yml")))
 
+    seen_rels: set[str] = set()
     for fpath in targets:
         if fpath.is_symlink() or not fpath.is_file():
             continue
         rel = fpath.resolve().relative_to(root.resolve()).as_posix()
+        if rel in seen_rels:
+            continue
+        seen_rels.add(rel)
         if rel == "README.zh-CN.md":
             continue
         txt = fpath.read_text(encoding="utf-8", errors="replace")
@@ -126,29 +134,35 @@ def _check_pure_english_gate(root: Path) -> StepResult:
         if hits:
             violations.append((rel, len(hits)))
 
-    handlers_py = root / "python" / "02_kernel" / "_cli_handlers.py"
-    checked_parsers = 0
-    if handlers_py.is_file():
-        try:
-            cli_mod = _load_script_module("vesper_fast_verify_cli_help", handlers_py)
-            root_parser = cli_mod.build_parser()
-
-            def _walk_parsers(parser: argparse.ArgumentParser, prefix: Tuple[str, ...] = ()) -> None:
-                nonlocal checked_parsers
-                checked_parsers += 1
-                help_txt = parser.format_help()
-                h_hits = _CJK_RE.findall(help_txt)
-                if h_hits:
-                    label = " ".join(prefix) if prefix else "vesper"
-                    violations.append((f"cli_help:{label}", len(h_hits)))
-                for action in getattr(parser, "_actions", ()):
-                    if isinstance(action, argparse._SubParsersAction):
-                        for name, child in sorted(action.choices.items()):
-                            _walk_parsers(child, prefix + (name,))
-
-            _walk_parsers(root_parser)
-        except Exception as exc:
-            violations.append((f"cli_parser_load_error:{exc}", 1))
+    checked_cli_screens = 0
+    cand_bin = rust_bin
+    if cand_bin is None:
+        local_bin = root / "target" / "release" / "vesper"
+        if local_bin.is_file() and os.access(str(local_bin), os.X_OK):
+            cand_bin = local_bin
+    if cand_bin is not None and cand_bin.is_file() and os.access(str(cand_bin), os.X_OK):
+        help_argvs: Tuple[Tuple[str, ...], ...] = (
+            ("--help",),
+            ("--help-all",),
+            ("activate", "--help"),
+            ("deactivate", "--help"),
+            ("uninstall", "--help"),
+            ("doctor", "--help"),
+            ("tx", "--help"),
+            ("rules", "--help"),
+        )
+        for argv in help_argvs:
+            checked_cli_screens += 1
+            proc = subprocess.run(
+                [str(cand_bin), *argv],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            h_hits = _CJK_RE.findall((proc.stdout or "") + "\n" + (proc.stderr or ""))
+            if h_hits:
+                violations.append((f"cli_help:{' '.join(argv)}", len(h_hits)))
 
     elapsed = time.perf_counter() - t0
     return StepResult(
@@ -156,8 +170,8 @@ def _check_pure_english_gate(root: Path) -> StepResult:
         ok=len(violations) == 0,
         elapsed_s=elapsed,
         details={
-            "checked_files": len(targets),
-            "checked_cli_parsers": checked_parsers,
+            "checked_files": len(seen_rels),
+            "checked_cli_screens": checked_cli_screens,
             "violations": [{"target": t, "cjk_count": c} for t, c in violations],
         },
     )
@@ -243,43 +257,29 @@ def _partition_test_modules(modules: Sequence[str]) -> Tuple[List[str], List[str
 
 
 def _discover_test_modules(root: Path) -> Tuple[List[str], List[str]]:
-    """Partition `tests/test_*.py` and `contrib/labs/tests/test_*.py` into parallel + serial tail."""
+    """Partition `tests/test_*.py` into parallel pool + serial timing tail."""
     discovered: List[str] = []
-    for sub_dir in ("tests", "contrib/labs/tests"):
-        dpath = root / sub_dir
-        if not dpath.is_dir():
-            continue
+    dpath = root / "tests"
+    if dpath.is_dir():
         for p in sorted(dpath.glob("test_*.py")):
             if p.is_file() and not p.is_symlink():
                 discovered.append(p.relative_to(root).as_posix())
-
     return _partition_test_modules(discovered)
 
 
 _CORE_SPINE_EXACT: frozenset[str] = frozenset(
     {
-        "python/vesper.py",
-        "python/_vesper_build.py",
-        "vesper.py",
-        "pyproject.toml",
-        "_vesper_build.py",
+        "Cargo.toml",
+        "Cargo.lock",
+        "deny.toml",
+        "scripts/install.sh",
+        "scripts/package_release.py",
         "tests/_loader.py",
     }
 )
 _CORE_SPINE_PREFIXES: Tuple[str, ...] = (
-    "python/01_contracts/",
-    "01_contracts/",
     "crates/vesper-core/",
     ".github/workflows/",
-)
-_COHESIVE_DOMAIN_DIRS: frozenset[str] = frozenset(
-    {
-        "00_constitution",
-        "04_cockpit",
-        "06_playbooks",
-        "07_context",
-        "08_evolve",
-    }
 )
 _GENERIC_STEMS: frozenset[str] = frozenset({"__init__", "README", "lib", "main", "mod"})
 
@@ -496,12 +496,8 @@ def resolve_incremental_plan(
         }
 
     # 3. Targeted Module Selection
-    labs_changed = any(p.startswith("contrib/labs/") for p in norm_changed)
-    candidate_tests = [
-        m for m in all_modules if m.startswith("tests/") or (labs_changed and m.startswith("contrib/labs/tests/"))
-    ]
     test_contents: Dict[str, str] = {}
-    for mod_rel in candidate_tests:
+    for mod_rel in all_modules:
         mod_path = root / mod_rel
         if mod_path.is_file():
             test_contents[mod_rel] = mod_path.read_text(encoding="utf-8", errors="replace")
@@ -524,75 +520,43 @@ def resolve_incremental_plan(
                     selected_set.add(mod_rel)
             continue
 
-        if rel == "contrib/labs/tests/_loader.py":
-            for mod_rel in all_modules:
-                if mod_rel.startswith("contrib/labs/tests/"):
-                    selected_set.add(mod_rel)
-            continue
-
         if _is_rust_path(rel):
-            rust_re = re.compile(r"\bcrates/|\bCargo\.toml\b|target/release/vesper|\bvesper-(?:core|guard|pager|cli)\b")
+            rust_re = re.compile(
+                r"\bcrates/|\bCargo\.toml\b|target/release/vesper|\bvesper-(?:core|guard|ctx|hud)\b|_SHARED_RUST_BIN"
+            )
             rust_matches = {mod_rel for mod_rel, content in test_contents.items() if rust_re.search(content)}
             selected_set.update(rust_matches)
             unmatched_code |= not rust_matches
             continue
 
-        inner_rel = rel[7:] if rel.startswith("python/") else rel
-        parts = Path(inner_rel).parts
-        top_dir = parts[0] if len(parts) > 1 else ""
-        stem = Path(inner_rel).stem
-
+        stem = Path(rel).stem
         search_stems: List[str] = []
         if stem and stem not in _GENERIC_STEMS and len(stem) >= 3:
             search_stems.append(stem)
-        if top_dir == "03_guards" and stem.startswith("_redline_"):
-            search_stems.append("redline_guard")
-        elif top_dir == "05_engines" and stem == "_rule_lexicon":
-            search_stems.append("rule_crystallizer")
-
         stem_patterns = [re.compile(rf"\b{re.escape(s)}\b") for s in search_stems]
+
         matched_for_file: set[str] = set()
         for mod_rel, content in test_contents.items():
-            if rel in content or inner_rel in content or any(pat.search(content) for pat in stem_patterns):
+            if rel in content or any(pat.search(content) for pat in stem_patterns):
                 matched_for_file.add(mod_rel)
-
-        if top_dir in _COHESIVE_DOMAIN_DIRS:
-            folder_re = re.compile(rf"\b{re.escape(top_dir)}\b")
-            for mod_rel, content in test_contents.items():
-                if folder_re.search(content):
-                    matched_for_file.add(mod_rel)
-        elif not matched_for_file and top_dir:
-            folder_path_re = re.compile(rf"(?:['\"/]|^){re.escape(top_dir)}/")
-            for mod_rel, content in test_contents.items():
-                if folder_path_re.search(content):
-                    matched_for_file.add(mod_rel)
 
         selected_set.update(matched_for_file)
         unmatched_code |= not matched_for_file
 
     scope_escalated = False
     if unmatched_code:
-        if "tests/test_e2e_vesper.py" in all_set:
-            selected_set.add("tests/test_e2e_vesper.py")
+        if "tests/test_single_binary_lifecycle.py" in all_set:
+            selected_set.add("tests/test_single_binary_lifecycle.py")
         elif all_modules:
             selected_set.update(all_modules)
             scope_escalated = True
 
     p_mods, s_mods = _partition_test_modules([m for m in all_modules if m in selected_set])
     ordered_selected = p_mods + s_mods
-
-    def _triggers_oracle(path_str: str) -> bool:
-        inner = path_str[7:] if path_str.startswith("python/") else path_str
-        return (
-            path_str.startswith("conformance/")
-            or inner == "02_kernel/output_pager.py"
-            or inner.startswith(("03_guards/", "04_cockpit/", "05_engines/", "08_evolve/"))
-        )
-
     run_oracle = bool(
         rust_changed
         or scope_escalated
-        or any(_triggers_oracle(p) for p in norm_changed)
+        or any(p.startswith("conformance/") for p in norm_changed)
     )
 
     return {
@@ -636,7 +600,9 @@ def _compute_rust_tree_fingerprint(root: Path) -> Optional[str]:
     if cargo_lock.is_file():
         tracked.append(cargo_lock)
     for sub in sorted(crates_dir.rglob("*")):
-        if sub.is_file() and not sub.is_symlink() and (sub.suffix == ".rs" or sub.name == "Cargo.toml"):
+        if sub.is_file() and not sub.is_symlink() and (
+            sub.suffix in {".rs", ".json"} or sub.name == "Cargo.toml"
+        ):
             tracked.append(sub)
     for fpath in tracked:
         rel = fpath.relative_to(root).as_posix()
@@ -715,7 +681,7 @@ def _run_python_test_matrix(
     parallel_wall_s = time.perf_counter() - t_par0
 
     if (parallel_mods or side_result is not None) and serial_mods:
-        time.sleep(0.2)
+        time.sleep(0.05)
 
     t_ser0 = time.perf_counter()
     serial_results: List[Dict[str, Any]] = []
@@ -909,72 +875,120 @@ def _run_conformance_oracle(
     )
 
 
-def _run_cold_wheel_smoke(root: Path, expected_version: str, expected_scanned_files: int) -> StepResult:
+def _run_tarball_install_smoke(
+    root: Path,
+    python_bin: str,
+    expected_version: str,
+    rust_bin: Optional[Path],
+) -> StepResult:
+    """Package release tarball, air-gap install via `install.sh`, smoke-test pure-Rust CLI, and uninstall."""
     t0 = time.perf_counter()
-    build_py = root / "python" / "_vesper_build.py"
-    if not build_py.is_file():
+    pkg_py = root / "scripts" / "package_release.py"
+    install_sh = root / "scripts" / "install.sh"
+    if not pkg_py.is_file() or not install_sh.is_file():
         return StepResult(
-            name="cold_wheel_smoke",
+            name="tarball_install_smoke",
             ok=False,
             elapsed_s=time.perf_counter() - t0,
-            details={"error": "Missing python/_vesper_build.py"},
+            details={"error": "Missing scripts/package_release.py or scripts/install.sh"},
+        )
+    cand_bin = rust_bin if (rust_bin is not None and rust_bin.is_file()) else (root / "target" / "release" / "vesper")
+    if not cand_bin.is_file():
+        return StepResult(
+            name="tarball_install_smoke",
+            ok=False,
+            elapsed_s=time.perf_counter() - t0,
+            details={"error": f"Compiled Rust binary not found at {cand_bin}"},
+        )
+    target = _detect_host_target()
+    if target is None:
+        return StepResult(
+            name="tarball_install_smoke",
+            ok=True,
+            elapsed_s=time.perf_counter() - t0,
+            details={"skipped": True, "reason": "Unsupported host target triple for tarball smoke"},
         )
 
-    with tempfile.TemporaryDirectory(prefix="vfv_wheel_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="vfv_tarball_") as tmp:
         tmp_root = Path(tmp).resolve()
-        wheelhouse = tmp_root / "wheelhouse"
-        wheelhouse.mkdir()
-        backend = _load_script_module("vesper_fast_verify_wheel_backend", build_py)
-        whl_name = backend.build_wheel(str(wheelhouse))
-        whl_path = wheelhouse / whl_name
+        dist_dir = tmp_root / "dist"
+        clean_home = tmp_root / "clean_home"
+        clean_home.mkdir(mode=0o700)
+        state_dir = clean_home / ".vesper"
 
-        venv_dir = tmp_root / "venv"
-        venv.create(str(venv_dir), with_pip=True)
-        bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
-        py_exe = bin_dir / ("python.exe" if os.name == "nt" else "python")
-        vesper_exe = bin_dir / ("vesper.exe" if os.name == "nt" else "vesper")
-
-        env = {
-            **os.environ,
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "TMPDIR": str(tmp_root),
-            "TEMP": str(tmp_root),
-            "TMP": str(tmp_root),
-        }
-        inst = subprocess.run(
+        pkg_proc = subprocess.run(
             [
-                str(py_exe),
+                python_bin,
                 "-B",
-                "-m",
-                "pip",
-                "install",
-                "--no-index",
-                "--no-cache-dir",
-                "--find-links",
-                str(wheelhouse),
-                "--no-build-isolation",
-                "--no-deps",
-                "--no-compile",
-                str(whl_path),
+                str(pkg_py),
+                "--binary",
+                str(cand_bin),
+                "--target",
+                target,
+                "--version",
+                expected_version,
+                "--out-dir",
+                str(dist_dir),
+                "--json",
             ],
-            cwd=str(tmp_root),
-            env=env,
+            cwd=str(root),
             capture_output=True,
             text=True,
             check=False,
         )
-        if inst.returncode != 0:
+        if pkg_proc.returncode != 0:
             return StepResult(
-                name="cold_wheel_smoke",
+                name="tarball_install_smoke",
                 ok=False,
                 elapsed_s=time.perf_counter() - t0,
-                details={"stage": "pip_install", "stderr": inst.stderr[-800:]},
+                details={"stage": "package_release", "stderr": pkg_proc.stderr[-600:]},
+            )
+        pkg_doc = json.loads(pkg_proc.stdout)
+        tarball_path = Path(pkg_doc["tarball"])
+        checksums_path = Path(pkg_doc["checksums_file"])
+
+        clean_env = {
+            "HOME": str(clean_home),
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "VESPER_DOCTOR_PROBE_HOME": str(clean_home),
+            "VESPER_UP_HOOK_PROBE_HOME": str(clean_home),
+            "VESPER_STATE_DIR": str(state_dir),
+            "TMPDIR": str(tmp_root),
+        }
+        inst_proc = subprocess.run(
+            [
+                "/bin/sh",
+                str(dist_dir / "install.sh"),
+                "--version",
+                f"v{expected_version}",
+                "--tarball",
+                str(tarball_path),
+                "--checksums",
+                str(checksums_path),
+                "--home",
+                str(clean_home),
+                "--activate",
+            ],
+            cwd=str(tmp_root),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if inst_proc.returncode != 0:
+            return StepResult(
+                name="tarball_install_smoke",
+                ok=False,
+                elapsed_s=time.perf_counter() - t0,
+                details={"stage": "install_sh", "stderr": inst_proc.stderr[-600:], "stdout": inst_proc.stdout[-600:]},
             )
 
+        vesper_exe = clean_home / ".local" / "bin" / "vesper"
         ver_proc = subprocess.run(
             [str(vesper_exe), "--version"],
             cwd=str(tmp_root),
-            env=env,
+            env=clean_env,
             capture_output=True,
             text=True,
             check=False,
@@ -982,7 +996,7 @@ def _run_cold_wheel_smoke(root: Path, expected_version: str, expected_scanned_fi
         ver_out = ver_proc.stdout.strip()
         if ver_proc.returncode != 0 or ver_out != f"vesper {expected_version}":
             return StepResult(
-                name="cold_wheel_smoke",
+                name="tarball_install_smoke",
                 ok=False,
                 elapsed_s=time.perf_counter() - t0,
                 details={"stage": "version", "got": ver_out, "expected": f"vesper {expected_version}"},
@@ -991,7 +1005,7 @@ def _run_cold_wheel_smoke(root: Path, expected_version: str, expected_scanned_fi
         doc_proc = subprocess.run(
             [str(vesper_exe), "doctor", "--json"],
             cwd=str(tmp_root),
-            env=env,
+            env=clean_env,
             capture_output=True,
             text=True,
             check=False,
@@ -1000,32 +1014,52 @@ def _run_cold_wheel_smoke(root: Path, expected_version: str, expected_scanned_fi
             doc_json = json.loads(doc_proc.stdout)
         except ValueError:
             doc_json = {}
-        scanned = doc_json.get("checks", {}).get("privacy_lint", {}).get("scanned_files")
+        topology = doc_json.get("engine", {}).get("topology")
         if (
             doc_proc.returncode != 0
             or not doc_json.get("ok")
             or doc_json.get("version") != expected_version
-            or scanned != expected_scanned_files
+            or topology != "single-binary"
+            or "python_engine" in doc_json.get("engine", {})
         ):
             return StepResult(
-                name="cold_wheel_smoke",
+                name="tarball_install_smoke",
                 ok=False,
                 elapsed_s=time.perf_counter() - t0,
                 details={
                     "stage": "doctor",
                     "returncode": doc_proc.returncode,
                     "version": doc_json.get("version"),
-                    "scanned_files": scanned,
-                    "expected_scanned_files": expected_scanned_files,
+                    "topology": topology,
+                    "engine": doc_json.get("engine"),
                 },
             )
 
-        empty_state = tmp_root / "empty_state"
-        card_env = {**env, "VESPER_RUST_BIN": "disabled", "VESPER_STATE_DIR": str(empty_state)}
+        rules_proc = subprocess.run(
+            [str(vesper_exe), "rules", "--json"],
+            cwd=str(tmp_root),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        try:
+            rules_doc = json.loads(rules_proc.stdout)
+        except ValueError:
+            rules_doc = {}
+        total_locks = rules_doc.get("factory_capability", {}).get("total_factory_locks")
+        if rules_proc.returncode != 0 or total_locks != 38:
+            return StepResult(
+                name="tarball_install_smoke",
+                ok=False,
+                elapsed_s=time.perf_counter() - t0,
+                details={"stage": "rules", "returncode": rules_proc.returncode, "total_locks": total_locks},
+            )
+
         gain_proc = subprocess.run(
             [str(vesper_exe), "gain", "--json"],
             cwd=str(tmp_root),
-            env=card_env,
+            env=clean_env,
             capture_output=True,
             text=True,
             check=False,
@@ -1034,7 +1068,7 @@ def _run_cold_wheel_smoke(root: Path, expected_version: str, expected_scanned_fi
         card_proc = subprocess.run(
             [str(vesper_exe), "card", "--svg", str(svg_path)],
             cwd=str(tmp_root),
-            env=card_env,
+            env=clean_env,
             capture_output=True,
             text=True,
             check=False,
@@ -1046,13 +1080,22 @@ def _run_cold_wheel_smoke(root: Path, expected_version: str, expected_scanned_fi
             svg_tag = ET.fromstring(svg_bytes).tag
         except Exception as exc:
             return StepResult(
-                name="cold_wheel_smoke",
+                name="tarball_install_smoke",
                 ok=False,
                 elapsed_s=time.perf_counter() - t0,
                 details={"stage": "card_svg", "error": str(exc)},
             )
 
-        card_ok = (
+        uninst_proc = subprocess.run(
+            [str(vesper_exe), "uninstall", "--home", str(clean_home), "--purge-data", "--json"],
+            cwd=str(tmp_root),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        smoke_ok = (
             gain_proc.returncode == 0
             and card_proc.returncode == 0
             and gain_doc.get("has_events") is False
@@ -1060,37 +1103,47 @@ def _run_cold_wheel_smoke(root: Path, expected_version: str, expected_scanned_fi
             and svg_mode == 0o600
             and svg_bytes.isascii()
             and svg_tag == "{http://www.w3.org/2000/svg}svg"
+            and uninst_proc.returncode == 0
+            and not vesper_exe.exists()
+            and not state_dir.exists()
         )
         return StepResult(
-            name="cold_wheel_smoke",
-            ok=card_ok,
+            name="tarball_install_smoke",
+            ok=smoke_ok,
             elapsed_s=time.perf_counter() - t0,
             details={
-                "wheel": whl_name,
+                "tarball": tarball_path.name,
+                "tarball_sha256": pkg_doc.get("tarball_sha256"),
                 "version": ver_out,
-                "scanned_files": scanned,
+                "topology": topology,
+                "builtin_runtime_locks": total_locks,
                 "svg_mode": oct(svg_mode),
                 "svg_ascii": svg_bytes.isascii(),
+                "uninstalled_cleanly": not vesper_exe.exists() and not state_dir.exists(),
             },
         )
 
 
 def run_tier0(
-    root: Path, python_bin: str, *, standalone: bool = True,
+    root: Path,
+    python_bin: str,
+    *,
+    standalone: bool = True,
+    rust_bin: Optional[Path] = None,
 ) -> Tuple[List[StepResult], str, int]:
-    """Execute Tier 0 (< 5s Docs & Static Gate) and return `(steps, version, wheel_scanned_files)`."""
+    """Execute Tier 0 (< 5s Docs & Static Gate) and return `(steps, version, porcelain_commands_count)`."""
     steps: List[StepResult] = []
     version = ""
-    wheel_scanned = 62
+    porcelain_count = 6
 
     # 1. doc_parity_lint
     t0 = time.perf_counter()
-    doc_lint_py = root / "python" / "03_guards" / "doc_parity_lint.py"
+    doc_lint_py = root / "scripts" / "doc_parity_lint.py"
     if doc_lint_py.is_file():
         doc_mod = _load_script_module("vesper_fast_verify_doc_parity", doc_lint_py)
         d_rep = doc_mod.scan_doc_parity(root)
         version = d_rep.version
-        wheel_scanned = d_rep.wheel_scanned_files
+        porcelain_count = d_rep.porcelain_commands_count
         steps.append(
             StepResult(
                 name="doc_parity_lint",
@@ -1098,7 +1151,7 @@ def run_tier0(
                 elapsed_s=time.perf_counter() - t0,
                 details={
                     "version": d_rep.version,
-                    "wheel_scanned_files": d_rep.wheel_scanned_files,
+                    "porcelain_commands_count": d_rep.porcelain_commands_count,
                     "violation_count": len(d_rep.violations),
                     "violations": [v.to_dict() for v in d_rep.violations[:20]],
                 },
@@ -1110,13 +1163,13 @@ def run_tier0(
                 name="doc_parity_lint",
                 ok=False,
                 elapsed_s=time.perf_counter() - t0,
-                details={"error": "Missing python/03_guards/doc_parity_lint.py"},
+                details={"error": "Missing scripts/doc_parity_lint.py"},
             )
         )
 
     # 2. privacy_lint
     t1 = time.perf_counter()
-    priv_lint_py = root / "python" / "03_guards" / "privacy_lint.py"
+    priv_lint_py = root / "scripts" / "privacy_lint.py"
     if priv_lint_py.is_file():
         priv_mod = _load_script_module("vesper_fast_verify_privacy", priv_lint_py)
         p_rep = priv_mod.scan_repository(root)
@@ -1138,12 +1191,12 @@ def run_tier0(
                 name="privacy_lint",
                 ok=False,
                 elapsed_s=time.perf_counter() - t1,
-                details={"error": "Missing python/03_guards/privacy_lint.py"},
+                details={"error": "Missing scripts/privacy_lint.py"},
             )
         )
 
-    # 3. pure-English doc/workflow/CLI check
-    steps.append(_check_pure_english_gate(root))
+    # 3. pure-English doc/workflow/source/CLI check
+    steps.append(_check_pure_english_gate(root, rust_bin=rust_bin))
 
     # Higher tiers run this module in the matrix.
     gate_test = root / "tests" / "test_doc_parity_gate.py"
@@ -1159,31 +1212,7 @@ def run_tier0(
             )
         )
 
-    return steps, version, wheel_scanned
-
-
-def _resolve_secondary_python(primary_bin: str, candidate: Optional[str]) -> Optional[str]:
-    cand = candidate if candidate is not None else "/usr/bin/python3"
-    if not cand or not Path(cand).is_file() or not os.access(cand, os.X_OK):
-        return None
-    try:
-        p1 = subprocess.run(
-            [primary_bin, "-B", "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-        p2 = subprocess.run(
-            [cand, "-B", "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-    except Exception:
-        return None
-    if p1 == p2:
-        return None
-    return cand
+    return steps, version, porcelain_count
 
 
 def run_verification(
@@ -1197,13 +1226,20 @@ def run_verification(
     rust_bin: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run Tier 0, Tier 1, or Tier 2 verification and return a structured report."""
+    del secondary_python  # Retained for CLI backward compatibility; pure-Rust engine has zero Python runtime.
     t_total0 = time.perf_counter()
     root_resolved = Path(root).resolve()
     primary_py = sys.executable
     eff_workers = workers if workers > 0 else min(os.cpu_count() or 4, 8)
     incremental_active = bool(changed or changed_since)
 
-    steps, version, wheel_scanned = run_tier0(root_resolved, primary_py, standalone=tier == 0)
+    explicit_prebuilt = None if no_rust else _resolve_prebuilt_rust_bin(rust_bin)
+    steps, version, _porcelain_cnt = run_tier0(
+        root_resolved,
+        primary_py,
+        standalone=tier == 0,
+        rust_bin=explicit_prebuilt,
+    )
     tier0_elapsed = time.perf_counter() - t_total0
     tier1_elapsed: Optional[float] = None
     tier2_elapsed: Optional[float] = None
@@ -1249,17 +1285,12 @@ def run_verification(
 
     if tier >= 1 and all(s.ok for s in steps):
         rust_changed = bool(inc_plan and inc_plan.get("rust_changed"))
-        explicit_prebuilt = None if no_rust else _resolve_prebuilt_rust_bin(rust_bin)
         effective_rust_bin: Optional[Path] = None
         if not no_rust:
-            # An explicit CLI override is a caller-supplied build of this tree.
-            # Inherited binaries still require a Rust-unchanged incremental plan.
             if explicit_prebuilt is not None and (rust_bin is not None or not rust_changed):
                 effective_rust_bin = explicit_prebuilt
             elif inc_plan is not None:
                 changed_rust_paths = {p for p in inc_plan["changed_files"] if _is_rust_path(p)}
-                # A prior successful build of the exact Rust tree covers root manifest
-                # and lockfile changes. Crate edits still run Cargo tests.
                 if changed_rust_paths <= {"Cargo.toml", "Cargo.lock"}:
                     cached_cand = _rust_cache_binary_path(root_resolved)
                     if cached_cand is not None and cached_cand.is_file() and os.access(str(cached_cand), os.X_OK):
@@ -1325,23 +1356,13 @@ def run_verification(
                     steps.append(oracle_fn())
             tier1_elapsed = time.perf_counter() - t_total0
 
-            if tier >= 2 and all(s.ok for s in steps):
-                sec_py = _resolve_secondary_python(primary_py, secondary_python)
-                if sec_py is not None and should_run_matrix:
-                    sec_step, _ = _run_python_test_matrix(
-                        root=root_resolved,
-                        python_bin=sec_py,
-                        workers=eff_workers,
-                        label="python_secondary_tests",
-                        selected_partition=selected_partition,
-                        extra_env=child_extra_env,
-                    )
-                    steps.append(sec_step)
+            if tier >= 2 and all(s.ok for s in steps) and not no_rust:
                 steps.append(
-                    _run_cold_wheel_smoke(
+                    _run_tarball_install_smoke(
                         root=root_resolved,
+                        python_bin=primary_py,
                         expected_version=version,
-                        expected_scanned_files=wheel_scanned,
+                        rust_bin=effective_rust_bin,
                     )
                 )
         finally:
@@ -1369,9 +1390,9 @@ def run_verification(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    default_root = Path(__file__).resolve().parents[2]
+    default_root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(
-        description="VesperOS Multi-Core Tiered Verification Runner."
+        description="VesperOS Multi-Core Pure-Rust Tiered Verification Runner."
     )
     parser.add_argument(
         "--root",
@@ -1384,18 +1405,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=int,
         choices=(0, 1, 2),
         default=1,
-        help="Verification tier: 0 (<5s docs/static), 1 (multi-core dev/QA), 2 (dual-Python + cold wheel).",
+        help="Verification tier: 0 (<5s docs/static), 1 (multi-core dev/QA), 2 (clean-HOME tarball install smoke).",
     )
     parser.add_argument(
         "--workers",
         type=int,
         default=0,
-        help="Concurrent Python test workers (default: min(os.cpu_count(), 8)).",
+        help="Concurrent black-box test workers (default: min(os.cpu_count(), 8)).",
     )
     parser.add_argument(
         "--no-rust",
         action="store_true",
-        help="Skip offline Cargo test/build and run Python-only conformance vectors.",
+        help="Skip offline Cargo test/build (for fixture unit testing).",
     )
     parser.add_argument(
         "--changed",
@@ -1419,7 +1440,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--secondary-python",
         type=str,
         default=None,
-        help="Optional secondary Python binary for Tier 2 (defaults to /usr/bin/python3 when distinct).",
+        help="Retained for CLI compatibility (no-op in pure-Rust single-engine builds).",
     )
     parser.add_argument(
         "--json",
@@ -1449,19 +1470,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rust_bin=args.rust_bin,
     )
     if args.as_json:
-        print(json.dumps(report, ensure_ascii=True, indent=2))
+        print(json.dumps(report, indent=2))
     else:
         status = "PASS" if report["ok"] else "FAIL"
         print(
-            f"VesperOS fast_verify Tier {report['tier']} {status} "
-            f"in {report['total_elapsed_s']}s (workers={report['workers']})"
+            f"[fast_verify] tier={report['tier']} version={report['version']} "
+            f"status={status} elapsed={report['total_elapsed_s']:.3f}s"
         )
-        for step in report["steps"]:
-            s_flag = "OK" if step["ok"] else "FAIL"
-            print(f"  [{s_flag}] {step['name']} ({step['elapsed_s']}s)")
-
+        for st in report["steps"]:
+            st_flag = "OK" if st["ok"] else "FAIL"
+            print(f"  - {st['name']}: {st_flag} ({st['elapsed_s']:.3f}s)")
     return 0 if report["ok"] else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

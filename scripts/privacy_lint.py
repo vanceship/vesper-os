@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""VesperOS Day-1 Zero-Privacy Lint Guard (`03_guards/privacy_lint.py`).
+"""VesperOS Day-1 Zero-Privacy Lint Guard (`scripts/privacy_lint.py`).
 
 Pure-stdlib repository scanner enforcing zero personal paths, zero leaked
 credentials/private keys, and optional external plain or SHA-256 blocklists
@@ -17,6 +17,8 @@ from pathlib import Path
 import re
 import sys
 from typing import Iterable, List, Optional, Sequence, Set, Tuple
+
+sys.dont_write_bytecode = True
 
 SKIP_DIR_NAMES: frozenset[str] = frozenset(
     {
@@ -211,7 +213,6 @@ def _line_matches_sha256_blocklist(line: str, blocked_hashes: Set[str]) -> bool:
         tok = match.group(0)
         if _sha256_hex(tok) in blocked_hashes or _sha256_hex(tok.lower()) in blocked_hashes:
             return True
-        # Also test sub-tokens split on punctuation (e.g. brand inside domain or slug).
         for sub in re.split(r"[._+-]+", tok):
             if len(sub) >= 2:
                 if _sha256_hex(sub) in blocked_hashes or _sha256_hex(sub.lower()) in blocked_hashes:
@@ -257,7 +258,6 @@ def _iter_scannable_files(root: Path) -> Iterable[Path]:
             if fname in SKIP_FILE_NAMES or fname.startswith("._") or fname.endswith(SKIP_SUFFIXES):
                 continue
             fpath = Path(dirpath) / fname
-            # Cargo dep-info records absolute source paths by design.
             if has_cargo_artifacts and fname.endswith(".d") and cargo_target in fpath.parents:
                 continue
             if fpath.is_symlink() or not fpath.is_file():
@@ -348,12 +348,7 @@ def scan_repository(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    pkg_root = Path(__file__).resolve().parents[1]
-    default_root = (
-        pkg_root.parent
-        if (pkg_root.name == "python" and (pkg_root.parent / "pyproject.toml").is_file())
-        else pkg_root
-    )
+    default_root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(
         description="VesperOS Day-1 Zero-Privacy Lint Guard."
     )

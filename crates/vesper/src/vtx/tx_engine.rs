@@ -316,7 +316,7 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn load_ledger(state_dir: &Path) -> Result<LedgerFile, String> {
+pub(crate) fn load_ledger(state_dir: &Path) -> Result<LedgerFile, String> {
     let path = state_dir.join("vtx").join("ledger.json");
     if !path.exists() {
         return Ok(LedgerFile::default());

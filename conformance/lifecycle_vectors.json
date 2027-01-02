@@ -1,13 +1,13 @@
 {
   "suite": "lifecycle",
-  "schema_version": "1.0",
-  "description": "Cross-engine Rust and Python conformance vectors for pure-Rust `vesper rules` (38-lock mechanical displacement receipt) and non-destructive `vesper activate`, `vesper deactivate` / `disable`, and `vesper uninstall` host lifecycle commands.",
-  "vector_count": 8,
+  "schema_version": "1.1",
+  "description": "Pure-Rust single-engine conformance vectors for `vesper rules` (38-lock mechanical displacement receipt), non-destructive `vesper activate` / `deactivate` / `uninstall` host lifecycle, 4-group 6-command CLI porcelain `--help` vs `--help-all`, and single-binary `vesper doctor` introspection.",
+  "vector_count": 16,
   "vectors": [
     {
       "id": "LC-001",
       "kind": "rules_clean_room_38_catalog",
-      "description": "Empty workspace `vesper rules --workspace <ws> --workspace-only --json` emits identical 38-lock catalog (28 outbound + 10 return/cockpit) and 0 removable bytes across Rust and Python.",
+      "description": "Empty workspace `vesper rules --workspace <ws> --workspace-only --json` emits the 38-lock catalog (28 outbound + 10 return/cockpit) and 0 removable bytes.",
       "expect": {
         "exit_code": 0,
         "badge_state": "CLEAN_ROOM",
@@ -20,7 +20,7 @@
     {
       "id": "LC-002",
       "kind": "rules_three_bucket_and_exception_guard",
-      "description": "`vesper rules --workspace <ws> --file CLAUDE.md --json` classifies G1 removable prose, preserves `unless` and CJK exception continuations in KEEP_AS_PROSE, and detects G8 codifiable forbid_path identically across Rust and Python.",
+      "description": "`vesper rules --workspace <ws> --file CLAUDE.md --json` classifies G1 removable prose, preserves `unless` and CJK exception continuations in KEEP_AS_PROSE, and detects G8 codifiable forbid_path.",
       "expect": {
         "exit_code": 0,
         "badge_state": "DISPLACEMENT_READY",
@@ -32,7 +32,7 @@
     {
       "id": "LC-003",
       "kind": "rules_explicit_file_symlink_and_missing_fail_closed",
-      "description": "`vesper rules --file <symlink_or_missing> --json` fails closed with exit code 2 and `InvalidRuleFileError` across Rust and Python.",
+      "description": "`vesper rules --file <symlink_or_missing> --json` fails closed with exit code 2 and `InvalidRuleFileError`.",
       "expect": {
         "exit_code": 2,
         "error_type": "InvalidRuleFileError"
@@ -85,6 +85,129 @@
         "exit_code": 0,
         "default_state_data_preserved": true,
         "purge_state_data_purged": true
+      }
+    },
+    {
+      "id": "LC-009",
+      "kind": "porcelain_help_4_groups_6_commands_only",
+      "description": "`vesper --help` and bare `vesper` exit 0 and expose ONLY the 6 daily porcelain commands organized into the 4 product pillars with zero hidden plumbing clutter.",
+      "expect": {
+        "exit_code": 0,
+        "pillars": [
+          "1. Lifecycle:",
+          "2. Health & Coverage:",
+          "3. Layer 2.5 Transactions & Recall:",
+          "4. Mechanical Rules Receipt:"
+        ],
+        "visible_commands": [
+          "activate",
+          "deactivate",
+          "uninstall",
+          "doctor",
+          "tx",
+          "rules"
+        ],
+        "hidden_from_porcelain": [
+          "hook",
+          "exec",
+          "page",
+          "search",
+          "rewind",
+          "up",
+          "card",
+          "gain",
+          "top",
+          "disable",
+          "__conformance"
+        ]
+      }
+    },
+    {
+      "id": "LC-010",
+      "kind": "help_all_exposes_porcelain_and_plumbing",
+      "description": "`vesper --help-all` prints both the 6 primary porcelain commands and the hidden plumbing/compatibility commands.",
+      "expect": {
+        "exit_code": 0,
+        "must_contain_commands": [
+          "activate",
+          "deactivate",
+          "uninstall",
+          "doctor",
+          "tx",
+          "rules",
+          "hook",
+          "exec",
+          "page",
+          "search",
+          "up",
+          "card",
+          "top",
+          "rewind",
+          "disable"
+        ],
+        "must_not_contain": [
+          "__conformance",
+          "PythonControlPlaneUnavailable"
+        ]
+      }
+    },
+    {
+      "id": "LC-011",
+      "kind": "help_all_passthrough_to_child_argv",
+      "description": "`vesper exec -- <cmd> --help-all` and `vesper tx run --tier L0 -- <cmd> --help-all` pass `--help-all` directly to the child process without intercepting it.",
+      "expect": {
+        "exit_code": 0,
+        "expected_marker": "CHILD_SAW=--help-all"
+      }
+    },
+    {
+      "id": "LC-012",
+      "kind": "hidden_plumbing_commands_remain_operational",
+      "description": "Hidden plumbing commands `hook`, `exec` (`run`), `page`, `search`, `up`, `card` (`gain`), `top --once`, and `rewind --list` remain 100% operational.",
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "LC-013",
+      "kind": "doctor_single_binary_topology_zero_python_warnings",
+      "description": "`vesper doctor --json` and human `vesper doctor` report `engine.topology == \"single-binary\"`, active `rust_engine`, zero `python_engine` field, and zero warnings even when `PATH` is empty.",
+      "expect": {
+        "exit_code": 0,
+        "topology": "single-binary",
+        "degraded_fallback": false,
+        "version_skew": false
+      }
+    },
+    {
+      "id": "LC-014",
+      "kind": "removed_python_only_subcommand_clean_clap_exit_2",
+      "description": "Retired Python-only subcommands fail closed via Clap with exit code 2 and zero `PythonControlPlaneUnavailable` or `pip install` fallback text.",
+      "expect": {
+        "exit_code": 2,
+        "forbid_substrings": [
+          "PythonControlPlaneUnavailable",
+          "pip install",
+          "vesper-os"
+        ]
+      }
+    },
+    {
+      "id": "LC-015",
+      "kind": "root_and_subcommand_state_dir_and_json_forwarding",
+      "description": "`vesper --state-dir <dir> --json doctor` and `vesper doctor --state-dir=<dir> --json` resolve identical state directories and reject empty `--state-dir=\"\"` with exit 2 `ArgumentError`.",
+      "expect": {
+        "ok_exit_code": 0,
+        "err_exit_code": 2,
+        "error_type": "ArgumentError"
+      }
+    },
+    {
+      "id": "LC-016",
+      "kind": "deactivate_hidden_disable_alias_hidden_from_porcelain",
+      "description": "`vesper disable --home <home> --dry-run --json` executes identically to `vesper deactivate` while `disable` stays hidden from default `vesper --help`.",
+      "expect": {
+        "exit_code": 0
       }
     }
   ]

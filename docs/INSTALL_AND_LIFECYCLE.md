@@ -1,6 +1,6 @@
 # VesperOS Single-Binary Install, Upgrade & Host Lifecycle Guide (`v0.0.17`)
 
-VesperOS (`v0.0.17`) ships as a single standalone Rust executable (`vesper`) for **macOS Apple Silicon (`aarch64-apple-darwin`)** and **Linux x86_64 (`x86_64-unknown-linux-gnu`)**. New users do not need Python, `uv`, or a Rust toolchain installed to run VesperOS transactions (`vesper tx`), outbound guard hooks (`vesper hook`), lossless output paging (`vesper exec` / `vesper page` / `vesper search`), the 38-lock rule audit (`vesper rules`), health diagnostics (`vesper doctor`), or host lifecycle commands (`vesper activate`, `vesper deactivate`, `vesper uninstall`).
+VesperOS (`v0.0.17`) ships as a 100% pure-Rust standalone executable (`vesper`) for **macOS Apple Silicon (`aarch64-apple-darwin`)** and **Linux x86_64 (`x86_64-unknown-linux-gnu`)**. Users need zero Python runtime or Rust toolchain installed to run VesperOS transactions (`vesper tx`), outbound guard hooks (`vesper hook`), lossless output paging (`vesper exec` / `vesper page` / `vesper search`), the 38-lock rule audit (`vesper rules`), health diagnostics (`vesper doctor`), or host lifecycle commands (`vesper activate`, `vesper deactivate`, `vesper uninstall`).
 
 ---
 
@@ -32,6 +32,7 @@ sh install.sh --version v0.0.17
 
 ```sh
 sh install.sh \
+  --version v0.0.17 \
   --tarball ./vesper-v0.0.17-aarch64-apple-darwin.tar.gz \
   --checksums ./SHA256SUMS.txt \
   --bin-dir "$HOME/.local/bin"
@@ -68,13 +69,13 @@ Safety guarantees enforced by `vesper activate`:
 
 ---
 
-## 3. Non-Destructive Disable (`vesper deactivate` / `vesper disable`)
+## 3. Non-Destructive Disable (`vesper deactivate`)
 
 To turn off VesperOS hooks temporarily while keeping the `vesper` binary and all audit history installed:
 
 ```sh
 vesper deactivate
-# or alias:
+# hidden compatibility alias:
 vesper disable --host all --json
 ```
 
@@ -107,18 +108,18 @@ Why `vesper uninstall` runs `deactivate --host all` as Step 1:
 
 - Removing `~/.local/bin/vesper` while leaving hook commands active inside `~/.claude/settings.json` or `~/.cursor/hooks.json` would break host editor tool calls with `command not found: vesper`.
 - Step 1 strips VesperOS hooks cleanly first (aborting `exit 2` before deleting the binary if any config path is unsafe).
-- Step 2 unlinks `vesper` / `vesper-rust` inside `--bin-dir` and `~/.local/share/vesper-os` without following symlinks outside `$HOME`.
+- Step 2 unlinks `vesper` inside `--bin-dir` without following symlinks outside `$HOME`.
 - Step 3 **preserves `<state_dir>` (`~/.vesper`) by default** (`state_data_preserved: true`) so you never accidentally lose audit logs or conflict baselines; `<state_dir>` is deleted only when `--purge-data` is explicitly passed.
 
 ---
 
-## 6. Developer, Python Control Plane & From-Source Reference
+## 6. Building & Verifying From Source
 
-Contributors working on the Python control plane (`vesper ui`, `vesper xray`, `vesper slim`, `vesper evolve`, `vesper council`, G8 rule compilation) or building from source on other architectures can install either or both runtimes:
+Contributors building on other architectures or modifying the pure-Rust workspace can compile and run all verification gates offline:
 
 ```sh
 # 1. Build the standalone zero-network Rust binary offline from source
-cargo build --release --offline
+cargo build --release --offline --bin vesper
 
 # 2. Package a deterministic release tarball + SHA256SUMS.txt locally
 python3 -B scripts/package_release.py \
@@ -127,12 +128,9 @@ python3 -B scripts/package_release.py \
   --version 0.0.17 \
   --out-dir /tmp/vesper-dist
 
-# 3. Install the zero-dependency Python 3.9+ stdlib control-plane wheel (62 packaged files)
-uv tool install --no-build-isolation git+https://github.com/vanceship/vesper-os.git@v0.0.17
-
-# 4. Run the 181/181 cross-language conformance oracle and Tier-2 verification suite
-PYTHONDONTWRITEBYTECODE=1 python3 -B conformance/run_oracle.py --strict-rust-decisions --rust-pager
-PYTHONDONTWRITEBYTECODE=1 python3 -B python/03_guards/fast_verify.py --tier 2 --json
+# 3. Run the 189/189 strict conformance oracle and Tier-2 verification suite
+PYTHONDONTWRITEBYTECODE=1 python3 -B conformance/run_oracle.py --rust-bin ./target/release/vesper
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/fast_verify.py --tier 2 --json
 ```
 
 See [`docs/HOOK_PROTOCOL.md`](HOOK_PROTOCOL.md) for the client-neutral JSON hook wire specification and [`CONTRIBUTING.md`](../CONTRIBUTING.md) for pull request gates.

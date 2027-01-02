@@ -96,6 +96,8 @@ pub struct CustomPolicy {
     pub prompt_budgets: BTreeMap<String, usize>,
     pub allow_flat_rewrite: bool,
     pub rule_ledger_path: Option<String>,
+    pub prompt_bounce_limit: Option<usize>,
+    pub prompt_bounce_state_path: Option<String>,
     pub fold_heavy_commands: bool,
 }
 
@@ -1681,6 +1683,38 @@ fn load_custom_policy(req: &HookRequest, cwd: Option<&str>) -> (Option<CustomPol
                 pol.self_paths.insert(f);
             }
         }
+        if let Some(pbl) = obj.get("prompt_bounce_limit") {
+            let Some(lim) = pbl.as_u64() else {
+                return (
+                    None,
+                    Some("[G6:PROTECTED_PATHS_POLICY_INVALID] prompt_bounce_limit must be integer.".to_string()),
+                );
+            };
+            if !(1..=100).contains(&lim) {
+                return (
+                    None,
+                    Some("[G6:PROTECTED_PATHS_POLICY_INVALID] prompt_bounce_limit out of range.".to_string()),
+                );
+            }
+            pol.prompt_bounce_limit = Some(match pol.prompt_bounce_limit {
+                Some(prev) => prev.min(lim as usize),
+                None => lim as usize,
+            });
+        }
+        if let Some(pbsp) = obj.get("prompt_bounce_state_path") {
+            let Some(s) = pbsp.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return (
+                    None,
+                    Some("[G6:PROTECTED_PATHS_POLICY_INVALID] prompt_bounce_state_path must be non-empty string.".to_string()),
+                );
+            };
+            if pol.prompt_bounce_state_path.is_none() {
+                pol.prompt_bounce_state_path = Some(s.to_string());
+            }
+            for f in normalize_path_forms(s, cwd) {
+                pol.self_paths.insert(f);
+            }
+        }
     }
 
     pol.allow_flat_rewrite = !allow_flat_flags.is_empty() && allow_flat_flags.iter().all(|&x| x);
@@ -1974,11 +2008,113 @@ fn check_g5_rule_conservation(
     None
 }
 
+fn resolve_bounce_state_file(pol: &CustomPolicy, cwd: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = pol.prompt_bounce_state_path.as_deref() {
+        return Some(resolve_target_fs_path(raw, cwd));
+    }
+    if pol.prompt_bounce_limit.is_some() {
+        let base = if let Ok(v) = env::var("VESPER_STATE_DIR") {
+            if !v.trim().is_empty() {
+                PathBuf::from(v)
+            } else {
+                PathBuf::from("/tmp/vesper-prompt-bounce")
+            }
+        } else if let Ok(xdg) = env::var("XDG_STATE_HOME") {
+            if !xdg.trim().is_empty() {
+                PathBuf::from(xdg).join("vesper")
+            } else {
+                PathBuf::from("/tmp/vesper-prompt-bounce")
+            }
+        } else if let Ok(home) = env::var("HOME") {
+            PathBuf::from(home).join(".local").join("state").join("vesper")
+        } else {
+            PathBuf::from("/tmp/vesper-prompt-bounce")
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(cwd.unwrap_or("").as_bytes());
+        let tag = hex::encode(hasher.finalize());
+        return Some(base.join("prompt_bounce").join(format!("{}.json", &tag[..16])));
+    }
+    None
+}
+
+fn update_prompt_bounce_counter(
+    state_file: Option<&Path>,
+    target_key: &str,
+    increment: bool,
+) -> Result<usize, String> {
+    let Some(sf) = state_file else {
+        return Ok(if increment { 1 } else { 0 });
+    };
+    let mut map: serde_json::Map<String, Value> = serde_json::Map::new();
+    if let Ok(meta) = fs::symlink_metadata(sf) {
+        if meta.file_type().is_symlink() {
+            return Err("bounce state symlink rejected".to_string());
+        }
+        if !meta.file_type().is_file() {
+            return Err("bounce state is not a regular file".to_string());
+        }
+        let raw = fs::read_to_string(sf).map_err(|e| format!("bounce state unreadable: {e}"))?;
+        let parsed: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("bounce state invalid JSON: {e}"))?;
+        let Some(obj) = parsed.as_object() else {
+            return Err("bounce state root must be JSON object".to_string());
+        };
+        if let Some(b_obj) = obj.get("bounces").and_then(Value::as_object) {
+            map = b_obj.clone();
+        }
+    }
+    let next_count = if increment {
+        let prev = map
+            .get(target_key)
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let updated = prev.saturating_add(1);
+        map.insert(target_key.to_string(), Value::from(updated as u64));
+        updated
+    } else {
+        map.remove(target_key);
+        0
+    };
+    if let Some(parent) = sf.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let out_doc = serde_json::json!({
+        "schema_version": "1.0",
+        "bounces": Value::Object(map),
+    });
+    let serialized =
+        serde_json::to_vec_pretty(&out_doc).map_err(|e| format!("bounce serialize error: {e}"))?;
+    vesper_core::fs_safe::atomic_write_0600(sf, &serialized)
+        .map_err(|e| format!("bounce state write error: {e}"))?;
+    Ok(next_count)
+}
+
+fn format_g5_denial_with_bounce(
+    underlying: String,
+    pv: &str,
+    pol: &CustomPolicy,
+    state_file: Option<&Path>,
+    target_key: &str,
+) -> String {
+    let limit = pol.prompt_bounce_limit.unwrap_or(2);
+    match update_prompt_bounce_counter(state_file, target_key, true) {
+        Ok(count) if count > limit => format!(
+            "[G5:PROMPT_BOUNCE_BREAKER] Circuit breaker COOLDOWN_DEFER after {count} consecutive denials (limit={limit}) on {pv:?}: {underlying}"
+        ),
+        Ok(_) => underlying,
+        Err(err) => format!(
+            "[G5:PROMPT_BOUNCE_BREAKER] Circuit breaker COOLDOWN_DEFER due to bounce state integrity error ({err}) on {pv:?}: {underlying}"
+        ),
+    }
+}
+
 fn evaluate_g5_prompt_budget(
     req: &HookRequest,
     pol: &CustomPolicy,
     cwd: Option<&str>,
 ) -> Option<String> {
+    let state_file = resolve_bounce_state_file(pol, cwd);
     for pv in &req.path_values {
         let forms = normalize_path_forms(pv, cwd);
         let base_low = pv.rsplit(['/', '\\']).next().unwrap_or(pv).to_ascii_lowercase();
@@ -1988,17 +2124,28 @@ fn evaluate_g5_prompt_budget(
             .or_else(|| pol.prompt_budgets.get(&base_low).copied());
         if let Some(b) = budget {
             let fs_path = resolve_target_fs_path(pv, cwd);
+            let target_key = fs_path.to_string_lossy().to_ascii_lowercase();
             let (new_text, old_bytes_vec) = match project_write_buffer_for_path(req, &fs_path) {
                 Ok(Some(pair)) => pair,
                 Ok(None) => continue,
                 Err(err_msg) => {
-                    return Some(format!(
+                    let msg = format!(
                         "[G5:PROMPT_BUDGET_EXCEEDED] Target {pv:?} edit projection failed ({err_msg})."
+                    );
+                    return Some(format_g5_denial_with_bounce(
+                        msg,
+                        pv,
+                        pol,
+                        state_file.as_deref(),
+                        &target_key,
                     ));
                 }
             };
             let new_bytes = new_text.len();
             let same = old_bytes_vec == new_text.as_bytes();
+            if same {
+                continue;
+            }
             let (allowed, verdict) = evaluate_ratchet_cell(
                 old_bytes_vec.len(),
                 new_bytes,
@@ -2007,13 +2154,27 @@ fn evaluate_g5_prompt_budget(
                 pol.allow_flat_rewrite,
             );
             if !allowed {
-                return Some(format!(
+                let msg = format!(
                     "[G5:PROMPT_BUDGET_EXCEEDED] Target {pv:?} ({new_bytes} B) violates prompt budget ({b} B, verdict={verdict:?})."
+                );
+                return Some(format_g5_denial_with_bounce(
+                    msg,
+                    pv,
+                    pol,
+                    state_file.as_deref(),
+                    &target_key,
                 ));
             }
             if let Some(evap_reason) = check_g5_rule_conservation(pv, &forms, &new_text, pol, cwd) {
-                return Some(evap_reason);
+                return Some(format_g5_denial_with_bounce(
+                    evap_reason,
+                    pv,
+                    pol,
+                    state_file.as_deref(),
+                    &target_key,
+                ));
             }
+            let _ = update_prompt_bounce_counter(state_file.as_deref(), &target_key, false);
         }
     }
     None

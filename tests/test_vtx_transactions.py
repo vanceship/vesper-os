@@ -36,9 +36,8 @@ import tempfile
 import unittest
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from tests._loader import REPO_ROOT, load_vesper_module
+from tests._loader import REPO_ROOT
 
-VESPER_PY = REPO_ROOT / "python" / "vesper.py"
 SYS_PATH_CLEAN = "/usr/bin:/bin:/usr/sbin:/sbin"
 
 
@@ -124,28 +123,24 @@ class TestVtxLayer25Transactions(unittest.TestCase):
             env.update(extra)
         return env
 
+    def _require_rust_bin(self) -> Path:
+        if self._SHARED_RUST_BIN is None:
+            raise unittest.SkipTest("Compiled Rust binary unavailable on this runner")
+        return self._SHARED_RUST_BIN
+
     def _iter_engines(self) -> List[Tuple[str, List[str], Dict[str, str]]]:
-        engines: List[Tuple[str, List[str], Dict[str, str]]] = [
+        rust_bin = self._require_rust_bin()
+        return [
             (
-                "python_portable",
-                [sys.executable, "-B", str(VESPER_PY)],
-                self._clean_env({"VESPER_RUST_BIN": "disabled"}),
+                "rust_native",
+                [str(rust_bin)],
+                self._clean_env({"VESPER_VTX_NO_LOG_QUERY": "1"}),
             )
         ]
-        if self._SHARED_RUST_BIN is not None:
-            engines.append(
-                (
-                    "rust_native",
-                    [str(self._SHARED_RUST_BIN)],
-                    self._clean_env({"VESPER_PYTHON_BIN": "disabled"}),
-                )
-            )
-        return engines
 
     def test_00_self_and_vtx_modules_pure_ascii_and_zero_time_sleep(self) -> None:
         targets = [
             Path(__file__),
-            REPO_ROOT / "python" / "02_kernel" / "vtx_portable.py",
             REPO_ROOT / "conformance" / "vtx_vectors.json",
             *sorted((REPO_ROOT / "crates" / "vesper" / "src" / "vtx").glob("*.rs")),
         ]
@@ -494,12 +489,9 @@ class TestVtxLayer25Transactions(unittest.TestCase):
 
         subprocess.run(["git", "add", ".gitignore", "src"], cwd=str(ws), check=True, capture_output=True)
 
-        if self._SHARED_RUST_BIN is not None:
-            cli = [str(self._SHARED_RUST_BIN)]
-            env = self._clean_env({"VESPER_PYTHON_BIN": "disabled", "VESPER_VTX_NO_LOG_QUERY": "1"})
-        else:
-            cli = [sys.executable, "-B", str(VESPER_PY)]
-            env = self._clean_env({"VESPER_RUST_BIN": "disabled"})
+        rust_bin = self._require_rust_bin()
+        cli = [str(rust_bin)]
+        env = self._clean_env({"VESPER_VTX_NO_LOG_QUERY": "1"})
 
         # Delete 400 tracked files (> --max-deletes 25) -> auto-breaker restores 1,000/1,000 files!
         del_script = (
@@ -527,54 +519,32 @@ class TestVtxLayer25Transactions(unittest.TestCase):
             self.assertTrue(fp.is_file(), msg=f"Missing restored file {rel}")
             self.assertEqual(_sha256_bytes(fp.read_bytes()), exp_sha)
 
-    def test_06_four_topologies_doctor_cap_backend_and_12_worker_flock_stress(self) -> None:
-        act_mod = load_vesper_module("vesper_vtx_act_probe", "03_guards/activation_manager.py")
-        bins = self._tmp / "topos"
-        t1, t2, t3_py, t3_rs, t3_rt, t4_rs = (
-            bins / "t1", bins / "t2", bins / "t3_py", bins / "t3_rs", bins / "t3_rt", bins / "t4_rs"
-        )
-        for d in (t1, t2, t3_py, t3_rs, t3_rt, t4_rs):
-            d.mkdir(parents=True, exist_ok=True)
+    def test_06_single_binary_doctor_cap_backend_and_12_worker_flock_stress(self) -> None:
+        rust_bin = self._require_rust_bin()
+        bin_dir = self._tmp / "single_bin_dir"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(rust_bin, bin_dir / "vesper")
+        exp_cap = "macos_seatbelt" if sys.platform == "darwin" else "portable_tx_gate"
+        tenv = self._clean_env({"PATH": f"{bin_dir}:{SYS_PATH_CLEAN}"})
 
-        py_shim = (
-            f"#!{sys.executable}\nimport sys\n"
-            f"sys.path.insert(0, {str(REPO_ROOT / 'python')!r})\n"
-            "import vesper\nsys.exit(vesper.main())\n"
-        )
-        for p in (t1 / "vesper", t3_py / "vesper"):
-            p.write_text(py_shim, encoding="ascii")
-            p.chmod(0o755)
-
-        topos: List[Tuple[str, Dict[str, str], str]] = [
-            (
-                "T1_python_only",
-                self._clean_env({"PATH": f"{t1}:{SYS_PATH_CLEAN}", "VESPER_RUST_BIN": "disabled"}),
-                "portable_tx_gate",
-            )
-        ]
-        if self._SHARED_RUST_BIN is not None:
-            exp_rs_cap = "macos_seatbelt" if sys.platform == "darwin" else "portable_tx_gate"
-            shutil.copy2(self._SHARED_RUST_BIN, t2 / "vesper")
-            shutil.copy2(self._SHARED_RUST_BIN, t3_rs / "vesper-rust")
-            shutil.copy2(self._SHARED_RUST_BIN, t4_rs / "vesper")
-            rscript = act_mod.render_hybrid_cli_router(t3_rs / "vesper-rust", t3_py / "vesper")
-            (t3_rt / "vesper").write_text(rscript, encoding="ascii")
-            (t3_rt / "vesper").chmod(0o755)
-
-            topos.extend([
-                ("T2_rust_only", self._clean_env({"PATH": f"{t2}:{SYS_PATH_CLEAN}", "VESPER_PYTHON_BIN": "disabled"}), exp_rs_cap),
-                ("T3a_py_first", self._clean_env({"PATH": f"{t3_py}:{t3_rs}:{SYS_PATH_CLEAN}", "VESPER_RUST_BIN": str(t3_rs / "vesper-rust")}), exp_rs_cap),
-                ("T3b_hybrid", self._clean_env({"PATH": f"{t3_rt}:{t3_rs}:{SYS_PATH_CLEAN}"}), exp_rs_cap),
-                ("T4_rust_first", self._clean_env({"PATH": f"{t4_rs}:{t3_py}:{SYS_PATH_CLEAN}"}), exp_rs_cap),
-            ])
-
-        for tname, tenv, exp_cap in topos:
-            with self.subTest(topology=tname):
-                tws = self._tmp / f"tws_{tname}"
-                tst = self._tmp / f"tst_{tname}"
+        for placement in ("root_flag", "subcmd_flag"):
+            with self.subTest(placement=placement):
+                tws = self._tmp / f"tws_{placement}"
+                tst = self._tmp / f"tst_{placement}"
                 tws.mkdir()
-                dp = subprocess.run(["vesper", "--state-dir", str(tst), "doctor", "--json"], cwd=str(tws), env=tenv, capture_output=True, text=True, check=True)
+                dp = subprocess.run(
+                    ["vesper", "--state-dir", str(tst), "doctor", "--json"]
+                    if placement == "root_flag"
+                    else ["vesper", "doctor", f"--state-dir={tst}", "--json"],
+                    cwd=str(tws),
+                    env=tenv,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
                 ddoc = json.loads(dp.stdout)
+                self.assertEqual(ddoc["engine"]["topology"], "single-binary")
+                self.assertNotIn("python_engine", ddoc["engine"])
                 self.assertEqual(ddoc["vtx_capability_backend"], exp_cap)
                 self.assertEqual(ddoc["engine"]["vtx_capability_backend"], exp_cap)
 
@@ -587,12 +557,8 @@ class TestVtxLayer25Transactions(unittest.TestCase):
 
         # 12-worker concurrent flock stress (48 transactions across 12 isolated workspaces sharing 1 state_dir)
         shared_st = self._tmp / "shared_12bot_state"
-        stress_cli = [str(self._SHARED_RUST_BIN)] if self._SHARED_RUST_BIN is not None else [sys.executable, "-B", str(VESPER_PY)]
-        stress_env = self._clean_env(
-            {"VESPER_PYTHON_BIN": "disabled", "VESPER_VTX_NO_LOG_QUERY": "1"}
-            if self._SHARED_RUST_BIN is not None
-            else {"VESPER_RUST_BIN": "disabled"}
-        )
+        stress_cli = [str(rust_bin)]
+        stress_env = self._clean_env({"VESPER_VTX_NO_LOG_QUERY": "1"})
         worker_dirs = []
         for w in range(12):
             wd = self._tmp / "workers" / f"w_{w:02d}"

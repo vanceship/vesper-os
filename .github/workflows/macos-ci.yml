@@ -14,118 +14,47 @@ concurrency:
 
 jobs:
   verify-macos:
-    name: macos-latest / Python 3.12
+    name: macos-latest Pure-Rust Single-Binary Gate
     runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.12 (dev/CI verification driver only)
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Run multi-core unit, archived lab, and conformance test suite
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          # Multi-core parallel pool + serial tail replacing serial unittest discover -s tests and discover -s contrib/labs/tests
-          python -B python/03_guards/fast_verify.py --tier 1 --no-rust --json > "$RUNNER_TEMP/fast_verify.json"
-          python -B - << 'PYEOF'
-          import json, os
-          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "fast_verify.json"), encoding="utf-8"))
-          assert d["ok"] is True, d
-          print(f"fast_verify Tier 1 OK in {d['total_elapsed_s']}s (workers={d['workers']})")
-          PYEOF
-
-      - name: Run Day-0 zero-privacy lint gate
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          python -B python/03_guards/privacy_lint.py --root . --json > "$RUNNER_TEMP/privacy_lint.json"
-          cat "$RUNNER_TEMP/privacy_lint.json"
-          python -B - << 'PYEOF'
-          import json, os
-          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "privacy_lint.json"), encoding="utf-8"))
-          assert d["ok"] is True and d["violation_count"] == 0, d
-          PYEOF
-
-      - name: Run documentation and version parity gate
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          python -B python/03_guards/doc_parity_lint.py --root . --json > "$RUNNER_TEMP/doc_parity_lint.json"
-          cat "$RUNNER_TEMP/doc_parity_lint.json"
-          python -B - << 'PYEOF'
-          import json, os
-          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "doc_parity_lint.json"), encoding="utf-8"))
-          assert d["ok"] is True and d["violation_count"] == 0, d
-          PYEOF
-
-      - name: Run vesper doctor self-check
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          python -B python/vesper.py doctor --json > "$RUNNER_TEMP/doctor.json"
-          cat "$RUNNER_TEMP/doctor.json"
-          python -B - << 'PYEOF'
-          import json, os
-          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "doctor.json"), encoding="utf-8"))
-          assert d["ok"] is True, d
-          PYEOF
-
-      - name: Verify offline zero-dependency wheel install and CLI
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          VENV_DIR="$RUNNER_TEMP/vesper_pkg_venv"
-          python -m venv "$VENV_DIR"
-          "$VENV_DIR/bin/python" -m pip install --no-index --no-cache-dir --no-build-isolation --no-deps --no-compile .
-          REPO_DIR="$PWD"
-          cd "$RUNNER_TEMP"
-          test "$("$VENV_DIR/bin/vesper" --version)" = "vesper 0.0.17"
-          "$VENV_DIR/bin/vesper" doctor --json > "$RUNNER_TEMP/pkg_doctor.json"
-          VESPER_RUST_BIN=disabled VESPER_STATE_DIR="$VENV_DIR/empty-state" \
-            "$VENV_DIR/bin/vesper" gain --json > "$VENV_DIR/gain.json"
-          VESPER_RUST_BIN=disabled VESPER_STATE_DIR="$VENV_DIR/empty-state" \
-            "$VENV_DIR/bin/vesper" card --svg "$VENV_DIR/card.svg" > /dev/null
-          "$VENV_DIR/bin/python" -B - "$VENV_DIR" << 'PYEOF'
-          import json, pathlib, stat, sys, xml.etree.ElementTree as ET
-          root = pathlib.Path(sys.argv[1])
-          gain = json.loads((root / "gain.json").read_text(encoding="utf-8"))
-          assert gain["has_events"] is False and set(gain["savings"].values()) == {0}, gain
-          card = root / "card.svg"
-          svg = card.read_bytes()
-          assert stat.S_IMODE(card.stat().st_mode) == 0o600 and svg.isascii()
-          assert ET.fromstring(svg).tag == "{http://www.w3.org/2000/svg}svg"
-          PYEOF
-          "$VENV_DIR/bin/python" -B - << 'PYEOF'
-          import json, os
-          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_doctor.json"), encoding="utf-8"))
-          assert d["ok"] is True, d
-          assert d["version"] == "0.0.17", d
-          scanned = d["checks"]["privacy_lint"]["scanned_files"]
-          assert scanned == 62, f"Unexpected scanned_files={scanned}"
-          print(f"Installed wheel doctor OK (scanned_files={scanned})")
-          PYEOF
-          "$VENV_DIR/bin/vesper" install-hooks --client claude-code --dry-run > "$RUNNER_TEMP/pkg_hooks.json"
-          "$VENV_DIR/bin/python" -B - << 'PYEOF'
-          import json, os
-          h = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "pkg_hooks.json"), encoding="utf-8"))
-          cmd = h["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-          assert "-B -S" in cmd and "redline_guard.py" in cmd, cmd
-          print("Installed hook command verified:", cmd)
-          PYEOF
-          cd "$REPO_DIR"
-          rm -rf "$VENV_DIR"
-
       - name: Set up Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Verify macOS arm64 single-binary tarball, checksum, and host lifecycle
+      - name: Run Day-0 zero-privacy and documentation parity gates
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
+          python -B scripts/privacy_lint.py --root . --json > "$RUNNER_TEMP/privacy_lint.json"
+          python -B scripts/doc_parity_lint.py --root . --json > "$RUNNER_TEMP/doc_parity_lint.json"
+          python -B - << 'PYEOF'
+          import json, os
+          for name in ("privacy_lint.json", "doc_parity_lint.json"):
+              d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], name), encoding="utf-8"))
+              assert d["ok"] is True and d["violation_count"] == 0, (name, d)
+          PYEOF
+
+      - name: Build arm64 single binary and run Tier-2 verification + Seatbelt & tarball lifecycle
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo test --locked
           CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo build --release --locked --bin vesper
-          VESPER_PREBUILT_RUST_BIN="$RUNNER_TEMP/cargo-target/release/vesper" \
-            python -B -m unittest -v tests.test_single_binary_lifecycle
+          test "$("$RUNNER_TEMP/cargo-target/release/vesper" --version)" = "vesper 0.0.17"
+          python -B scripts/fast_verify.py \
+            --tier 2 \
+            --rust-bin "$RUNNER_TEMP/cargo-target/release/vesper" \
+            --json > "$RUNNER_TEMP/fast_verify.json"
+          python -B - << 'PYEOF'
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "fast_verify.json"), encoding="utf-8"))
+          assert d["ok"] is True and d["version"] == "0.0.17", d
+          print(f"macOS Tier 2 OK in {d['total_elapsed_s']}s")
+          PYEOF

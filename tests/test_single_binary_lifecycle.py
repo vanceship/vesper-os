@@ -18,7 +18,6 @@ import unittest
 
 from tests._loader import REPO_ROOT
 
-VESPER_PY = REPO_ROOT / "python" / "vesper.py"
 PACKAGE_SCRIPT = REPO_ROOT / "scripts" / "package_release.py"
 INSTALL_SCRIPT = REPO_ROOT / "scripts" / "install.sh"
 
@@ -495,52 +494,94 @@ class TestSingleBinaryLifecycle(unittest.TestCase):
         self.assertFalse((purge_bin_dir / "vesper").exists())
         self.assertFalse((purge_copy_home / ".vesper").exists())
 
-    def test_04_symlink_refusal_exit_2_and_rust_python_lifecycle_symmetry(self) -> None:
+    def test_04_symlink_refusal_exit_2_and_four_group_porcelain_cli_contract(self) -> None:
         rust_bin = self._require_rust_bin()
-        py_cli = [sys.executable, "-B", str(VESPER_PY)]
 
-        for label, cli_prefix, extra_env in (
-            ("rust", [str(rust_bin)], {"VESPER_PYTHON_BIN": "disabled"}),
-            ("python", py_cli, {"VESPER_RUST_BIN": "disabled"}),
+        hdir = self.root / "sym_home_rust"
+        hdir.mkdir(mode=0o700)
+        outside = self.root / "outside_rust.json"
+        outside.write_text('{"secret": 1}\n', encoding="utf-8")
+        (hdir / ".claude").mkdir(mode=0o700)
+        os.symlink(str(outside), str(hdir / ".claude" / "settings.json"))
+
+        env = {
+            **os.environ,
+            "HOME": str(hdir),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        bad_act = subprocess.run(
+            [str(rust_bin), "activate", "--home", str(hdir), "--bin-path", "/usr/local/bin/vesper", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(bad_act.returncode, 2, msg=f"{bad_act.stdout} {bad_act.stderr}")
+        self.assertFalse(json.loads(bad_act.stdout)["ok"])
+        self.assertEqual(outside.read_text(encoding="utf-8"), '{"secret": 1}\n')
+
+        os.unlink(hdir / ".claude" / "settings.json")
+        ok_act = subprocess.run(
+            [str(rust_bin), "activate", "--home", str(hdir), "--bin-path", "/usr/local/bin/vesper", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ok_act.returncode, 0, msg=ok_act.stderr)
+        adoc = json.loads(ok_act.stdout)
+        self.assertEqual(adoc["action"], "activate")
+        self.assertTrue(adoc["targets"]["claude"]["changed"])
+        self.assertTrue(adoc["targets"]["cursor"]["changed"])
+
+        # Hidden `disable` alias executes identically to `deactivate`
+        ok_dis = subprocess.run(
+            [str(rust_bin), "disable", "--home", str(hdir), "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ok_dis.returncode, 0, msg=ok_dis.stderr)
+        self.assertEqual(json.loads(ok_dis.stdout)["action"], "deactivate")
+
+        # Porcelain `--help` exposes ONLY the 6 daily commands under the 4 product pillars
+        help_proc = subprocess.run(
+            [str(rust_bin), "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_proc.returncode, 0, msg=help_proc.stderr)
+        help_txt = help_proc.stdout
+        for pillar in (
+            "Lifecycle:",
+            "Health & Coverage:",
+            "Layer 2.5 Transactions & Recall:",
+            "Mechanical Rules Receipt:",
         ):
-            hdir = self.root / f"sym_home_{label}"
-            hdir.mkdir(mode=0o700)
-            outside = self.root / f"outside_{label}.json"
-            outside.write_text('{"secret": 1}\n', encoding="utf-8")
-            (hdir / ".claude").mkdir(mode=0o700)
-            os.symlink(str(outside), str(hdir / ".claude" / "settings.json"))
+            self.assertIn(pillar, help_txt)
+        visible_cmds = re.findall(r"(?m)^  ([a-z][a-z0-9_-]*)\b", help_txt)
+        self.assertEqual(
+            visible_cmds,
+            ["activate", "deactivate", "uninstall", "doctor", "tx", "rules"],
+            msg=f"Unexpected porcelain commands in --help:\n{help_txt}",
+        )
+        for hidden_cmd in ("hook", "exec", "page", "search", "rewind", "up", "card", "gain", "top", "__conformance"):
+            self.assertNotRegex(help_txt, rf"(?m)^  {re.escape(hidden_cmd)}\b")
 
-            env = {
-                **os.environ,
-                **extra_env,
-                "HOME": str(hdir),
-                "PYTHONDONTWRITEBYTECODE": "1",
-            }
-            bad_act = subprocess.run(
-                [*cli_prefix, "activate", "--home", str(hdir), "--bin-path", "/usr/local/bin/vesper", "--json"],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(bad_act.returncode, 2, msg=f"{label}: {bad_act.stdout} {bad_act.stderr}")
-            self.assertFalse(json.loads(bad_act.stdout)["ok"])
-            self.assertEqual(outside.read_text(encoding="utf-8"), '{"secret": 1}\n')
-
-            # Replace symlink with clean dir and verify Rust/Python JSON schema symmetry
-            os.unlink(hdir / ".claude" / "settings.json")
-            ok_act = subprocess.run(
-                [*cli_prefix, "activate", "--home", str(hdir), "--bin-path", "/usr/local/bin/vesper", "--json"],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(ok_act.returncode, 0, msg=f"{label}: {ok_act.stderr}")
-            adoc = json.loads(ok_act.stdout)
-            self.assertEqual(adoc["action"], "activate")
-            self.assertTrue(adoc["targets"]["claude"]["changed"])
-            self.assertTrue(adoc["targets"]["cursor"]["changed"])
+        # `--help-all` prints both the 6 porcelain commands and hidden plumbing commands
+        all_proc = subprocess.run(
+            [str(rust_bin), "--help-all"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(all_proc.returncode, 0, msg=all_proc.stderr)
+        for expected_cmd in ("activate", "deactivate", "uninstall", "doctor", "tx", "rules", "hook", "exec", "page", "search", "rewind", "up", "card", "top"):
+            self.assertRegex(all_proc.stdout, rf"(?m)^  {re.escape(expected_cmd)}\b")
 
 
 if __name__ == "__main__":

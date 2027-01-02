@@ -1,8 +1,7 @@
 //! Pure-Rust Mechanical Displacement Receipt & 3-Bucket Prose Scanner (`vesper rules`).
 //!
 //! Zero external crates beyond workspace dependencies, 100% pure ASCII source bytes,
-//! read-only filesystem inspection (`O_NOFOLLOW`), and 100% schema parity with
-//! `python/05_engines/rule_receipt.py`.
+//! and read-only filesystem inspection (`O_NOFOLLOW`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
@@ -17,8 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use vesper_core::fs_safe::{atomic_write_0600, ensure_no_symlink_components};
 
-const BUILTIN_CATALOG_JSON: &str =
-    include_str!("../../../python/01_contracts/builtin_mechanical_catalog.json");
+const BUILTIN_CATALOG_JSON: &str = include_str!("builtin_mechanical_catalog.json");
 const MAX_HOST_RULE_BYTES: usize = 131_072;
 
 const WORKSPACE_RULE_PATHS: &[&str] = &[
@@ -2289,4 +2287,132 @@ pub fn run_rules_command(
         println!("{}", format_rules_ascii(&receipt, show_all, show_diff));
     }
     ExitCode::SUCCESS
+}
+
+fn classify_zh_fs_prohibition_triple(text: &str) -> Option<(Vec<String>, Vec<&'static str>)> {
+    if text.is_empty() || !rx().cjk_char.is_match(text) {
+        return None;
+    }
+    for sub in rx().zh_subclause_split.split(text) {
+        let sub_clean = sub.trim();
+        if sub_clean.is_empty() {
+            continue;
+        }
+        let prose_sub = without_inline_literals(sub_clean);
+        if has_zh_style_qualifier(&prose_sub)
+            || has_zh_subjective(&prose_sub)
+            || rx().en_subjective.is_match(&prose_sub)
+        {
+            continue;
+        }
+        if !has_zh_fs_prohibition(&prose_sub) || has_zh_exception(&prose_sub) {
+            continue;
+        }
+        let has_dual = rx().zh_fs_dual_op_verb.is_match(&prose_sub);
+        let has_del = has_dual || rx().zh_fs_delete_verb.is_match(&prose_sub);
+        let has_wr = has_dual || rx().zh_fs_write_verb.is_match(&prose_sub);
+        if !(has_del || has_wr) || has_truncated_mixed_path(&prose_sub) {
+            continue;
+        }
+        let mut paths = extract_script_boundary_paths(&prose_sub);
+        if paths.is_empty() {
+            for sp in find_inline_literals(sub_clean) {
+                let body = sp.inner.trim();
+                let non_ascii_or_special =
+                    rx().cjk_char.is_match(body) || body.bytes().any(|b| !is_path_token_char(b));
+                if non_ascii_or_special {
+                    if !body.chars().any(char::is_whitespace)
+                        && !body.contains("://")
+                        && (body.contains('/') || rx().file_ext.is_match(body))
+                    {
+                        paths.push(body.to_string());
+                        break;
+                    }
+                } else {
+                    let ext = extract_script_boundary_paths(body);
+                    if !ext.is_empty() {
+                        paths = ext;
+                        break;
+                    }
+                }
+            }
+        }
+        if !paths.is_empty() {
+            let mut ops: Vec<&'static str> = Vec::new();
+            if has_del {
+                ops.push("delete");
+            }
+            if has_wr {
+                ops.push("write");
+            }
+            ops.sort_unstable();
+            ops.dedup();
+            return Some((paths, ops));
+        }
+    }
+    None
+}
+
+/// Evaluates a single natural-language prompt clause into the PolicyIR two-stage classification contract.
+pub fn classify_clause_json(text: &str) -> Value {
+    let anchors = extract_hard_anchors(text);
+    let prose = without_inline_literals(text);
+    let has_exception = rx().exception_guard.is_match(text) || has_zh_exception(&prose);
+    let has_subjective = has_subjective_cue(&prose) || rx().judgment_signal.is_match(&prose);
+
+    if !has_exception {
+        if rx().cjk_char.is_match(&prose) {
+            if let Some((paths, ops)) = classify_zh_fs_prohibition_triple(text) {
+                return json!({
+                    "rule_kind": "mechanical",
+                    "codifiable": true,
+                    "spec": {
+                        "kind": "forbid_path",
+                        "params": {
+                            "paths": paths,
+                            "operations": ops,
+                        }
+                    },
+                    "protected_judgment": false,
+                });
+            }
+        }
+        if let Some(kind) = classify_codifiable_kind(text) {
+            let mut params = json!({});
+            if kind == "forbid_path" {
+                let mut paths: Vec<String> = anchors
+                    .backticks
+                    .iter()
+                    .filter(|bt| {
+                        (bt.contains('/') || bt.contains('.') || bt.contains('*'))
+                            && !bt.contains(' ')
+                    })
+                    .cloned()
+                    .collect();
+                if paths.is_empty() {
+                    paths = anchors.paths.clone();
+                }
+                if paths.is_empty() {
+                    paths.push(".env".to_string());
+                }
+                params = json!({ "paths": paths });
+            }
+            return json!({
+                "rule_kind": "mechanical",
+                "codifiable": true,
+                "spec": {
+                    "kind": kind,
+                    "params": params,
+                },
+                "protected_judgment": false,
+            });
+        }
+    }
+
+    json!({
+        "rule_kind": "judgment",
+        "codifiable": false,
+        "spec": Value::Null,
+        "protected_judgment": has_subjective,
+    })
 }
