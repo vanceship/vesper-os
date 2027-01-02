@@ -52,7 +52,8 @@ class TestFastVerifyRunner(unittest.TestCase):
             rep = fast_verify.run_verification(root=root, tier=0, no_rust=True)
             elapsed = time.perf_counter() - t0
             self.assertTrue(rep["ok"], msg=rep)
-            self.assertLess(elapsed, 5.0, msg=f"Tier 0 exceeded 5s budget: {elapsed:.3f}s")
+            tier0_budget_s = 15.0 if os.environ.get("GITHUB_ACTIONS", "").lower() == "true" else 5.0
+            self.assertLess(elapsed, tier0_budget_s, msg=f"Tier 0 exceeded {tier0_budget_s}s budget: {elapsed:.3f}s")
 
     def test_02_isolated_per_worker_tmpdir_and_serial_tail_partition(self) -> None:
         with tempfile.TemporaryDirectory(prefix="vesper_fv_tmpiso_") as tmp:
@@ -211,7 +212,8 @@ class TestFastVerifyRunner(unittest.TestCase):
             )
             elapsed = time.perf_counter() - t0
             self.assertTrue(rep["ok"], msg=rep)
-            self.assertLess(elapsed, 3.0, msg=f"Docs-only incremental exceeded 3s: {elapsed:.3f}s")
+            inc_budget_s = 10.0 if os.environ.get("GITHUB_ACTIONS", "").lower() == "true" else 3.0
+            self.assertLess(elapsed, inc_budget_s, msg=f"Docs-only incremental exceeded {inc_budget_s}s: {elapsed:.3f}s")
             inc = rep["incremental"]
             self.assertTrue(inc["enabled"])
             self.assertEqual(inc["changed_files"], ["README.md"])

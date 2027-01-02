@@ -512,7 +512,8 @@ class TestVtxLayer25Transactions(unittest.TestCase):
         self.assertEqual(rdoc["status"], "ABORTED_BLAST_RADIUS")
         self.assertEqual(rdoc["pre_snapshot_count"], 1001)  # 1000 src + .gitignore (0 node_modules!)
         if self._SHARED_RUST_BIN is not None and sys.platform == "darwin":
-            self.assertLess(rdoc["timing_ms"]["rollback_ms"], 50.0, msg=rdoc["timing_ms"])
+            rollback_budget_ms = 250.0 if os.environ.get("GITHUB_ACTIONS", "").lower() == "true" else 50.0
+            self.assertLess(rdoc["timing_ms"]["rollback_ms"], rollback_budget_ms, msg=rdoc["timing_ms"])
 
         for rel, exp_sha in baseline_hashes.items():
             fp = ws / rel

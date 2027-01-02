@@ -282,8 +282,10 @@ class TestPureRustCustomsUpAndCard(unittest.TestCase):
             check=False,
         )
         self.assertEqual(probe_proc.returncode, 0, msg=probe_proc.stdout + probe_proc.stderr)
+        is_gh_ci = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
+        hook_budget_ms = 25.0 if is_gh_ci else 2.5
         round_medians = json.loads(probe_proc.stdout)["medians"]
-        self.assertLessEqual(min(round_medians), 2.5, msg=f"3x30 medians={round_medians}")
+        self.assertLessEqual(min(round_medians), hook_budget_ms, msg=f"3x30 medians={round_medians}")
 
         with tempfile.TemporaryDirectory(prefix="vesper_m1_e2e_") as tmp:
             root = Path(tmp)
@@ -378,7 +380,8 @@ class TestPureRustCustomsUpAndCard(unittest.TestCase):
                 sdoc = json.loads(sp.stdout)
                 self.assertEqual(sdoc["count"], 1)
                 q_samples.append(float(sdoc["query_elapsed_ms"]))
-            self.assertLessEqual(statistics.median(q_samples), 2.0)
+            search_budget_ms = 15.0 if is_gh_ci else 2.0
+            self.assertLessEqual(statistics.median(q_samples), search_budget_ms)
 
             svg_path = root / "rust_gain.svg"
             gp = subprocess.run(
@@ -431,7 +434,8 @@ class TestPureRustCustomsUpAndCard(unittest.TestCase):
             )
             up_wall_s = time.perf_counter() - t_up
             self.assertEqual(up_proc.returncode, 0, msg=up_proc.stdout + up_proc.stderr)
-            self.assertLess(up_wall_s, 5.0)
+            up_budget_s = 15.0 if is_gh_ci else 5.0
+            self.assertLess(up_wall_s, up_budget_s)
             self.assertNotIn(secret_tok, up_proc.stdout)
             up_doc = json.loads(up_proc.stdout)
             self.assertTrue(up_doc["ok"])

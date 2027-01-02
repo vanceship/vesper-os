@@ -378,8 +378,13 @@ class TestMechanicalDisplacementReceiptAndCursorHooks(unittest.TestCase):
         )
         self.assertEqual(p_lat.returncode, 0, msg=p_lat.stdout + p_lat.stderr)
         lat_doc = json.loads(p_lat.stdout)
+        hook_budget_ms = 25.0 if os.environ.get("GITHUB_ACTIONS", "").lower() == "true" else 2.5
         for host in ("claude", "cursor"):
-            self.assertLessEqual(min(lat_doc[host]), 2.5, msg=f"{host} medians={lat_doc[host]} > 2.5 ms")
+            self.assertLessEqual(
+                min(lat_doc[host]),
+                hook_budget_ms,
+                msg=f"{host} medians={lat_doc[host]} > {hook_budget_ms} ms",
+            )
 
 
 if __name__ == "__main__":

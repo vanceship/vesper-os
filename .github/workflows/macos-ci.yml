@@ -56,13 +56,25 @@ jobs:
           CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo test --workspace --locked
           CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo build --release --locked --bin vesper
           test "$("$RUNNER_TEMP/cargo-target/release/vesper" --version)" = "vesper 0.0.18"
+          set +e
           python -B scripts/fast_verify.py \
             --tier 2 \
             --rust-bin "$RUNNER_TEMP/cargo-target/release/vesper" \
             --json > "$RUNNER_TEMP/fast_verify.json"
-          python -B - << 'PYEOF'
-          import json, os
-          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "fast_verify.json"), encoding="utf-8"))
-          assert d["ok"] is True and d["version"] == "0.0.18", d
-          print(f"macOS Tier 2 OK in {d['total_elapsed_s']}s")
-          PYEOF
+          FV_RC=$?
+          set -e
+          python -B -c '
+          import json, os, pathlib, sys
+          rc = int(sys.argv[1])
+          p = pathlib.Path(os.environ["RUNNER_TEMP"]) / "fast_verify.json"
+          if not p.is_file() or p.stat().st_size == 0:
+              raise SystemExit(f"fast_verify produced no JSON report (rc={rc})")
+          d = json.loads(p.read_text(encoding="utf-8"))
+          if rc != 0 or not d.get("ok"):
+              for step in d.get("steps", []):
+                  if not step.get("ok"):
+                      print("FAILED STEP:", json.dumps(step, indent=2))
+              raise SystemExit(f"macOS Tier 2 failed (rc={rc}, ok={d.get(\"ok\")})")
+          assert d["version"] == "0.0.18", d
+          print(f"macOS Tier 2 OK in {d[\"total_elapsed_s\"]}s")
+          ' "$FV_RC"
