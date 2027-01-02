@@ -52,7 +52,7 @@ SERIAL_TAIL_ORDER: Tuple[str, ...] = (
 SERIAL_TAIL_SET: frozenset[str] = frozenset(SERIAL_TAIL_ORDER)
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]")
-_ALLOWED_README_NAV = "[\u7b80\u4f53\u4e2d\u6587](README.zh-CN.md)"
+_ALLOWED_ZH_NAV_RE = re.compile(r"\[\u7b80\u4f53\u4e2d\u6587\]\([^)\n]*\.zh-CN\.md\)")
 _RAN_TESTS_RE = re.compile(r"Ran\s+(\d+)\s+tests?\s+in\s+([0-9.]+)s")
 
 
@@ -125,11 +125,11 @@ def _check_pure_english_gate(root: Path, rust_bin: Optional[Path] = None) -> Ste
         if rel in seen_rels:
             continue
         seen_rels.add(rel)
-        if rel == "README.zh-CN.md":
+        if rel.endswith(".zh-CN.md"):
             continue
         txt = fpath.read_text(encoding="utf-8", errors="replace")
-        if rel == "README.md":
-            txt = txt.replace(_ALLOWED_README_NAV, "", 1)
+        if rel.endswith(".md"):
+            txt = _ALLOWED_ZH_NAV_RE.sub("", txt)
         hits = _CJK_RE.findall(txt)
         if hits:
             violations.append((rel, len(hits)))

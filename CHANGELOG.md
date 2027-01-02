@@ -1,6 +1,18 @@
 # Changelog
 
-All notable changes to **VesperOS** are documented in this file using slow-cadence `0.0.x` pre-1.0 SemVer (`0.0.1` through `0.0.18`).
+All notable changes to **VesperOS** are documented in this file using slow-cadence `0.0.x` pre-1.0 SemVer (`0.0.1` through `0.0.19`).
+
+## [0.0.19] - 2027-01-02
+
+### Added & Fixed
+- **Headless Cloud-Sandbox Guard Decoupling & 13-Command Shim Topology (`crates/vesper/src/main.rs`, `crates/vesper-ctx/src/lib.rs`, `crates/vesper/src/shims_cmd.rs`, `crates/vesper/src/lifecycle_cmd.rs`)**:
+  - Decoupled outbound `G1`--`G8` security enforcement from `VESPER_AGENT_MODE` output folding so `vesper exec` and POSIX command shims always enforce policy guards in clean `env -i` headless containers and CI runners while leaving stdout/stderr folding strictly opt-in.
+  - Added pure-Rust `vesper activate --shims` (`--bin-dir`, `--policy`, `--preset`, `--rule-ledger`, `--no-profile`) and `vesper shims` (`install`, `status`, `uninstall`, `exec`) covering all 13 write commands (`rm`, `mv`, `cp`, `dd`, `truncate`, `sed`, `tee`, `ln`, `install`, `rsync`, `patch`, `tar`, `unzip`) with PATH-safe non-recursive OS binary resolution.
+- **Linear `O(N)` Lookaround Lowering, `vesper rules verify [--fix]` & Full Pure-Rust Rule Lifecycle (`crates/vesper-guard/src/lookaround.rs`, `crates/vesper-guard/src/gates.rs`, `crates/vesper-guard/src/lib.rs`, `crates/vesper/src/rules_cmd.rs`)**:
+  - Added deterministic linear-time lookaround lowering (`patterns` + `except_patterns`) and domain-scoped `[G8:RULE_COMPILE_ERROR]` fail-closed enforcement so malformed command regexes deny shell execution with recovery hints without locking out non-command file operations or recovery commands.
+  - Added `vesper rules verify [--fix]` plus pure-Rust `vesper rules` `compile`, `apply`, `gate`, `promote`, `demote`, and `show` subcommands with seamless `v0.0.12` rule ledger compatibility (`crates/vesper/tests/field6_guard_rules_test.rs`).
+- **Pure-Rust Defense Integrity (`vesper audit`, `vesper harden`), Migration Docs & `v0.0.19` Retina Blueprints (`crates/vesper/src/defense_cmd.rs`, `docs/CLOUD_SANDBOX_SHIM_MIGRATION.md`, `docs/CLOUD_SANDBOX_SHIM_MIGRATION.zh-CN.md`, `docs/diagram_manifest.json`)**:
+  - Added `vesper audit` (`HEALTHY` / `DRIFTED` byte-level shim, policy, and ledger verification surfaced in `vesper doctor --json`) and `vesper harden` with honest `L1` POSIX `0444`/`0555` fallback inside unprivileged containers (`crates/vesper/tests/field6_shims_defense_test.rs`), published bilingual cloud-sandbox & migration guides, and re-rendered all 4 localized `v0.0.19` Retina Layer 2.5 architecture PNGs offline.
 
 ## [0.0.18] - 2027-01-02
 

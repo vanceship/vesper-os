@@ -1,6 +1,6 @@
-# VesperOS Single-Binary Install, Upgrade & Host Lifecycle Guide (`v0.0.18`)
+# VesperOS Single-Binary Install, Upgrade & Host Lifecycle Guide (`v0.0.19`)
 
-VesperOS (`v0.0.18`) ships as a 100% pure-Rust standalone executable (`vesper`) for **macOS Apple Silicon (`aarch64-apple-darwin`)** and **Linux x86_64 (`x86_64-unknown-linux-gnu`)**. Users need zero Python runtime or Rust toolchain installed to run VesperOS transactions (`vesper tx`), outbound guard hooks (`vesper hook`), lossless output paging (`vesper exec` / `vesper page` / `vesper search`), the 38-lock rule audit (`vesper rules`), health diagnostics (`vesper doctor`), or host lifecycle commands (`vesper activate`, `vesper deactivate`, `vesper uninstall`).
+VesperOS (`v0.0.19`) ships as a 100% pure-Rust standalone executable (`vesper`) for **macOS Apple Silicon (`aarch64-apple-darwin`)** and **Linux x86_64 (`x86_64-unknown-linux-gnu`)**. Users need zero Python runtime or Rust toolchain installed to run VesperOS transactions (`vesper tx`), outbound guard hooks (`vesper hook`), lossless output paging (`vesper exec` / `vesper page` / `vesper search`), the 38-lock rule audit (`vesper rules`), health diagnostics (`vesper doctor`), or host lifecycle commands (`vesper activate`, `vesper deactivate`, `vesper uninstall`).
 
 ---
 
@@ -8,16 +8,16 @@ VesperOS (`v0.0.18`) ships as a 100% pure-Rust standalone executable (`vesper`) 
 
 Every release publishes four top-level assets:
 
-- `vesper-v0.0.18-aarch64-apple-darwin.tar.gz`
-- `vesper-v0.0.18-x86_64-unknown-linux-gnu.tar.gz`
+- `vesper-v0.0.19-aarch64-apple-darwin.tar.gz`
+- `vesper-v0.0.19-x86_64-unknown-linux-gnu.tar.gz`
 - `install.sh` (POSIX `/bin/sh` installer, [`scripts/install.sh`](../scripts/install.sh))
 - `SHA256SUMS.txt` (SHA-256 digests covering both tarballs and `install.sh`)
 
 ### Standard Verified Download & Install
 
 ```sh
-curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.18/install.sh &&
-curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.18/SHA256SUMS.txt &&
+curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.19/install.sh &&
+curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.19/SHA256SUMS.txt &&
 (
   if command -v shasum >/dev/null 2>&1; then
     grep -E '^[0-9a-fA-F]{64} [ *]install[.]sh$' SHA256SUMS.txt | shasum -a 256 -c -
@@ -25,15 +25,15 @@ curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.18/SHA
     grep -E '^[0-9a-fA-F]{64} [ *]install[.]sh$' SHA256SUMS.txt | sha256sum -c -
   fi
 ) &&
-sh install.sh --version v0.0.18
+sh install.sh --version v0.0.19
 ```
 
 ### Offline / Air-Gapped Tarball Install
 
 ```sh
 sh install.sh \
-  --version v0.0.18 \
-  --tarball ./vesper-v0.0.18-aarch64-apple-darwin.tar.gz \
+  --version v0.0.19 \
+  --tarball ./vesper-v0.0.19-aarch64-apple-darwin.tar.gz \
   --checksums ./SHA256SUMS.txt \
   --bin-dir "$HOME/.local/bin"
 ```
@@ -85,7 +85,7 @@ vesper disable --host all --json
 
 ## 4. Upgrading Across Releases
 
-Re-running `sh install.sh --version v0.0.18` (or `sh install.sh --version v0.0.18 --activate`) performs an atomic same-directory binary swap (`cp` to `.vesper.tmp.$$` + `chmod 0755` + `mv -f`) into `~/.local/bin/vesper`:
+Re-running `sh install.sh --version v0.0.19` (or `sh install.sh --version v0.0.19 --activate`) performs an atomic same-directory binary swap (`cp` to `.vesper.tmp.$$` + `chmod 0755` + `mv -f`) into `~/.local/bin/vesper`:
 
 - Preserves 100% of existing `~/.vesper` CAS blobs, SQLite WAL state, and VTX undo history.
 - Preserves 100% of user custom keys in `~/.claude/settings.json` and `~/.cursor/hooks.json`.
@@ -125,7 +125,7 @@ cargo build --release --offline --bin vesper
 python3 -B scripts/package_release.py \
   --binary target/release/vesper \
   --target aarch64-apple-darwin \
-  --version 0.0.18 \
+  --version 0.0.19 \
   --out-dir /tmp/vesper-dist
 
 # 3. Run the 189/189 strict conformance oracle and Tier-2 verification suite

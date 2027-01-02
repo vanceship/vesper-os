@@ -526,9 +526,21 @@ fn is_pure_readonly_shell_fast(cmd: &str) -> bool {
     }
     matches!(
         exe.as_str(),
-        "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "stat" | "file" | "which" | "uname"
-            | "whoami" | "id" | "true" | "false"
+        "echo" | "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "stat" | "file" | "which"
+            | "uname" | "whoami" | "id" | "true" | "false"
     )
+}
+
+fn resolve_guard_home_vesper_dir() -> Option<PathBuf> {
+    let hv = env::var_os("VESPER_HOME_OVERRIDE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(|h| PathBuf::from(h).join(".vesper"))?;
+    if fs::symlink_metadata(&hv).is_ok() {
+        Some(hv)
+    } else {
+        None
+    }
 }
 
 fn has_g8_ledger_hint(req: &HookRequest, cwd: Option<&str>) -> bool {
@@ -547,8 +559,16 @@ fn has_g8_ledger_hint(req: &HookRequest, cwd: Option<&str>) -> bool {
     }
     if let Some(c) = cwd {
         let vdir = Path::new(c).join(".vesper");
-        if fs::symlink_metadata(vdir.join("rule_ledger.json")).is_ok()
-            || fs::symlink_metadata(vdir.join("protected_paths.json")).is_ok()
+        if fs::symlink_metadata(&vdir).is_ok()
+            && (fs::symlink_metadata(vdir.join("rule_ledger.json")).is_ok()
+                || fs::symlink_metadata(vdir.join("protected_paths.json")).is_ok())
+        {
+            return true;
+        }
+    }
+    if let Some(hv) = resolve_guard_home_vesper_dir() {
+        if fs::symlink_metadata(hv.join("rule_ledger.json")).is_ok()
+            || fs::symlink_metadata(hv.join("protected_paths.json")).is_ok()
         {
             return true;
         }
@@ -1470,6 +1490,12 @@ fn load_custom_policy(req: &HookRequest, cwd: Option<&str>) -> (Option<CustomPol
             candidates.push(auto_p.display().to_string());
         }
     }
+    if let Some(hv) = resolve_guard_home_vesper_dir() {
+        let home_auto = hv.join("protected_paths.json");
+        if fs::symlink_metadata(&home_auto).is_ok() {
+            candidates.push(home_auto.display().to_string());
+        }
+    }
 
     if candidates.is_empty() {
         if let Ok(pinned) = env::var("VESPER_POLICY_SHA256") {
@@ -2184,6 +2210,11 @@ fn evaluate_g5_prompt_budget(
 // G8 Zero-ACE Declarative `PolicyIR` Evaluator (`HG-064`)
 // ============================================================================
 
+use crate::lookaround::{
+    compile_g8_pattern, extract_shell_command_clauses, CompileStatusKind, CompiledG8Pattern,
+    LookaroundRewrite, PatternCompileError,
+};
+
 #[derive(Debug)]
 struct VerifiedG8Rule {
     rule_id: String,
@@ -2191,6 +2222,17 @@ struct VerifiedG8Rule {
     params: Value,
     ir_sha256: String,
     origin: String,
+    compiled_patterns: Vec<CompiledG8Pattern>,
+    compiled_excepts: Vec<CompiledG8Pattern>,
+    has_compound_shell_op: bool,
+    compile_error: Option<PatternCompileError>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleIrCompileInspection {
+    pub status: CompileStatusKind,
+    pub error: Option<PatternCompileError>,
+    pub suggested_rewrite: Option<LookaroundRewrite>,
 }
 
 pub fn canonical_json_sha256(val: &Value) -> String {
@@ -2238,7 +2280,7 @@ fn write_canonical_json(val: &Value, out: &mut Vec<u8>) {
     }
 }
 
-fn resolve_rule_ledger_path(policy: Option<&CustomPolicy>, cwd: Option<&str>) -> Option<PathBuf> {
+pub fn resolve_rule_ledger_path(policy: Option<&CustomPolicy>, cwd: Option<&str>) -> Option<PathBuf> {
     if let Some(pol) = policy {
         if let Some(rlp) = &pol.rule_ledger_path {
             let cand = resolve_target_fs_path(rlp, cwd);
@@ -2259,10 +2301,27 @@ fn resolve_rule_ledger_path(policy: Option<&CustomPolicy>, cwd: Option<&str>) ->
             return Some(cand);
         }
     }
+    if let Some(hv) = resolve_guard_home_vesper_dir() {
+        let home_cand = hv.join("rule_ledger.json");
+        if fs::symlink_metadata(&home_cand).is_ok() {
+            return Some(home_cand);
+        }
+    }
     None
 }
 
-fn validate_g8_ir_params(kind: &str, params_obj: &Map<String, Value>) -> Result<(), &'static str> {
+fn validate_g8_ir_structure(kind: &str, params_obj: &Map<String, Value>) -> Result<(), &'static str> {
+    if let Some(exc) = params_obj.get("except_patterns") {
+        let arr = exc
+            .as_array()
+            .ok_or("except_patterns must be an array of strings")?;
+        if !arr
+            .iter()
+            .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        {
+            return Err("except_patterns items must be non-empty strings");
+        }
+    }
     match kind {
         "require_file_exists" => Ok(()),
         "forbid_path" => {
@@ -2282,12 +2341,8 @@ fn validate_g8_ir_params(kind: &str, params_obj: &Map<String, Value>) -> Result<
                 .and_then(Value::as_array)
                 .filter(|a| !a.is_empty())
                 .ok_or("forbid_command_pattern requires non-empty patterns array")?;
-            for item in arr {
-                let p = item.as_str().filter(|s| !s.is_empty()).ok_or("invalid command regex")?;
-                RegexBuilder::new(p)
-                    .case_insensitive(true)
-                    .build()
-                    .map_err(|_| "uncompilable command regex")?;
+            if !arr.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty())) {
+                return Err("forbid_command_pattern patterns must be non-empty strings");
             }
             Ok(())
         }
@@ -2307,9 +2362,8 @@ fn validate_g8_ir_params(kind: &str, params_obj: &Map<String, Value>) -> Result<
                 .and_then(Value::as_array)
                 .filter(|a| !a.is_empty())
                 .ok_or("forbid_regex_in_files requires non-empty patterns array")?;
-            for item in arr {
-                let p = item.as_str().filter(|s| !s.is_empty()).ok_or("invalid file regex")?;
-                Regex::new(p).map_err(|_| "uncompilable file regex")?;
+            if !arr.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty())) {
+                return Err("forbid_regex_in_files patterns must be non-empty strings");
             }
             if let Some(ig) = params_obj.get("include_globs") {
                 let g_arr = ig.as_array().ok_or("include_globs must be an array")?;
@@ -2334,6 +2388,227 @@ fn validate_g8_ir_params(kind: &str, params_obj: &Map<String, Value>) -> Result<
     }
 }
 
+fn is_regex_styled_path_pattern(s: &str) -> bool {
+    s.starts_with('^')
+        || s.ends_with('$')
+        || s.contains("(?")
+        || s.contains("\\s")
+        || s.contains("\\d")
+        || s.contains("\\b")
+        || (s.contains('(') && s.contains(')'))
+        || (s.contains('[') && s.contains(']'))
+}
+
+fn compile_rule_regex_set(
+    kind: &str,
+    params_obj: &Map<String, Value>,
+) -> (
+    Vec<CompiledG8Pattern>,
+    Vec<CompiledG8Pattern>,
+    RuleIrCompileInspection,
+) {
+    let icase = kind != "forbid_regex_in_files";
+    let mut compiled_pats = Vec::new();
+    let mut compiled_excs = Vec::new();
+    let mut overall = CompileStatusKind::Ok;
+    let mut agg_rewrite = LookaroundRewrite::default();
+    let mut has_rewrite = false;
+    let mut can_rewrite_all = true;
+
+    let pat_list: Vec<&str> = match kind {
+        "forbid_command_pattern" | "forbid_regex_in_files" => params_obj
+            .get("patterns")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default(),
+        "forbid_path" => params_obj
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| is_regex_styled_path_pattern(s))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+
+    if let Some(existing_excs) = params_obj.get("except_patterns").and_then(Value::as_array) {
+        for raw_e in existing_excs.iter().filter_map(Value::as_str) {
+            agg_rewrite.except_patterns.push(raw_e.to_string());
+        }
+    }
+
+    for raw_p in pat_list {
+        match compile_g8_pattern(raw_p, icase) {
+            Ok((cp, st, rw_opt)) => {
+                compiled_pats.push(cp);
+                if st == CompileStatusKind::LoweredLookaround {
+                    overall = CompileStatusKind::LoweredLookaround;
+                    has_rewrite = true;
+                    if let Some(rw) = rw_opt {
+                        for np in rw.patterns {
+                            if !agg_rewrite.patterns.contains(&np) {
+                                agg_rewrite.patterns.push(np);
+                            }
+                        }
+                        for ne in rw.except_patterns {
+                            if !agg_rewrite.except_patterns.contains(&ne) {
+                                agg_rewrite.except_patterns.push(ne);
+                            }
+                        }
+                    } else {
+                        can_rewrite_all = false;
+                    }
+                } else if !agg_rewrite.patterns.iter().any(|x| x == raw_p) {
+                    agg_rewrite.patterns.push(raw_p.to_string());
+                }
+            }
+            Err(err) => {
+                return (
+                    Vec::new(),
+                    Vec::new(),
+                    RuleIrCompileInspection {
+                        status: CompileStatusKind::InvalidRegex,
+                        error: Some(err),
+                        suggested_rewrite: None,
+                    },
+                );
+            }
+        }
+    }
+
+    if let Some(exc_arr) = params_obj.get("except_patterns").and_then(Value::as_array) {
+        for raw_e in exc_arr.iter().filter_map(Value::as_str) {
+            if kind == "forbid_path" && !is_regex_styled_path_pattern(raw_e) {
+                continue;
+            }
+            match compile_g8_pattern(raw_e, icase) {
+                Ok((cp, st, _)) => {
+                    compiled_excs.push(cp);
+                    if st == CompileStatusKind::LoweredLookaround
+                        && overall == CompileStatusKind::Ok
+                    {
+                        overall = CompileStatusKind::LoweredLookaround;
+                        can_rewrite_all = false;
+                    }
+                }
+                Err(err) => {
+                    return (
+                        Vec::new(),
+                        Vec::new(),
+                        RuleIrCompileInspection {
+                            status: CompileStatusKind::InvalidRegex,
+                            error: Some(err),
+                            suggested_rewrite: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let suggested_rewrite = if has_rewrite && can_rewrite_all && !agg_rewrite.patterns.is_empty() {
+        Some(agg_rewrite)
+    } else {
+        None
+    };
+
+    (
+        compiled_pats,
+        compiled_excs,
+        RuleIrCompileInspection {
+            status: overall,
+            error: None,
+            suggested_rewrite,
+        },
+    )
+}
+
+/// Inspects a G8 rule IR (`kind` + `params`) and returns its compile status, exact syntax offset on
+/// error, and lookaround-free rewrite suggestion when Python lookaround is detected.
+pub fn inspect_rule_ir_compile(
+    kind: &str,
+    params_obj: &Map<String, Value>,
+) -> RuleIrCompileInspection {
+    if let Err(msg) = validate_g8_ir_structure(kind, params_obj) {
+        return RuleIrCompileInspection {
+            status: CompileStatusKind::InvalidRegex,
+            error: Some(PatternCompileError {
+                reason: msg.to_string(),
+                offset: 0,
+            }),
+            suggested_rewrite: None,
+        };
+    }
+    let (_, _, insp) = compile_rule_regex_set(kind, params_obj);
+    insp
+}
+
+fn rule_domain_for_kind(kind: &str) -> &'static str {
+    match kind {
+        "forbid_command_pattern" => "command",
+        _ => "path_write",
+    }
+}
+
+fn format_g8_rule_compile_error(rule_id: &str, domain: &str, reason: &str) -> String {
+    let clean_reason = reason.replace('"', "'");
+    format!(
+        "[G8:RULE_COMPILE_ERROR] rule={rule_id} domain={domain} detail=\"verified rule pattern failed compilation ({clean_reason}); blocked fail-closed in {domain} domain\" fix=\"vesper rules verify --fix\" or \"vesper rules demote --rule-id {rule_id}\""
+    )
+}
+
+pub fn is_vesper_self_heal_command(cmd: &str) -> bool {
+    let t = cmd.trim();
+    if t.is_empty()
+        || t.bytes().any(|b| {
+            matches!(
+                b,
+                b';' | b'|' | b'&' | b'`' | b'$' | b'>' | b'<' | b'\n' | b'\r' | b'(' | b')'
+            )
+        })
+    {
+        return false;
+    }
+    let words: Vec<&str> = t.split_whitespace().collect();
+    let Some(first) = words.first().copied() else {
+        return false;
+    };
+    if first.contains("..") {
+        return false;
+    }
+    let exe = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first);
+    if exe != "vesper" {
+        return false;
+    }
+    let mut idx = 1usize;
+    while idx < words.len() {
+        let w = words[idx];
+        if w == "--state-dir" {
+            idx += 2;
+        } else if w.starts_with("--state-dir=") || w == "--json" {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    match words.get(idx).copied() {
+        Some("doctor" | "status") => true,
+        Some("rules") => match words.get(idx + 1).copied() {
+            None => true,
+            Some(sub) if sub.starts_with('-') => true,
+            Some("verify" | "demote" | "list" | "show" | "report" | "scan" | "gate") => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn load_verified_g8_rules(ledger_path: &Path) -> Result<Vec<VerifiedG8Rule>, String> {
     let raw = read_bytes_nofollow(ledger_path).map_err(|e| {
         format!(
@@ -2354,9 +2629,18 @@ fn load_verified_g8_rules(ledger_path: &Path) -> Result<Vec<VerifiedG8Rule>, Str
     if obj.get("schema_version").and_then(Value::as_str) != Some("1.0") {
         return Err("[G8:INTEGRITY_DRIFT] rule=<ledger> detail=invalid schema_version fix=vesper rules verify".to_string());
     }
-    let Some(rules_arr) = obj.get("rules").and_then(Value::as_array) else {
+    let Some(rules_val) = obj.get("rules") else {
         return Err("[G8:INTEGRITY_DRIFT] rule=<ledger> detail=missing rules list fix=vesper rules verify".to_string());
     };
+    let Some(rules_arr) = rules_val.as_array() else {
+        return Err("[G8:INTEGRITY_DRIFT] rule=<ledger> detail=missing rules list fix=vesper rules verify".to_string());
+    };
+    if let Some(ledger_sha) = obj.get("ledger_sha256").and_then(Value::as_str) {
+        let actual_lsha = canonical_json_sha256(rules_val);
+        if ledger_sha != actual_lsha {
+            return Err("[G8:INTEGRITY_DRIFT] rule=<ledger> detail=ledger_sha256 mismatch fix=vesper rules verify".to_string());
+        }
+    }
 
     let mut out = Vec::new();
     for (idx, entry) in rules_arr.iter().enumerate() {
@@ -2439,11 +2723,23 @@ fn load_verified_g8_rules(ledger_path: &Path) -> Result<Vec<VerifiedG8Rule>, Str
                 "[G8:INTEGRITY_DRIFT] rule={rule_id} detail=params must be object fix=vesper rules verify"
             ));
         };
-        if let Err(p_err) = validate_g8_ir_params(kind, params_obj) {
+        if let Err(p_err) = validate_g8_ir_structure(kind, params_obj) {
             return Err(format!(
                 "[G8:INTEGRITY_DRIFT] rule={rule_id} detail={p_err} fix=vesper rules verify"
             ));
         }
+        let (compiled_patterns, compiled_excepts, insp) = compile_rule_regex_set(kind, params_obj);
+        let has_compound_shell_op = params_obj
+            .get("patterns")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().filter_map(Value::as_str).any(|p| {
+                    p.contains("\\|")
+                        || p.contains(';')
+                        || p.contains('&')
+                        || p.contains('\n')
+                })
+            });
         let origin = if e_obj.get("origin").and_then(Value::as_str) == Some("pure_spec") {
             "pure_spec".to_string()
         } else {
@@ -2455,9 +2751,95 @@ fn load_verified_g8_rules(ledger_path: &Path) -> Result<Vec<VerifiedG8Rule>, Str
             params: params.clone(),
             ir_sha256: recorded_sha.to_string(),
             origin,
+            compiled_patterns,
+            compiled_excepts,
+            has_compound_shell_op,
+            compile_error: insp.error,
         });
     }
     Ok(out)
+}
+
+fn command_violates_compiled_rule(rule: &VerifiedG8Rule, cmd_text: &str) -> bool {
+    let matches_violation = |sample: &str| -> bool {
+        rule.compiled_patterns.iter().any(|p| p.is_match(sample))
+            && !rule.compiled_excepts.iter().any(|e| e.is_match(sample))
+    };
+    let clauses = extract_shell_command_clauses(cmd_text);
+    for cl in &clauses {
+        if matches_violation(cl) {
+            return true;
+        }
+    }
+    if clauses.len() <= 1 || rule.has_compound_shell_op {
+        if matches_violation(cmd_text) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluates G8 `forbid_command_pattern` rules against a shim-normalized basename command line.
+pub fn evaluate_g8_command_patterns_for_shim(
+    base_cmd: &str,
+    cwd: Option<&str>,
+) -> Option<String> {
+    if is_vesper_self_heal_command(base_cmd) {
+        return None;
+    }
+    let dummy_req = HookRequest {
+        host: HostProtocol::Generic,
+        event: HookEventKind::PreToolUse,
+        tool_name: Some("Bash".to_string()),
+        command_key: Some("command".to_string()),
+        command: Some(base_cmd.to_string()),
+        target_path: None,
+        path_values: Vec::new(),
+        content: None,
+        model_param: None,
+        original_tool_input: None,
+        cwd: cwd.map(str::to_owned),
+        run_mode: None,
+        unattended: Some(true),
+        actor_role: None,
+        protected_paths_file: None,
+        stop_hook_active: false,
+        assistant_message: None,
+        termination_reason: None,
+        execution_num: None,
+    };
+    let (policy_opt, _) = load_custom_policy(&dummy_req, cwd);
+    let ledger_path = resolve_rule_ledger_path(policy_opt.as_ref(), cwd)?;
+    let rules = match load_verified_g8_rules(&ledger_path) {
+        Ok(r) => r,
+        Err(drift) => return Some(drift),
+    };
+    for rule in &rules {
+        if rule.kind != "forbid_command_pattern" {
+            continue;
+        }
+        if let Some(err) = &rule.compile_error {
+            return Some(format_g8_rule_compile_error(
+                &rule.rule_id,
+                "command",
+                &err.reason,
+            ));
+        }
+        if command_violates_compiled_rule(rule, base_cmd) {
+            let preview: String = base_cmd.replace(['\n', '\r'], " ").chars().take(80).collect();
+            let sha8 = &rule.ir_sha256[..rule.ir_sha256.len().min(8)];
+            return Some(format!(
+                "[G8:CRYSTALLIZED_RULE_VIOLATION] rule={} kind={} target={} ir={} origin={} hint=vesper rules show {}",
+                rule.rule_id,
+                rule.kind,
+                if preview.trim().is_empty() { "<command>" } else { preview.trim() },
+                sha8,
+                rule.origin,
+                rule.rule_id
+            ));
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2473,6 +2855,15 @@ fn evaluate_g8_gate(
     shell_del: &[String],
     shell_dir_p: &[String],
 ) -> Option<String> {
+    let self_heal_cmd = is_shell
+        && req
+            .command
+            .as_deref()
+            .is_some_and(is_vesper_self_heal_command);
+    if self_heal_cmd {
+        return None;
+    }
+
     let ledger_path = resolve_rule_ledger_path(policy, cwd)?;
     let rules = match load_verified_g8_rules(&ledger_path) {
         Ok(r) => r,
@@ -2501,6 +2892,12 @@ fn evaluate_g8_gate(
     all_wr.extend(shell_dir_p.iter().cloned());
     all_del.extend(shell_del.iter().cloned());
 
+    let is_path_mutation_domain = is_write_tool
+        || is_delete_tool
+        || !all_wr.is_empty()
+        || !all_del.is_empty()
+        || !shell_dir_p.is_empty();
+
     let fmt_violation = |r: &VerifiedG8Rule, tgt: &str| -> String {
         let clean = tgt.replace(['\n', '\r'], " ");
         let clean = clean.trim();
@@ -2517,23 +2914,28 @@ fn evaluate_g8_gate(
     };
 
     for rule in &rules {
+        if let Some(err) = &rule.compile_error {
+            let domain = rule_domain_for_kind(&rule.kind);
+            if (domain == "command" && is_shell)
+                || (domain == "path_write" && is_path_mutation_domain)
+            {
+                return Some(format_g8_rule_compile_error(
+                    &rule.rule_id,
+                    domain,
+                    &err.reason,
+                ));
+            }
+            continue;
+        }
+
         match rule.kind.as_str() {
             "require_file_exists" => continue,
             "forbid_command_pattern" => {
                 if is_shell {
                     if let Some(cmd_text) = req.command.as_deref() {
-                        if let Some(pats) = rule.params.get("patterns").and_then(Value::as_array) {
-                            for p in pats.iter().filter_map(Value::as_str) {
-                                let matched = RegexBuilder::new(p)
-                                    .case_insensitive(true)
-                                    .build()
-                                    .map(|rx| rx.is_match(cmd_text))
-                                    .unwrap_or(true);
-                                if matched {
-                                    let preview: String = cmd_text.chars().take(80).collect();
-                                    return Some(fmt_violation(rule, &preview));
-                                }
-                            }
+                        if command_violates_compiled_rule(rule, cmd_text) {
+                            let preview: String = cmd_text.chars().take(80).collect();
+                            return Some(fmt_violation(rule, &preview));
                         }
                     }
                 }
@@ -2543,24 +2945,70 @@ fn evaluate_g8_gate(
                     continue;
                 };
                 let pats: Vec<&str> = pats_arr.iter().filter_map(Value::as_str).collect();
+                let exc_pats: Vec<&str> = rule
+                    .params
+                    .get("except_patterns")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
                 let ops = rule.params.get("operations").and_then(Value::as_array);
                 let chk_wr = ops.is_none_or(|a| a.iter().any(|v| v.as_str() == Some("write")));
                 let chk_del = ops.is_none_or(|a| a.iter().any(|v| v.as_str() == Some("delete")));
 
+                let is_path_exempt = |tgt: &str| -> bool {
+                    if exc_pats.is_empty() && rule.compiled_excepts.is_empty() {
+                        return false;
+                    }
+                    if !exc_pats.is_empty()
+                        && (g8_path_matches(tgt, &exc_pats, cwd)
+                            || g8_glob_matches(tgt, &exc_pats, cwd))
+                    {
+                        return true;
+                    }
+                    if !rule.compiled_excepts.is_empty() {
+                        let forms = normalize_path_forms(tgt, cwd);
+                        if forms
+                            .iter()
+                            .any(|f| rule.compiled_excepts.iter().any(|rx| rx.is_match(f)))
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                };
+
+                let matches_forbid_path = |tgt: &str, check_dir_encompass: bool| -> bool {
+                    if is_path_exempt(tgt) {
+                        return false;
+                    }
+                    if g8_path_matches(tgt, &pats, cwd)
+                        || g8_glob_matches(tgt, &pats, cwd)
+                        || (check_dir_encompass && g8_dir_encompasses_pat(tgt, &pats, cwd))
+                    {
+                        return true;
+                    }
+                    if !rule.compiled_patterns.is_empty() {
+                        let forms = normalize_path_forms(tgt, cwd);
+                        if forms
+                            .iter()
+                            .any(|f| rule.compiled_patterns.iter().any(|rx| rx.is_match(f)))
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                };
+
                 if chk_del {
                     for tgt in &all_del {
-                        if g8_path_matches(tgt, &pats, cwd)
-                            || g8_dir_encompasses_pat(tgt, &pats, cwd)
-                        {
+                        if matches_forbid_path(tgt, true) {
                             return Some(fmt_violation(rule, tgt));
                         }
                     }
                 }
                 if chk_wr {
                     for tgt in &all_wr {
-                        if g8_path_matches(tgt, &pats, cwd)
-                            || (shell_dir_p.contains(tgt) && g8_dir_encompasses_pat(tgt, &pats, cwd))
-                        {
+                        if matches_forbid_path(tgt, shell_dir_p.contains(tgt)) {
                             return Some(fmt_violation(rule, tgt));
                         }
                     }
@@ -2592,42 +3040,37 @@ fn evaluate_g8_gate(
             }
             "forbid_regex_in_files" => {
                 if is_write_tool {
-                    if let Some(pats) = rule.params.get("patterns").and_then(Value::as_array) {
-                        let inc_globs: Vec<&str> = rule
-                            .params
-                            .get("include_globs")
-                            .or_else(|| rule.params.get("paths"))
-                            .and_then(Value::as_array)
-                            .map(|a| a.iter().filter_map(Value::as_str).collect())
-                            .unwrap_or_default();
-                        let exc_globs: Vec<&str> = rule
-                            .params
-                            .get("exclude_globs")
-                            .and_then(Value::as_array)
-                            .map(|a| a.iter().filter_map(Value::as_str).collect())
-                            .unwrap_or_default();
+                    let inc_globs: Vec<&str> = rule
+                        .params
+                        .get("include_globs")
+                        .or_else(|| rule.params.get("paths"))
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let exc_globs: Vec<&str> = rule
+                        .params
+                        .get("exclude_globs")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
 
-                        for pv in &req.path_values {
-                            if !inc_globs.is_empty() && !g8_glob_matches(pv, &inc_globs, cwd) {
-                                continue;
-                            }
-                            if !exc_globs.is_empty() && g8_glob_matches(pv, &exc_globs, cwd) {
-                                continue;
-                            }
-                            let fs_path = resolve_target_fs_path(pv, cwd);
-                            let content = match project_write_buffer_for_path(req, &fs_path) {
-                                Ok(Some((c, _))) => c,
-                                Ok(None) => continue,
-                                Err(_) => return Some(fmt_violation(rule, pv)),
-                            };
-                            for p in pats.iter().filter_map(Value::as_str) {
-                                let hit = Regex::new(p)
-                                    .map(|rx| rx.is_match(&content))
-                                    .unwrap_or(true);
-                                if hit {
-                                    return Some(fmt_violation(rule, pv));
-                                }
-                            }
+                    for pv in &req.path_values {
+                        if !inc_globs.is_empty() && !g8_glob_matches(pv, &inc_globs, cwd) {
+                            continue;
+                        }
+                        if !exc_globs.is_empty() && g8_glob_matches(pv, &exc_globs, cwd) {
+                            continue;
+                        }
+                        let fs_path = resolve_target_fs_path(pv, cwd);
+                        let content = match project_write_buffer_for_path(req, &fs_path) {
+                            Ok(Some((c, _))) => c,
+                            Ok(None) => continue,
+                            Err(_) => return Some(fmt_violation(rule, pv)),
+                        };
+                        let hit = rule.compiled_patterns.iter().any(|rx| rx.is_match(&content))
+                            && !rule.compiled_excepts.iter().any(|ex| ex.is_match(&content));
+                        if hit {
+                            return Some(fmt_violation(rule, pv));
                         }
                     }
                 }

@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 sys.dont_write_bytecode = True
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_VERSION = "0.0.18"
+DEFAULT_VERSION = "0.0.19"
 POSITIONING_LABEL = "Layer 2.5 Bidirectional Chokepoint Customs"
 
 CHROME_CANDIDATES: Tuple[str, ...] = (

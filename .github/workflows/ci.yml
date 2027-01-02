@@ -63,7 +63,7 @@ jobs:
           '
           CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo test --workspace --locked
           CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target" cargo build --release --locked --bin vesper
-          test "$("$RUNNER_TEMP/cargo-target/release/vesper" --version)" = "vesper 0.0.18"
+          test "$("$RUNNER_TEMP/cargo-target/release/vesper" --version)" = "vesper 0.0.19"
 
       - name: Run strict 189-vector conformance oracle, parallel black-box suite, and tarball install smoke
         env:
@@ -87,6 +87,6 @@ jobs:
                   if not step.get("ok"):
                       print("FAILED STEP:", json.dumps(step, indent=2))
               raise SystemExit(1)
-          assert d["version"] == "0.0.18", d
+          assert d["version"] == "0.0.19", d
           print("fast_verify Tier 2 OK in", d["total_elapsed_s"], "s, workers=", d["workers"])
           ' "$FV_RC"

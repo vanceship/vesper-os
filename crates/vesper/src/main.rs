@@ -3,8 +3,10 @@
 //! so cold-start hook invocations complete in `< 2.5 ms` without initializing `clap`, SQLite, or TUI.
 
 mod conformance_ext;
+mod defense_cmd;
 mod lifecycle_cmd;
 mod rules_cmd;
+mod shims_cmd;
 mod vtx;
 
 use std::env;
@@ -34,7 +36,9 @@ use vesper_ctx::{
     PassthroughReason, SkeletonConfig, AGENT_ENV_MARKERS, DEFAULT_THRESHOLD_BYTES,
     DEFAULT_THRESHOLD_LINES, RETRY_BLOCK_EXIT_CODE,
 };
-use vesper_guard::{evaluate_hook_bytes_safe, HostProtocol};
+use vesper_guard::{
+    evaluate_hook_bytes_safe, HostProtocol,
+};
 use vesper_hud::{
     load_card_report, render_tactical_card_ascii, render_up_ascii, render_up_audit_ascii,
     run_top_lazy, run_vesper_up_audit, write_card_svg_0600, UpReport,
@@ -727,6 +731,53 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Install, inspect, or remove the 13 loop-free POSIX write-command shims
+    #[command(hide = true)]
+    Shims {
+        /// Emit structured JSON output
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: shims_cmd::ShimsSubcommands,
+    },
+    /// Verify SHA-256, existence, and permission integrity of pinned defense artifacts
+    #[command(hide = true)]
+    Audit {
+        /// Optional shim installation directory override
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        /// Optional expected protected paths policy file
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Optional expected rule ledger file
+        #[arg(long)]
+        rule_ledger: Option<PathBuf>,
+        /// Optional explicit `defense_pin.json` path override
+        #[arg(long)]
+        pin_file: Option<PathBuf>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply L1 read-only (`0555`/`0444`) or L2 OS-immutable protection to pinned defense files (or `--unlock`)
+    #[command(hide = true)]
+    Harden {
+        /// Hardening level (`l1`, `readonly`, or `immutable`)
+        #[arg(long, default_value = "l1")]
+        level: String,
+        /// Clear OS immutable flags and restore owner write permissions (`0644`/`0755`)
+        #[arg(long)]
+        unlock: bool,
+        /// Optional shim installation directory override
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        /// Optional explicit `defense_pin.json` path override
+        #[arg(long)]
+        pin_file: Option<PathBuf>,
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// Internal pure-Rust conformance harness endpoint
     #[command(name = "__conformance", hide = true)]
     Conformance {
@@ -778,15 +829,42 @@ enum Commands {
     },
     /// Non-destructively install VesperOS hooks into Claude Code and/or Cursor (`0600` atomic merge + backup)
     Activate {
-        /// Target host editor (`claude`, `cursor`, or `all`)
+        /// Target host editor (`claude`, `cursor`, `all`, or `none`)
         #[arg(long, default_value = "all")]
         host: String,
         /// Target home directory override (defaults to `$VESPER_HOME_OVERRIDE` or `$HOME`)
         #[arg(long)]
         home: Option<PathBuf>,
-        /// Explicit `vesper` executable path recorded in hook commands
+        /// Explicit `vesper` executable path recorded in hook commands and shims
         #[arg(long)]
         bin_path: Option<PathBuf>,
+        /// Install headless POSIX write-command shims and pin `defense_pin.json`
+        #[arg(long)]
+        shims: bool,
+        /// Target shim directory (auto-enables `--shims` when passed)
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        /// Protected paths policy manifest (`protected_paths.json`) pinned into shims
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// Shim command preset (`recommended`, `minimal`, or `full`)
+        #[arg(long)]
+        preset: Option<String>,
+        /// Optional `rule_ledger.json` pinned into shims and `defense_pin.json`
+        #[arg(long)]
+        rule_ledger: Option<PathBuf>,
+        /// Optional explicit `defense_pin.json` output path
+        #[arg(long)]
+        pin_file: Option<PathBuf>,
+        /// Skip mutating `~/.bashrc` / `~/.zshrc`
+        #[arg(long)]
+        no_profile: bool,
+        /// Explicitly write idempotent `PATH` marker block into user shell profile
+        #[arg(long)]
+        update_profile: bool,
+        /// Overwrite non-VesperOS binaries in `--bin-dir` when generating shims
+        #[arg(long)]
+        force: bool,
         /// Preview activation changes without modifying disk
         #[arg(long)]
         dry_run: bool,
@@ -797,12 +875,21 @@ enum Commands {
     /// Non-destructively remove only VesperOS hooks from Claude Code and/or Cursor, preserving user settings
     #[command(alias = "disable")]
     Deactivate {
-        /// Target host editor (`claude`, `cursor`, or `all`)
+        /// Target host editor (`claude`, `cursor`, `all`, or `none`)
         #[arg(long, default_value = "all")]
         host: String,
         /// Target home directory override (defaults to `$VESPER_HOME_OVERRIDE` or `$HOME`)
         #[arg(long)]
         home: Option<PathBuf>,
+        /// Also remove VesperOS-managed shims from `--bin-dir` (or pinned shim directory)
+        #[arg(long)]
+        shims: bool,
+        /// Optional shim directory from which to remove VesperOS-managed shims
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        /// Optional explicit `defense_pin.json` path to clean up
+        #[arg(long)]
+        pin_file: Option<PathBuf>,
         /// Preview deactivation changes without modifying disk
         #[arg(long)]
         dry_run: bool,
@@ -841,6 +928,110 @@ enum RulesSubcommands {
     },
     /// Print dual-ledger displacement receipt
     Report,
+    /// Verify `rule_ledger.json` schema, SHA-256 integrity, and pure-Rust pattern compilability (`--fix` migrates lookaround)
+    Verify {
+        /// Optional `rule_ledger.json` path override
+        #[arg(long = "rule-ledger")]
+        rule_ledger: Option<PathBuf>,
+        /// Automatically rewrite migratable Python lookaround patterns into linear Rust `patterns` + `except_patterns`
+        #[arg(long)]
+        fix: bool,
+    },
+    /// Compile candidate prompt prohibitions or declarative specs into structured G8 draft rules with test vectors
+    Compile {
+        /// Optional Markdown/text prompt file to compile codifiable prohibitions from
+        #[arg(long)]
+        input: Option<PathBuf>,
+        /// Optional declarative `rule_spec` JSON file
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        /// Optional inline natural-language prohibition clause
+        #[arg(long = "from-prose", visible_alias = "clause")]
+        from_prose: Option<String>,
+        /// Optional explicit rule identifier
+        #[arg(long)]
+        rule_id: Option<String>,
+        /// Optional human-readable rule title
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional output path to write compiled candidate JSON (`0600`)
+        #[arg(long, visible_alias = "output")]
+        out: Option<PathBuf>,
+    },
+    /// Stage compiled candidate rule(s) into `rule_ledger.json` as `staged` / `candidate`
+    Apply {
+        /// Optional path to compiled candidate bundle or declarative `rule_spec` JSON (defaults to `<ledger_dir>/compiled_candidates.json`)
+        #[arg(long, visible_alias = "spec", visible_alias = "input")]
+        compiled: Option<PathBuf>,
+        /// Optional `rule_ledger.json` path override
+        #[arg(long = "rule-ledger")]
+        rule_ledger: Option<PathBuf>,
+        /// Optional rule ID override for single-rule specs
+        #[arg(long)]
+        rule_id: Option<String>,
+        /// Target staging status (`staged`, `candidate`, or `pending`)
+        #[arg(long, default_value = "staged")]
+        status: String,
+        /// Preview staging without writing `rule_ledger.json`
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Run pure-Rust in-memory conformance & mutation gate on staged rules and emit `0400` approval token
+    Gate {
+        /// Optional `rule_ledger.json` path override
+        #[arg(long = "rule-ledger")]
+        rule_ledger: Option<PathBuf>,
+        /// Specific staged rule ID to gate (gates all staged/candidate/pending rules when omitted)
+        #[arg(long)]
+        rule_id: Option<String>,
+        /// Optional output path for cryptographic gate receipt JSON (`0600`)
+        #[arg(long)]
+        receipt_out: Option<PathBuf>,
+        /// Optional output path for `0400` read-only approval token file
+        #[arg(long, visible_alias = "approval-token-out")]
+        token_out: Option<PathBuf>,
+        /// Minimum required mutation kill score in (0.0, 1.0]
+        #[arg(long, default_value_t = 0.80)]
+        min_mutation_score: f64,
+    },
+    /// Verify passing gate receipt & `0400` read-only approval token before promoting a rule to `verified`
+    Promote {
+        /// Rule identifier to promote
+        #[arg(long)]
+        rule_id: String,
+        /// Optional `rule_ledger.json` path override
+        #[arg(long = "rule-ledger")]
+        rule_ledger: Option<PathBuf>,
+        /// Optional path to cryptographic gate receipt JSON
+        #[arg(long)]
+        gate_receipt: Option<PathBuf>,
+        /// Optional path to `0400` read-only approval token file
+        #[arg(long, visible_alias = "token")]
+        approval_token_file: Option<PathBuf>,
+    },
+    /// Demote/quarantine a `verified` or broken rule to `demoted` / `disabled` without hand-editing JSON
+    Demote {
+        /// Rule identifier to demote
+        #[arg(long)]
+        rule_id: String,
+        /// Optional `rule_ledger.json` path override
+        #[arg(long = "rule-ledger")]
+        rule_ledger: Option<PathBuf>,
+        /// Quarantine status (`demoted`, `disabled`, or `pending`)
+        #[arg(long, default_value = "demoted")]
+        status: String,
+        /// Optional quarantine reason recorded in ledger
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Inspect a single rule's status, canonical IR, compile_status, and SHA-256 digest
+    Show {
+        /// Rule identifier to inspect
+        rule_id: String,
+        /// Optional `rule_ledger.json` path override
+        #[arg(long = "rule-ledger")]
+        rule_ledger: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -960,6 +1151,9 @@ fn render_full_help_all(ver: &str) -> String {
             "  card         Print cache-honest tactical token savings badge or export 0600 dark SVG [alias: gain]\n",
             "  top          Open lazy live HUD (ratatui initialized strictly on top invocation)\n",
             "  rewind       Inspect or list reversible workspace checkpoints\n",
+            "  shims        Install, inspect, or remove the 13 loop-free POSIX write-command shims\n",
+            "  audit        Verify SHA-256 and permission integrity of pinned shims, policy, and rule ledger\n",
+            "  harden       Apply L1 read-only (0555/0444) or L2 OS-immutable protection (or --unlock)\n",
             "  disable      Hidden compatibility alias for `vesper deactivate`\n"
         ),
         base = render_porcelain_help(ver).trim_end()
@@ -1236,11 +1430,14 @@ fn preprocess_and_maybe_delegate(raw_args: Vec<OsString>) -> PreDispatchOutcome 
                     | "deactivate"
                     | "disable"
                     | "uninstall"
+                    | "shims"
+                    | "audit"
+                    | "harden"
             )
         )
         && !sub_already_has_json
     {
-        if is_exec || is_tx || subcmd.as_deref() == Some("rules") {
+        if is_exec || is_tx || matches!(subcmd.as_deref(), Some("rules" | "shims")) {
             cleaned.insert(2, OsString::from("--json"));
         } else {
             cleaned.push(OsString::from("--json"));
@@ -1393,6 +1590,45 @@ fn run_exec_command(
 
     let vesper_passthrough_env = env::var_os("VESPER_PASSTHROUGH").is_some_and(|v| v == "1");
     let is_shim_wrap = env::var_os("VESPER_SHIM_WRAP").is_some_and(|v| v == "1");
+
+    // Unconditional G1-G8 security guard evaluation for `vesper exec` and `VESPER_SHIM_WRAP`,
+    // physically decoupled from IDE agent markers and stdout/stderr output folding.
+    // Fail closed if cwd cannot be resolved as valid UTF-8 so workspace-local G6/G8 policies
+    // cannot be silently skipped.
+    let guard_result: Result<(), String> = match env::current_dir() {
+        Ok(path) => match path.to_str() {
+            Some(cwd_str) => vesper_guard::evaluate_exec_argv(&argv, Some(cwd_str)),
+            None => Err(
+                "[FAIL_CLOSED] Current working directory is not valid UTF-8; cannot safely evaluate workspace G6/G8 policies."
+                    .to_string(),
+            ),
+        },
+        Err(err) => Err(format!(
+            "[FAIL_CLOSED] Cannot determine current working directory for guard evaluation: {err}"
+        )),
+    };
+    if let Err(deny_reason) = guard_result {
+        if emit_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": false,
+                    "exit_code": 126,
+                    "folded": false,
+                    "retry_blocked": false,
+                    "guard_blocked": true,
+                    "shim_blocked": is_shim_wrap,
+                    "error": deny_reason,
+                    "reason": deny_reason,
+                }))
+                .unwrap_or_else(|_| "{}".to_string())
+            );
+        } else {
+            eprintln!("{deny_reason}");
+        }
+        return ExitCode::from(126);
+    }
+
     let stdout_isatty = if emit_json {
         false
     } else {
@@ -2017,19 +2253,65 @@ fn run_rust_doctor(as_json: bool) -> ExitCode {
     }
 
     let mut g8_enforced = 0usize;
-    let ledger_p = cwd.join(".vesper").join("rule_ledger.json");
-    if fs::symlink_metadata(&ledger_p).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
-        if let Ok(raw) = fs::read_to_string(&ledger_p) {
+    let mut rule_ledger_status = "absent";
+    let mut ledger_compile_ok = true;
+    let mut invalid_regex_rules: Vec<String> = Vec::new();
+    let ledger_cand = env::var("VESPER_RULE_LEDGER_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cwd.join(".vesper").join("rule_ledger.json"));
+    if let Ok(lmeta) = fs::symlink_metadata(&ledger_cand) {
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            rule_ledger_status = "invalid";
+            ledger_compile_ok = false;
+        } else if let Ok(raw) = fs::read_to_string(&ledger_cand) {
             if let Ok(ldoc) = serde_json::from_str::<Value>(&raw) {
                 if let Some(arr) = ldoc.get("rules").and_then(Value::as_array) {
-                    g8_enforced = arr
-                        .iter()
-                        .filter(|r| {
-                            r.get("status").and_then(Value::as_str) == Some("verified")
-                                || r.get("state").and_then(Value::as_str) == Some("enforced")
-                        })
-                        .count();
+                    rule_ledger_status = "ok";
+                    for r in arr {
+                        let is_active = r.get("status").and_then(Value::as_str) == Some("verified")
+                            || r.get("state").and_then(Value::as_str) == Some("enforced");
+                        if !is_active {
+                            continue;
+                        }
+                        g8_enforced += 1;
+                        if r.get("codifiable").and_then(Value::as_bool) == Some(false) {
+                            continue;
+                        }
+                        let rid = r
+                            .get("rule_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("<rule>")
+                            .to_string();
+                        let ir_holder = r.get("ir").or_else(|| r.get("rule_spec"));
+                        if let Some(ir_obj) = ir_holder.and_then(Value::as_object) {
+                            let kind = ir_obj.get("kind").and_then(Value::as_str).unwrap_or("");
+                            if let Some(p_obj) = ir_obj.get("params").and_then(Value::as_object) {
+                                let insp =
+                                    vesper_guard::gates::inspect_rule_ir_compile(kind, p_obj);
+                                if insp.status
+                                    == vesper_guard::lookaround::CompileStatusKind::InvalidRegex
+                                {
+                                    invalid_regex_rules.push(rid);
+                                }
+                            } else {
+                                invalid_regex_rules.push(rid);
+                            }
+                        }
+                    }
+                    if !invalid_regex_rules.is_empty() {
+                        rule_ledger_status = "degraded_invalid_regex";
+                        ledger_compile_ok = false;
+                    }
+                } else {
+                    rule_ledger_status = "invalid";
+                    ledger_compile_ok = false;
                 }
+            } else {
+                rule_ledger_status = "invalid";
+                ledger_compile_ok = false;
             }
         }
     }
@@ -2041,9 +2323,34 @@ fn run_rust_doctor(as_json: bool) -> ExitCode {
     if !redlines_ok {
         warnings.push("WARN: .vesper/redlines.json is malformed.".to_string());
     }
+    if !invalid_regex_rules.is_empty() {
+        warnings.push(format!(
+            "WARN: Verified G8 rule(s) have INVALID_REGEX ({}); run 'vesper rules verify --fix' or 'vesper rules demote --rule-id {}'.",
+            invalid_regex_rules.join(", "),
+            invalid_regex_rules[0]
+        ));
+    } else if !ledger_compile_ok {
+        warnings.push("WARN: rule_ledger.json is malformed or a symlink.".to_string());
+    }
+
+    let explicit_state_set = STATE_DIR_OVERRIDE.get().is_some()
+        || env::var_os("VESPER_STATE_DIR").is_some_and(|v| !v.is_empty());
+    let explicit_home_set = env::var_os("VESPER_DOCTOR_PROBE_HOME").is_some_and(|v| !v.is_empty())
+        || env::var_os("VESPER_HOME_OVERRIDE").is_some_and(|v| !v.is_empty());
+    let allow_home_pin_fallback = explicit_home_set || !explicit_state_set;
+    let (defense_ok, defense_warn, defense_integrity) =
+        defense_cmd::probe_doctor_defense_integrity(
+            VERSION,
+            &state_root,
+            allow_home_pin_fallback,
+            scrub_personal_path,
+        );
+    if let Some(dw) = defense_warn {
+        warnings.push(dw);
+    }
 
     let vtx_cap_backend = vtx::active_vtx_cap_backend();
-    let overall_ok = fts5_ok && redlines_ok;
+    let overall_ok = fts5_ok && redlines_ok && defense_ok && ledger_compile_ok;
     let doc = json!({
         "ok": overall_ok,
         "version": VERSION,
@@ -2072,12 +2379,15 @@ fn run_rust_doctor(as_json: bool) -> ExitCode {
             "constitution_loaded": true,
             "constitution_status": "compiled_builtin",
             "redlines_status": redlines_status,
+            "rule_ledger_status": rule_ledger_status,
+            "invalid_regex_rules": invalid_regex_rules,
             "builtin_locks_count": builtin_locks,
             "g8_enforced_locks_count": g8_enforced,
             "active_locks_count": active_locks,
             "resolved_state_dir": scrubbed_sd,
         },
         "takeover_scope": takeover,
+        "defense_integrity": defense_integrity,
         "warnings": warnings,
         "fts5_porter_and_trigram": fts5_ok,
         "zero_network_binary": true,
@@ -2111,6 +2421,23 @@ fn run_rust_doctor(as_json: bool) -> ExitCode {
             tk_parts.push(format!("{host}: guard={og}, folding={inf}"));
         }
         println!("  Takeover   : {}", tk_parts.join(" | "));
+        if doc["defense_integrity"]["active"].as_bool() == Some(true) {
+            println!(
+                "  Defense    : status={} level={} checked={} drifted={}",
+                doc["defense_integrity"]["status"]
+                    .as_str()
+                    .unwrap_or("UNKNOWN"),
+                doc["defense_integrity"]["hardening_level"]
+                    .as_str()
+                    .unwrap_or("L0_STANDARD"),
+                doc["defense_integrity"]["checked_files"]
+                    .as_u64()
+                    .unwrap_or(0),
+                doc["defense_integrity"]["drifted_files"]
+                    .as_array()
+                    .map_or(0, Vec::len)
+            );
+        }
         println!(
             "  Self-Checks: sqlite_fts5={} zero_network_binary=PASS",
             if fts5_ok { "PASS" } else { "FAIL" }
@@ -2406,6 +2733,86 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Some(Commands::Shims {
+            json: as_json,
+            action,
+        }) => {
+            let state_root = resolve_state_root();
+            if let Some(error) = state_directory_error(&state_root) {
+                if let PreDispatchOutcome::ExitNow(code) = emit_state_dir_arg_error(as_json, &error)
+                {
+                    return code;
+                }
+            }
+            let exe_opt = env::current_exe().ok();
+            shims_cmd::run_shims_command(
+                VERSION,
+                action,
+                &state_root,
+                exe_opt.as_deref(),
+                as_json,
+            )
+        }
+        Some(Commands::Audit {
+            bin_dir,
+            policy,
+            rule_ledger,
+            pin_file,
+            json: as_json,
+        }) => {
+            let state_root = resolve_state_root();
+            if let Some(error) = state_directory_error(&state_root) {
+                if let PreDispatchOutcome::ExitNow(code) = emit_state_dir_arg_error(as_json, &error)
+                {
+                    return code;
+                }
+            }
+            let explicit_state_set = STATE_DIR_OVERRIDE.get().is_some()
+                || env::var_os("VESPER_STATE_DIR").is_some_and(|v| !v.is_empty());
+            let explicit_home_set =
+                env::var_os("VESPER_HOME_OVERRIDE").is_some_and(|v| !v.is_empty());
+            let allow_home_fallback = explicit_home_set || !explicit_state_set;
+            defense_cmd::run_audit_command(
+                VERSION,
+                bin_dir.as_deref(),
+                policy.as_deref(),
+                rule_ledger.as_deref(),
+                pin_file.as_deref(),
+                &state_root,
+                allow_home_fallback,
+                as_json,
+            )
+        }
+        Some(Commands::Harden {
+            level,
+            unlock,
+            bin_dir,
+            pin_file,
+            json: as_json,
+        }) => {
+            let state_root = resolve_state_root();
+            if let Some(error) = state_directory_error(&state_root) {
+                if let PreDispatchOutcome::ExitNow(code) = emit_state_dir_arg_error(as_json, &error)
+                {
+                    return code;
+                }
+            }
+            let explicit_state_set = STATE_DIR_OVERRIDE.get().is_some()
+                || env::var_os("VESPER_STATE_DIR").is_some_and(|v| !v.is_empty());
+            let explicit_home_set =
+                env::var_os("VESPER_HOME_OVERRIDE").is_some_and(|v| !v.is_empty());
+            let allow_home_fallback = explicit_home_set || !explicit_state_set;
+            defense_cmd::run_harden_command(
+                VERSION,
+                &level,
+                unlock,
+                bin_dir.as_deref(),
+                pin_file.as_deref(),
+                &state_root,
+                allow_home_fallback,
+                as_json,
+            )
+        }
         Some(Commands::Conformance { action }) => conformance_ext::run_conformance_action(action),
         Some(Commands::Doctor { json: as_json }) => {
             if let Some(error) = state_directory_error(&resolve_state_root()) {
@@ -2431,9 +2838,6 @@ fn main() -> ExitCode {
             json: as_json,
             action,
         }) => {
-            if let Some(RulesSubcommands::Scan { files: extra_files }) = action {
-                files.extend(extra_files);
-            }
             if STATE_DIR_OVERRIDE.get().is_some()
                 || env::var_os("VESPER_STATE_DIR").is_some_and(|path| !path.is_empty())
             {
@@ -2444,6 +2848,123 @@ fn main() -> ExitCode {
                         return code;
                     }
                 }
+            }
+            match action {
+                Some(RulesSubcommands::Verify { rule_ledger, fix }) => {
+                    let eff_led = rule_ledger.or(ledger);
+                    return rules_cmd::run_rules_verify(
+                        workspace.as_deref(),
+                        eff_led.as_deref(),
+                        fix,
+                        as_json,
+                    );
+                }
+                Some(RulesSubcommands::Compile {
+                    input,
+                    spec,
+                    from_prose,
+                    rule_id,
+                    title,
+                    out,
+                }) => {
+                    let eff_in = input.or_else(|| files.first().cloned());
+                    return rules_cmd::run_rules_compile(
+                        workspace.as_deref(),
+                        ledger.as_deref(),
+                        eff_in.as_deref(),
+                        spec.as_deref(),
+                        from_prose.as_deref(),
+                        rule_id.as_deref(),
+                        title.as_deref(),
+                        out.as_deref(),
+                        as_json,
+                    );
+                }
+                Some(RulesSubcommands::Apply {
+                    compiled,
+                    rule_ledger,
+                    rule_id,
+                    status,
+                    dry_run,
+                }) => {
+                    let eff_led = rule_ledger.or(ledger);
+                    let eff_comp = compiled.or_else(|| files.first().cloned());
+                    return rules_cmd::run_rules_apply(
+                        workspace.as_deref(),
+                        eff_led.as_deref(),
+                        eff_comp.as_deref(),
+                        rule_id.as_deref(),
+                        &status,
+                        dry_run,
+                        as_json,
+                    );
+                }
+                Some(RulesSubcommands::Gate {
+                    rule_ledger,
+                    rule_id,
+                    receipt_out,
+                    token_out,
+                    min_mutation_score,
+                }) => {
+                    let eff_led = rule_ledger.or(ledger);
+                    return rules_cmd::run_rules_gate(
+                        workspace.as_deref(),
+                        eff_led.as_deref(),
+                        rule_id.as_deref(),
+                        receipt_out.as_deref(),
+                        token_out.as_deref(),
+                        min_mutation_score,
+                        as_json,
+                    );
+                }
+                Some(RulesSubcommands::Promote {
+                    rule_id,
+                    rule_ledger,
+                    gate_receipt,
+                    approval_token_file,
+                }) => {
+                    let eff_led = rule_ledger.or(ledger);
+                    return rules_cmd::run_rules_promote(
+                        workspace.as_deref(),
+                        eff_led.as_deref(),
+                        &rule_id,
+                        gate_receipt.as_deref(),
+                        approval_token_file.as_deref(),
+                        as_json,
+                    );
+                }
+                Some(RulesSubcommands::Demote {
+                    rule_id,
+                    rule_ledger,
+                    status,
+                    reason,
+                }) => {
+                    let eff_led = rule_ledger.or(ledger);
+                    return rules_cmd::run_rules_demote(
+                        workspace.as_deref(),
+                        eff_led.as_deref(),
+                        &rule_id,
+                        &status,
+                        reason.as_deref(),
+                        as_json,
+                    );
+                }
+                Some(RulesSubcommands::Show {
+                    rule_id,
+                    rule_ledger,
+                }) => {
+                    let eff_led = rule_ledger.or(ledger);
+                    return rules_cmd::run_rules_show(
+                        workspace.as_deref(),
+                        eff_led.as_deref(),
+                        &rule_id,
+                        as_json,
+                    );
+                }
+                Some(RulesSubcommands::Scan { files: extra_files }) => {
+                    files.extend(extra_files);
+                }
+                None | Some(RulesSubcommands::List | RulesSubcommands::Report) => {}
             }
             rules_cmd::run_rules_command(
                 VERSION,
@@ -2461,20 +2982,46 @@ fn main() -> ExitCode {
             host,
             home,
             bin_path,
+            shims,
+            bin_dir,
+            policy,
+            preset,
+            rule_ledger,
+            pin_file,
+            no_profile,
+            update_profile,
+            force,
             dry_run,
             json: as_json,
-        }) => lifecycle_cmd::run_activate_command(
-            VERSION,
-            &host,
-            home.as_deref(),
-            bin_path.as_deref(),
-            STATE_DIR_OVERRIDE.get().map(PathBuf::as_path),
-            dry_run,
-            as_json,
-        ),
+        }) => {
+            let shim_params = lifecycle_cmd::ActivateShimParams {
+                enable_shims: shims,
+                bin_dir: bin_dir.as_deref(),
+                policy: policy.as_deref(),
+                preset: preset.as_deref(),
+                rule_ledger: rule_ledger.as_deref(),
+                pin_file: pin_file.as_deref(),
+                no_profile,
+                update_profile,
+                force,
+            };
+            lifecycle_cmd::run_activate_command(
+                VERSION,
+                &host,
+                home.as_deref(),
+                bin_path.as_deref(),
+                STATE_DIR_OVERRIDE.get().map(PathBuf::as_path),
+                &shim_params,
+                dry_run,
+                as_json,
+            )
+        }
         Some(Commands::Deactivate {
             host,
             home,
+            shims,
+            bin_dir,
+            pin_file,
             dry_run,
             json: as_json,
         }) => lifecycle_cmd::run_deactivate_command(
@@ -2482,6 +3029,9 @@ fn main() -> ExitCode {
             &host,
             home.as_deref(),
             STATE_DIR_OVERRIDE.get().map(PathBuf::as_path),
+            shims,
+            bin_dir.as_deref(),
+            pin_file.as_deref(),
             dry_run,
             as_json,
         ),

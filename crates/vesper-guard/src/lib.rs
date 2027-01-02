@@ -3,6 +3,7 @@
 //! `std::panic::catch_unwind`.
 
 pub mod gates;
+pub mod lookaround;
 pub mod shell_ast;
 pub mod unicode_norm;
 
@@ -498,6 +499,128 @@ pub fn serialize_verdict_with_input(
 /// Evaluates full deterministic G1-G8 outbound inspection and Stop hook semantics.
 pub fn evaluate_g1_g8_rules(req: &HookRequest) -> HookVerdict {
     gates::evaluate_request(req)
+}
+
+fn posix_quote_exec_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'=')
+        })
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// Unconditionally evaluates G1-G8 security guardrails for `vesper exec` and `VESPER_SHIM_WRAP`
+/// command execution, completely decoupled from stdout/stderr output-folding markers.
+/// Returns `Ok(())` when execution is permitted or `Err(reason)` when blocked fail-closed (`exit 126`).
+pub fn evaluate_exec_argv(argv: &[String], cwd: Option<&str>) -> Result<(), String> {
+    if argv.is_empty() {
+        return Err("[FAIL_CLOSED] Empty command argv passed to vesper exec.".to_string());
+    }
+    match catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        let cmd_line = argv
+            .iter()
+            .map(|s| posix_quote_exec_arg(s))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let interactive_override = std::env::var("VESPER_RUN_MODE")
+            .ok()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("interactive"));
+        let pol_file_opt = std::env::var("VESPER_PROTECTED_PATHS_FILE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let req = HookRequest {
+            host: HostProtocol::Generic,
+            event: HookEventKind::PreToolUse,
+            tool_name: Some("Bash".to_string()),
+            command_key: Some("command".to_string()),
+            command: Some(cmd_line),
+            target_path: None,
+            path_values: Vec::new(),
+            content: None,
+            model_param: None,
+            original_tool_input: None,
+            cwd: cwd.map(str::to_owned),
+            run_mode: if interactive_override {
+                Some("interactive".to_string())
+            } else {
+                Some("unattended".to_string())
+            },
+            unattended: Some(!interactive_override),
+            actor_role: None,
+            protected_paths_file: pol_file_opt.clone(),
+            stop_hook_active: false,
+            assistant_message: None,
+            termination_reason: None,
+            execution_num: None,
+        };
+
+        match evaluate_g1_g8_rules(&req) {
+            HookVerdict::Allow | HookVerdict::Neutral | HookVerdict::AllowWithRewrite { .. } => {
+                // If invoked through a VesperOS shim (`VESPER_SHIM_WRAP=1`) with an explicit
+                // logical `VESPER_SHIM_CMD`, also enforce G1-G8 against that logical command.
+                if std::env::var_os("VESPER_SHIM_WRAP").is_some_and(|v| v == "1") {
+                    if let Ok(shim_cmd) = std::env::var("VESPER_SHIM_CMD") {
+                        let shim_trimmed = shim_cmd.trim();
+                        if !shim_trimmed.is_empty()
+                            && argv.first().map(String::as_str) != Some(shim_trimmed)
+                        {
+                            let mut shim_parts = Vec::with_capacity(argv.len());
+                            shim_parts.push(posix_quote_exec_arg(shim_trimmed));
+                            for tail in &argv[1..] {
+                                shim_parts.push(posix_quote_exec_arg(tail));
+                            }
+                            let mut shim_req = req.clone();
+                            shim_req.command = Some(shim_parts.join(" "));
+                            shim_req.protected_paths_file = pol_file_opt;
+                            if let HookVerdict::Deny { reason }
+                            | HookVerdict::StopBlock { reason }
+                            | HookVerdict::Ask { reason } = evaluate_g1_g8_rules(&shim_req)
+                            {
+                                return Err(reason);
+                            }
+                        }
+                    }
+                }
+                // Also evaluate G8 command patterns against basename(argv[0]) when invoked via
+                // an absolute shim binary path (e.g. `/bin/rm /etc/hosts` vs `^rm\s+`).
+                if let Some(first) = argv.first() {
+                    if first.contains('/') {
+                        if let Some(base) = std::path::Path::new(first)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|n| !n.is_empty())
+                        {
+                            let mut norm_parts = Vec::with_capacity(argv.len());
+                            norm_parts.push(posix_quote_exec_arg(base));
+                            for tail in &argv[1..] {
+                                norm_parts.push(posix_quote_exec_arg(tail));
+                            }
+                            let base_cmd = norm_parts.join(" ");
+                            if let Some(reason) =
+                                gates::evaluate_g8_command_patterns_for_shim(&base_cmd, cwd)
+                            {
+                                return Err(reason);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            HookVerdict::Deny { reason }
+            | HookVerdict::StopBlock { reason }
+            | HookVerdict::Ask { reason } => Err(reason),
+        }
+    })) {
+        Ok(res) => res,
+        Err(_) => Err(
+            "[VESPER_GUARD_PANIC_RECOVERED] Internal guard panic intercepted fail-closed."
+                .to_string(),
+        ),
+    }
 }
 
 /// Backwards-compatible alias forwarding to full G1-G8 deterministic evaluation.

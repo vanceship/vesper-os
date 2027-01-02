@@ -19,6 +19,12 @@ use vesper_core::fs_safe::{
     atomic_write_0600, ensure_no_symlink_components, ensure_secure_dir, read_bytes_nofollow,
 };
 
+use crate::defense_cmd::{clear_os_immutable_flag, BIN_DIR_PIN_FILENAME};
+use crate::shims_cmd::{
+    execute_shims_install, is_vesper_managed_shim, remove_profile_marker_blocks,
+    remove_vesper_shims_in_dir, ShimInstallOptions, ShimInstallReport, ShimUninstallReport,
+};
+
 static BACKUP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +32,7 @@ pub enum HostSelection {
     Claude,
     Cursor,
     All,
+    None,
 }
 
 impl HostSelection {
@@ -34,8 +41,9 @@ impl HostSelection {
             "claude" | "claude-code" => Ok(Self::Claude),
             "cursor" => Ok(Self::Cursor),
             "all" => Ok(Self::All),
+            "none" | "shims" | "shims-only" => Ok(Self::None),
             other => Err(LifecycleError::config(format!(
-                "Invalid --host value '{other}': expected 'claude', 'cursor', or 'all'."
+                "Invalid --host value '{other}': expected 'claude', 'cursor', 'all', or 'none'."
             ))),
         }
     }
@@ -45,6 +53,7 @@ impl HostSelection {
             Self::Claude => "claude",
             Self::Cursor => "cursor",
             Self::All => "all",
+            Self::None => "none",
         }
     }
 
@@ -103,6 +112,8 @@ pub struct ActivateReport {
     pub bin_path: String,
     pub state_dir: String,
     pub targets: ActivateTargets,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shims: Option<ShimInstallReport>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,6 +144,8 @@ pub struct DeactivateReport {
     pub state_dir: String,
     pub already_inactive: bool,
     pub targets: DeactivateTargets,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shims: Option<ShimUninstallReport>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -746,12 +759,38 @@ fn write_timestamped_backup_0600(
     Ok(backup_path)
 }
 
-pub fn execute_activate(
+#[derive(Debug, Clone, Default)]
+pub struct ActivateShimParams<'a> {
+    pub enable_shims: bool,
+    pub bin_dir: Option<&'a Path>,
+    pub policy: Option<&'a Path>,
+    pub preset: Option<&'a str>,
+    pub rule_ledger: Option<&'a Path>,
+    pub pin_file: Option<&'a Path>,
+    pub no_profile: bool,
+    pub update_profile: bool,
+    pub force: bool,
+}
+
+impl<'a> ActivateShimParams<'a> {
+    pub fn is_requested(&self) -> bool {
+        self.enable_shims
+            || self.bin_dir.is_some()
+            || self.policy.is_some()
+            || self.preset.is_some()
+            || self.rule_ledger.is_some()
+            || self.pin_file.is_some()
+            || self.update_profile
+    }
+}
+
+pub fn execute_activate_with_shims(
     version: &str,
     host_raw: &str,
     explicit_home: Option<&Path>,
     explicit_bin_path: Option<&Path>,
     explicit_state_dir: Option<&Path>,
+    shim_params: &ActivateShimParams<'_>,
     dry_run: bool,
 ) -> Result<ActivateReport, LifecycleError> {
     let host = HostSelection::parse(host_raw)?;
@@ -844,6 +883,35 @@ pub fn execute_activate(
     let claude_rep = apply_one(claude_pre, &claude_path, "claude_settings.json")?;
     let cursor_rep = apply_one(cursor_pre, &cursor_path, "cursor_hooks.json")?;
 
+    let shims_rep = if shim_params.is_requested() {
+        let mut active_hook_paths = Vec::new();
+        if claude_rep.selected {
+            active_hook_paths.push(claude_path.clone());
+        }
+        if cursor_rep.selected {
+            active_hook_paths.push(cursor_path.clone());
+        }
+        let s_opts = ShimInstallOptions {
+            version,
+            state_dir: &state_dir,
+            home: &home,
+            vesper_bin: &bin_path,
+            explicit_bin_dir: shim_params.bin_dir,
+            policy_path: shim_params.policy,
+            rule_ledger_path: shim_params.rule_ledger,
+            explicit_pin_file: shim_params.pin_file,
+            preset: shim_params.preset.unwrap_or("recommended"),
+            no_profile: shim_params.no_profile,
+            update_profile: shim_params.update_profile,
+            force: shim_params.force,
+            dry_run,
+            host_hook_paths: &active_hook_paths,
+        };
+        Some(execute_shims_install(&s_opts).map_err(LifecycleError::config)?)
+    } else {
+        None
+    };
+
     Ok(ActivateReport {
         ok: true,
         schema_version: "1.0",
@@ -858,6 +926,7 @@ pub fn execute_activate(
             claude: claude_rep,
             cursor: cursor_rep,
         },
+        shims: shims_rep,
     })
 }
 
@@ -866,6 +935,29 @@ pub fn execute_deactivate(
     host_raw: &str,
     explicit_home: Option<&Path>,
     explicit_state_dir: Option<&Path>,
+    dry_run: bool,
+) -> Result<DeactivateReport, LifecycleError> {
+    execute_deactivate_with_shims(
+        version,
+        host_raw,
+        explicit_home,
+        explicit_state_dir,
+        false,
+        None,
+        None,
+        dry_run,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_deactivate_with_shims(
+    version: &str,
+    host_raw: &str,
+    explicit_home: Option<&Path>,
+    explicit_state_dir: Option<&Path>,
+    clean_shims: bool,
+    explicit_bin_dir: Option<&Path>,
+    explicit_pin_file: Option<&Path>,
     dry_run: bool,
 ) -> Result<DeactivateReport, LifecycleError> {
     let host = HostSelection::parse(host_raw)?;
@@ -945,8 +1037,38 @@ pub fn execute_deactivate(
 
     let claude_rep = apply_one(claude_pre, &claude_path)?;
     let cursor_rep = apply_one(cursor_pre, &cursor_path)?;
+
+    let shims_rep = if clean_shims || explicit_bin_dir.is_some() || explicit_pin_file.is_some() {
+        let target_bin = if let Some(bd) = explicit_bin_dir {
+            bd.to_path_buf()
+        } else {
+            let state_pin = state_dir.join("defense_pin.json");
+            read_bytes_nofollow(&state_pin)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v.get("bin_dir").and_then(Value::as_str).map(PathBuf::from))
+                .unwrap_or_else(|| state_dir.join("shims"))
+        };
+        Some(
+            remove_vesper_shims_in_dir(
+                &target_bin,
+                Some(&state_dir),
+                explicit_pin_file,
+                Some(&home),
+                dry_run,
+            )
+            .map_err(LifecycleError::config)?,
+        )
+    } else {
+        None
+    };
+
+    let shims_did_work = shims_rep
+        .as_ref()
+        .is_some_and(|s| !s.removed_shims.is_empty() || !s.removed_pin_files.is_empty());
     let already_inactive = (!claude_rep.selected || claude_rep.already_inactive)
-        && (!cursor_rep.selected || cursor_rep.already_inactive);
+        && (!cursor_rep.selected || cursor_rep.already_inactive)
+        && !shims_did_work;
 
     Ok(DeactivateReport {
         ok: true,
@@ -962,6 +1084,7 @@ pub fn execute_deactivate(
             claude: claude_rep,
             cursor: cursor_rep,
         },
+        shims: shims_rep,
     })
 }
 
@@ -1067,7 +1190,7 @@ pub fn execute_uninstall(
         dry_run,
     )?;
 
-    // Step 2: Remove VesperOS binaries inside `<bin-dir>` and `<home>/.local/share/vesper-os`.
+    // Step 2: Remove VesperOS binaries + VesperOS-managed shims inside `<bin-dir>` and `<home>/.local/share/vesper-os`.
     let mut removed_paths = Vec::new();
     for bname in ["vesper", "vesper-rust"] {
         let bp = bin_dir.join(bname);
@@ -1085,6 +1208,32 @@ pub fn execute_uninstall(
             }
         }
     }
+
+    if bin_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&bin_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let is_pin = p.file_name().and_then(|s| s.to_str()) == Some(BIN_DIR_PIN_FILENAME);
+                if is_pin || is_vesper_managed_shim(&p) {
+                    let s = p.display().to_string();
+                    if !removed_paths.contains(&s) {
+                        if !dry_run {
+                            let _ = clear_os_immutable_flag(&p);
+                            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
+                            fs::remove_file(&p).map_err(|e| {
+                                LifecycleError::config(format!(
+                                    "Failed to remove Vesper shim '{}': {e}",
+                                    p.display()
+                                ))
+                            })?;
+                        }
+                        removed_paths.push(s);
+                    }
+                }
+            }
+        }
+    }
+    let _ = remove_profile_marker_blocks(&home, dry_run);
 
     let share_vesper = dot_share.join("vesper-os");
     if let Ok(smeta) = fs::symlink_metadata(&share_vesper) {
@@ -1150,16 +1299,26 @@ fn emit_lifecycle_err(err: LifecycleError, as_json: bool) -> ExitCode {
     ExitCode::from(err.exit_code)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_activate_command(
     version: &str,
     host: &str,
     home: Option<&Path>,
     bin_path: Option<&Path>,
     explicit_state_dir: Option<&Path>,
+    shim_params: &ActivateShimParams<'_>,
     dry_run: bool,
     as_json: bool,
 ) -> ExitCode {
-    match execute_activate(version, host, home, bin_path, explicit_state_dir, dry_run) {
+    match execute_activate_with_shims(
+        version,
+        host,
+        home,
+        bin_path,
+        explicit_state_dir,
+        shim_params,
+        dry_run,
+    ) {
         Ok(rep) => {
             if as_json {
                 println!(
@@ -1192,6 +1351,14 @@ pub fn run_activate_command(
                         }
                     );
                 }
+                if let Some(ref srep) = rep.shims {
+                    println!(
+                        "  shims     : {} ({} command(s), preset={})",
+                        srep.bin_dir, srep.installed_count, srep.preset
+                    );
+                    println!("  pin_file  : {}", srep.pin_file);
+                    println!("  path_hint : {}", srep.export_path_hint);
+                }
             }
             ExitCode::SUCCESS
         }
@@ -1199,15 +1366,28 @@ pub fn run_activate_command(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_deactivate_command(
     version: &str,
     host: &str,
     home: Option<&Path>,
     explicit_state_dir: Option<&Path>,
+    clean_shims: bool,
+    bin_dir: Option<&Path>,
+    pin_file: Option<&Path>,
     dry_run: bool,
     as_json: bool,
 ) -> ExitCode {
-    match execute_deactivate(version, host, home, explicit_state_dir, dry_run) {
+    match execute_deactivate_with_shims(
+        version,
+        host,
+        home,
+        explicit_state_dir,
+        clean_shims,
+        bin_dir,
+        pin_file,
+        dry_run,
+    ) {
         Ok(rep) => {
             if as_json {
                 println!(
@@ -1237,6 +1417,13 @@ pub fn run_deactivate_command(
                         } else {
                             "hooks removed"
                         }
+                    );
+                }
+                if let Some(ref srep) = rep.shims {
+                    println!(
+                        "  shims     : removed {} shim(s) from {}",
+                        srep.removed_shims.len(),
+                        srep.bin_dir
                     );
                 }
             }

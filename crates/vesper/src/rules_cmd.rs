@@ -6,15 +6,20 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use vesper_core::fs_safe::{atomic_write_0600, ensure_no_symlink_components};
+use serde_json::{json, Map, Value};
+use vesper_core::cas::sha256_hex;
+use vesper_core::fs_safe::{atomic_write_0600, ensure_no_symlink_components, read_bytes_nofollow};
+use vesper_guard::gates::{canonical_json_sha256, inspect_rule_ir_compile};
+use vesper_guard::lookaround::{verify_rewrite_equivalence, CompileStatusKind};
+use vesper_guard::{evaluate_g1_g8_rules, HookEventKind, HookRequest, HookVerdict, HostProtocol};
 
 const BUILTIN_CATALOG_JSON: &str = include_str!("builtin_mechanical_catalog.json");
 const MAX_HOST_RULE_BYTES: usize = 131_072;
@@ -208,6 +213,16 @@ pub struct RulesBuckets {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct LedgerRuleSummary {
+    pub rule_id: String,
+    pub status: String,
+    pub kind: String,
+    pub compile_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compile_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RulesReceipt {
     pub ok: bool,
     pub schema_version: &'static str,
@@ -218,6 +233,7 @@ pub struct RulesReceipt {
     pub factory_capability: FactoryCapability,
     pub local_displacement: LocalDisplacement,
     pub buckets: RulesBuckets,
+    pub ledger_rules: Vec<LedgerRuleSummary>,
     pub catalog: Vec<CatalogLock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub svg_path: Option<String>,
@@ -1380,6 +1396,21 @@ struct LedgerInfo {
     verified_custom_g8: usize,
     draft_pending_g8: usize,
     warning: Option<String>,
+    ledger_rules: Vec<LedgerRuleSummary>,
+}
+
+fn is_valid_codifiable_rule_status(st: &str) -> bool {
+    matches!(
+        st,
+        "pending"
+            | "staged"
+            | "candidate"
+            | "verified"
+            | "drifted"
+            | "rejected"
+            | "demoted"
+            | "disabled"
+    )
 }
 
 fn resolve_optional_ledger(
@@ -1392,6 +1423,7 @@ fn resolve_optional_ledger(
         verified_custom_g8: 0,
         draft_pending_g8: 0,
         warning: Some(w),
+        ledger_rules: Vec::new(),
     };
 
     let cands: Vec<PathBuf> = if let Some(exp) = explicit_ledger {
@@ -1451,6 +1483,8 @@ fn resolve_optional_ledger(
         };
         let mut verified = 0usize;
         let mut draft = 0usize;
+        let mut summaries = Vec::with_capacity(rules.len());
+        let mut broken_verified_ids: Vec<String> = Vec::new();
         for item in rules {
             let Some(obj) = item.as_object() else {
                 return inv(
@@ -1475,7 +1509,7 @@ fn resolve_optional_ledger(
                             .to_string(),
                     );
                 };
-                if !matches!(st, "pending" | "verified" | "drifted" | "rejected") {
+                if !is_valid_codifiable_rule_status(st) {
                     return inv(
                         "Invalid rule_ledger.json ignored (invalid codifiable rule status)."
                             .to_string(),
@@ -1483,16 +1517,76 @@ fn resolve_optional_ledger(
                 }
                 if st == "verified" {
                     verified += 1;
-                } else if st == "pending" {
+                } else if matches!(st, "pending" | "staged" | "candidate") {
                     draft += 1;
                 }
+
+                let spec_holder = obj.get("ir").or_else(|| obj.get("rule_spec"));
+                let (kind_str, comp_status, comp_err) = if let Some(ir_obj) =
+                    spec_holder.and_then(Value::as_object)
+                {
+                    let k = ir_obj
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    if let Some(p_obj) = ir_obj.get("params").and_then(Value::as_object) {
+                        let insp = inspect_rule_ir_compile(k, p_obj);
+                        (
+                            k.to_string(),
+                            insp.status.as_list_str().to_string(),
+                            insp.error.map(|e| format!("{} (offset {})", e.reason, e.offset)),
+                        )
+                    } else {
+                        (
+                            k.to_string(),
+                            "INVALID_REGEX".to_string(),
+                            Some("missing params object".to_string()),
+                        )
+                    }
+                } else {
+                    ("custom_g8".to_string(), "OK".to_string(), None)
+                };
+
+                if st == "verified" && comp_status == "INVALID_REGEX" {
+                    broken_verified_ids.push(rid.to_string());
+                }
+                summaries.push(LedgerRuleSummary {
+                    rule_id: rid.to_string(),
+                    status: st.to_string(),
+                    kind: kind_str,
+                    compile_status: comp_status,
+                    compile_error: comp_err,
+                });
+            } else {
+                summaries.push(LedgerRuleSummary {
+                    rule_id: rid.to_string(),
+                    status: "prose".to_string(),
+                    kind: "judgment".to_string(),
+                    compile_status: "OK".to_string(),
+                    compile_error: None,
+                });
             }
         }
+
+        let (eff_status, eff_warn) = if !broken_verified_ids.is_empty() {
+            (
+                "degraded_invalid_regex".to_string(),
+                Some(format!(
+                    "Verified G8 rule(s) have INVALID_REGEX ({}); run 'vesper rules verify --fix' or 'vesper rules demote --rule-id {}'.",
+                    broken_verified_ids.join(", "),
+                    broken_verified_ids[0]
+                )),
+            )
+        } else {
+            ("ok".to_string(), None)
+        };
+
         return LedgerInfo {
-            ledger_status: "ok".to_string(),
+            ledger_status: eff_status,
             verified_custom_g8: verified,
             draft_pending_g8: draft,
-            warning: None,
+            warning: eff_warn,
+            ledger_rules: summaries,
         };
     }
 
@@ -1501,6 +1595,7 @@ fn resolve_optional_ledger(
         verified_custom_g8: 0,
         draft_pending_g8: 0,
         warning: None,
+        ledger_rules: Vec::new(),
     }
 }
 
@@ -2048,6 +2143,7 @@ pub fn build_rules_receipt(
             codifiable_to_g8,
             keep_as_prose,
         },
+        ledger_rules: ledger_info.ledger_rules,
         catalog,
         svg_path: None,
     })
@@ -2124,6 +2220,23 @@ pub fn format_rules_ascii(receipt: &RulesReceipt, show_all: bool, show_diff: boo
     }
     lines.push(sep);
 
+    if !receipt.ledger_rules.is_empty() {
+        let summary_items: Vec<String> = receipt
+            .ledger_rules
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} [{}] compile_status={}",
+                    r.rule_id, r.status, r.compile_status
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "G8 Ledger ({}) : {}",
+            fc.ledger_status,
+            summary_items.join(" | ")
+        ));
+    }
     if let Some(ref warn) = fc.ledger_warning {
         lines.push(format!("WARN  : {warn}"));
     }
@@ -2415,4 +2528,2695 @@ pub fn classify_clause_json(text: &str) -> Value {
         "spec": Value::Null,
         "protected_judgment": has_subjective,
     })
+}
+
+// ============================================================================
+// Pure-Rust G8 Rule Verification & Lifecycle (`verify`, `compile`, `apply`, `gate`, `promote`, `demote`, `show`)
+// ============================================================================
+
+fn now_utc_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{secs}Z")
+}
+
+fn emit_cli_json_or_err(as_json: bool, msg: &str, err_type: &str, code: u8) -> ExitCode {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": false,
+                "error": msg,
+                "error_type": err_type,
+            }))
+            .unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        eprintln!("error: {msg}");
+    }
+    ExitCode::from(code)
+}
+
+fn resolve_ledger_file_for_action(
+    workspace: Option<&Path>,
+    explicit_ledger: Option<&Path>,
+    allow_missing_default: bool,
+) -> Result<PathBuf, RulesError> {
+    let ws = expand_tilde(workspace.unwrap_or_else(|| Path::new(".")));
+    if let Some(exp) = explicit_ledger {
+        let p = expand_tilde(exp);
+        if p.is_absolute() {
+            return Ok(p);
+        }
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        return Ok(cwd.join(p));
+    }
+    if let Ok(env_p) = env::var("VESPER_RULE_LEDGER_PATH") {
+        if !env_p.trim().is_empty() {
+            let p = expand_tilde(Path::new(env_p.trim()));
+            if p.is_absolute() {
+                return Ok(p);
+            }
+            return Ok(ws.join(p));
+        }
+    }
+    let ws_default = ws.join(".vesper").join("rule_ledger.json");
+    if fs::symlink_metadata(&ws_default).is_ok() || allow_missing_default {
+        return Ok(ws_default);
+    }
+    let ws_flat = ws.join("rule_ledger.json");
+    if fs::symlink_metadata(&ws_flat).is_ok() {
+        return Ok(ws_flat);
+    }
+    if let Some(home) = resolve_home_dir() {
+        let home_led = home.join(".vesper").join("rule_ledger.json");
+        if fs::symlink_metadata(&home_led).is_ok() {
+            return Ok(home_led);
+        }
+    }
+    Ok(ws_default)
+}
+
+fn atomic_write_0400(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    ensure_no_symlink_components(target).map_err(|e| e.to_string())?;
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(format!(
+                "refusing symlink or directory token target: {}",
+                target.display()
+            ));
+        }
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("create parent dir: {e}"))?;
+    ensure_no_symlink_components(parent).map_err(|e| e.to_string())?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".vesper-tok-{}-{nanos}.tmp",
+        std::process::id()
+    ));
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_path)
+            .map_err(|e| format!("open temp token: {e}"))?;
+        f.write_all(bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("write temp token: {e}"))?;
+    }
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o400))
+        .map_err(|e| format!("chmod 0400 temp token: {e}"))?;
+    fs::rename(&tmp_path, target).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("rename token into place: {e}")
+    })
+}
+
+fn compute_line_slice_sha256_on_disk(
+    file_path: &Path,
+    line_start: usize,
+    line_end: usize,
+) -> Result<String, String> {
+    if line_start == 0 || line_end < line_start {
+        return Err("invalid 1-based line slice range".to_string());
+    }
+    let raw = read_bytes_nofollow(file_path).map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(&raw).map_err(|_| "source_file is not valid UTF-8".to_string())?;
+    let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = norm.lines().collect();
+    if line_end > lines.len() {
+        return Err(format!(
+            "line_end ({line_end}) exceeds file line count ({})",
+            lines.len()
+        ));
+    }
+    let slice = lines[(line_start - 1)..line_end].join("\n");
+    Ok(sha256_hex(slice.as_bytes()))
+}
+
+fn collect_embedded_vector_strings(rule_obj: &Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(tv) = rule_obj.get("test_vectors").and_then(Value::as_object) {
+        for key in ["positive", "negative", "boundary"] {
+            if let Some(arr) = tv.get(key).and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        out.push(s.to_string());
+                    } else if let Some(cmd) = v.get("command").and_then(Value::as_str) {
+                        out.push(cmd.to_string());
+                    } else if let Some(p) = v.get("path").and_then(Value::as_str) {
+                        out.push(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Implements `vesper rules verify [--rule-ledger <path>] [--fix] [--json]`.
+pub fn run_rules_verify(
+    workspace: Option<&Path>,
+    explicit_ledger: Option<&Path>,
+    fix: bool,
+    as_json: bool,
+) -> ExitCode {
+    let ws = expand_tilde(workspace.unwrap_or_else(|| Path::new(".")));
+    let ledger_path = match resolve_ledger_file_for_action(Some(&ws), explicit_ledger, false) {
+        Ok(p) => p,
+        Err(e) => return emit_cli_json_or_err(as_json, &e.message, e.error_type, e.exit_code),
+    };
+    if let Err(e) = ensure_no_symlink_components(&ledger_path) {
+        return emit_cli_json_or_err(
+            as_json,
+            &format!("Refusing symlink ledger path {}: {e}", ledger_path.display()),
+            "LedgerError",
+            1,
+        );
+    }
+    let raw = match read_bytes_nofollow(&ledger_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Unable to read rule_ledger.json at {}: {e}", ledger_path.display()),
+                "LedgerNotFoundError",
+                1,
+            );
+        }
+    };
+    let mut doc: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Malformed JSON in {}: {e}", ledger_path.display()),
+                "InvalidLedgerJsonError",
+                1,
+            );
+        }
+    };
+    let Some(root_obj) = doc.as_object_mut() else {
+        return emit_cli_json_or_err(
+            as_json,
+            "rule_ledger.json root must be a JSON object",
+            "InvalidLedgerSchemaError",
+            1,
+        );
+    };
+    if root_obj.get("schema_version").and_then(Value::as_str) != Some("1.0") {
+        return emit_cli_json_or_err(
+            as_json,
+            "rule_ledger.json requires schema_version == '1.0'",
+            "InvalidLedgerSchemaError",
+            1,
+        );
+    }
+
+    let mut ledger_digest_ok = true;
+    if let Some(rec_lsha) = root_obj
+        .get("ledger_sha256")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        if let Some(r_val) = root_obj.get("rules") {
+            let actual_lsha = canonical_json_sha256(r_val);
+            if rec_lsha != actual_lsha {
+                ledger_digest_ok = false;
+            }
+        }
+    }
+
+    let Some(rules_arr) = root_obj.get_mut("rules").and_then(Value::as_array_mut) else {
+        return emit_cli_json_or_err(
+            as_json,
+            "rule_ledger.json missing 'rules' array",
+            "InvalidLedgerSchemaError",
+            1,
+        );
+    };
+
+    let mut seen_ids = HashSet::new();
+    let mut rule_reports: Vec<Value> = Vec::with_capacity(rules_arr.len());
+    let mut ok_count = 0usize;
+    let mut migratable_count = 0usize;
+    let mut migrated_count = 0usize;
+    let mut broken_count = 0usize;
+    let mut drift_count = 0usize;
+    let mut modified_ledger = false;
+
+    for (idx, item) in rules_arr.iter_mut().enumerate() {
+        let Some(r_obj) = item.as_object_mut() else {
+            broken_count += 1;
+            rule_reports.push(json!({
+                "index": idx,
+                "rule_id": format!("<index:{idx}>"),
+                "ok": false,
+                "pattern_status": "BROKEN",
+                "compile_status": "INVALID_REGEX",
+                "error": "rule entry must be a JSON object",
+                "error_offset": 0,
+            }));
+            continue;
+        };
+        let rid = r_obj
+            .get("rule_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if rid.is_empty() || !rx().rule_id.is_match(&rid) || !seen_ids.insert(rid.clone()) {
+            broken_count += 1;
+            rule_reports.push(json!({
+                "rule_id": if rid.is_empty() { format!("<index:{idx}>") } else { rid },
+                "ok": false,
+                "pattern_status": "BROKEN",
+                "compile_status": "INVALID_REGEX",
+                "error": "invalid or duplicate rule_id",
+                "error_offset": 0,
+            }));
+            continue;
+        }
+        let codifiable = r_obj
+            .get("codifiable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !codifiable {
+            ok_count += 1;
+            rule_reports.push(json!({
+                "rule_id": rid,
+                "status": "prose",
+                "codifiable": false,
+                "ok": true,
+                "pattern_status": "OK",
+                "compile_status": "OK",
+            }));
+            continue;
+        }
+
+        let status_str = r_obj
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !is_valid_codifiable_rule_status(&status_str) {
+            broken_count += 1;
+            rule_reports.push(json!({
+                "rule_id": rid,
+                "status": status_str,
+                "ok": false,
+                "pattern_status": "BROKEN",
+                "compile_status": "INVALID_REGEX",
+                "error": "invalid codifiable rule status",
+                "error_offset": 0,
+            }));
+            continue;
+        }
+
+        let mut rule_drift_reasons: Vec<String> = Vec::new();
+
+        let is_pure_spec = r_obj.get("origin").and_then(Value::as_str) == Some("pure_spec")
+            || r_obj.get("source_mode").and_then(Value::as_str) == Some("pure_spec")
+            || r_obj.get("source_file").is_none_or(Value::is_null);
+        if !is_pure_spec {
+            if let (Some(sf), Some(ls), Some(le), Some(exp_sha)) = (
+                r_obj.get("source_file").and_then(Value::as_str),
+                r_obj.get("line_start").and_then(Value::as_u64),
+                r_obj.get("line_end").and_then(Value::as_u64),
+                r_obj.get("source_sha256").and_then(Value::as_str),
+            ) {
+                let sf_path = ws.join(sf);
+                if sf_path.is_file() {
+                    match compute_line_slice_sha256_on_disk(&sf_path, ls as usize, le as usize) {
+                        Ok(actual) if actual != exp_sha.to_ascii_lowercase() => {
+                            rule_drift_reasons.push("source_sha256 slice drift".to_string());
+                        }
+                        Err(e) => {
+                            rule_drift_reasons.push(format!("source_file check error: {e}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if let (Some(vp), Some(vsha)) = (
+            r_obj.get("validator_path").and_then(Value::as_str),
+            r_obj.get("validator_sha256").and_then(Value::as_str),
+        ) {
+            if vp.contains("..") || vp.starts_with('/') {
+                rule_drift_reasons.push("validator_path outside repository root".to_string());
+            } else {
+                let full_vp = ws.join(vp);
+                if full_vp.exists() {
+                    match read_bytes_nofollow(&full_vp) {
+                        Ok(vb) if sha256_hex(&vb) != vsha.to_ascii_lowercase() => {
+                            rule_drift_reasons.push("validator_sha256 mismatch".to_string());
+                        }
+                        Err(e) => {
+                            rule_drift_reasons.push(format!("validator_path unreadable: {e}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let Some(ir_val) = r_obj.get("ir").cloned() else {
+            drift_count += 1;
+            rule_reports.push(json!({
+                "rule_id": rid,
+                "status": status_str,
+                "ok": false,
+                "sha256_valid": false,
+                "pattern_status": "BROKEN",
+                "compile_status": "INVALID_REGEX",
+                "error": "missing ir object",
+                "error_offset": 0,
+            }));
+            continue;
+        };
+
+        let actual_ir_sha = canonical_json_sha256(&ir_val);
+        let rec_ir_sha = r_obj
+            .get("ir_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if rec_ir_sha != actual_ir_sha {
+            rule_drift_reasons.push("ir_sha256 mismatch".to_string());
+        }
+
+        let Some(ir_obj) = ir_val.as_object() else {
+            drift_count += 1;
+            rule_reports.push(json!({
+                "rule_id": rid,
+                "status": status_str,
+                "ok": false,
+                "pattern_status": "BROKEN",
+                "compile_status": "INVALID_REGEX",
+                "error": "ir must be object",
+                "error_offset": 0,
+            }));
+            continue;
+        };
+        let kind_str = ir_obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(params_obj) = ir_obj.get("params").and_then(Value::as_object) else {
+            drift_count += 1;
+            rule_reports.push(json!({
+                "rule_id": rid,
+                "status": status_str,
+                "ok": false,
+                "pattern_status": "BROKEN",
+                "compile_status": "INVALID_REGEX",
+                "error": "ir.params must be object",
+                "error_offset": 0,
+            }));
+            continue;
+        };
+
+        let insp = inspect_rule_ir_compile(&kind_str, params_obj);
+        let extra_samples = collect_embedded_vector_strings(r_obj);
+
+        match insp.status {
+            CompileStatusKind::Ok => {
+                if rule_drift_reasons.is_empty() {
+                    ok_count += 1;
+                    rule_reports.push(json!({
+                        "rule_id": rid,
+                        "status": status_str,
+                        "kind": kind_str,
+                        "ok": true,
+                        "sha256_valid": true,
+                        "pattern_status": "OK",
+                        "compile_status": "OK",
+                        "migrated": false,
+                    }));
+                } else {
+                    drift_count += 1;
+                    rule_reports.push(json!({
+                        "rule_id": rid,
+                        "status": status_str,
+                        "kind": kind_str,
+                        "ok": false,
+                        "sha256_valid": false,
+                        "pattern_status": "OK",
+                        "compile_status": "OK",
+                        "drift": rule_drift_reasons,
+                    }));
+                }
+            }
+            CompileStatusKind::LoweredLookaround => {
+                if fix && rule_drift_reasons.is_empty() {
+                    if let Some(ref rw) = insp.suggested_rewrite {
+                        let orig_pats: Vec<String> = params_obj
+                            .get("patterns")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let orig_excs: Vec<String> = params_obj
+                            .get("except_patterns")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let icase = kind_str != "forbid_regex_in_files";
+                        match verify_rewrite_equivalence(
+                            &orig_pats,
+                            &orig_excs,
+                            &rw.patterns,
+                            &rw.except_patterns,
+                            icase,
+                            &extra_samples,
+                        ) {
+                            Ok(probes_checked) => {
+                                let mut new_params = params_obj.clone();
+                                new_params.insert("patterns".to_string(), json!(rw.patterns));
+                                if !rw.except_patterns.is_empty() {
+                                    new_params.insert(
+                                        "except_patterns".to_string(),
+                                        json!(rw.except_patterns),
+                                    );
+                                }
+                                let new_ir = json!({
+                                    "schema_version": "1.0",
+                                    "kind": kind_str,
+                                    "params": Value::Object(new_params.clone()),
+                                });
+                                let new_ir_sha = canonical_json_sha256(&new_ir);
+                                r_obj.insert("ir".to_string(), new_ir);
+                                r_obj.insert("ir_sha256".to_string(), Value::String(new_ir_sha));
+                                if r_obj.contains_key("rule_spec") {
+                                    let new_spec = json!({
+                                        "kind": kind_str,
+                                        "params": Value::Object(new_params),
+                                    });
+                                    let new_spec_sha = canonical_json_sha256(&new_spec);
+                                    r_obj.insert("rule_spec".to_string(), new_spec);
+                                    if r_obj.contains_key("spec_sha256") {
+                                        r_obj.insert(
+                                            "spec_sha256".to_string(),
+                                            Value::String(new_spec_sha),
+                                        );
+                                    }
+                                }
+                                modified_ledger = true;
+                                migrated_count += 1;
+                                ok_count += 1;
+                                rule_reports.push(json!({
+                                    "rule_id": rid,
+                                    "status": status_str,
+                                    "kind": kind_str,
+                                    "ok": true,
+                                    "sha256_valid": true,
+                                    "pattern_status": "OK",
+                                    "compile_status": "OK",
+                                    "migrated": true,
+                                    "equivalence_probes_checked": probes_checked,
+                                    "applied_rewrite": rw,
+                                }));
+                                continue;
+                            }
+                            Err(eq_err) => {
+                                migratable_count += 1;
+                                rule_reports.push(json!({
+                                    "rule_id": rid,
+                                    "status": status_str,
+                                    "kind": kind_str,
+                                    "ok": false,
+                                    "sha256_valid": true,
+                                    "pattern_status": "MIGRATABLE_LOOKAROUND",
+                                    "compile_status": "LOWERED_LOOKAROUND",
+                                    "migrated": false,
+                                    "error": eq_err,
+                                    "suggested_rewrite": rw,
+                                }));
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                if !rule_drift_reasons.is_empty() {
+                    drift_count += 1;
+                }
+                migratable_count += 1;
+                rule_reports.push(json!({
+                    "rule_id": rid,
+                    "status": status_str,
+                    "kind": kind_str,
+                    "ok": false,
+                    "sha256_valid": rule_drift_reasons.is_empty(),
+                    "pattern_status": "MIGRATABLE_LOOKAROUND",
+                    "compile_status": "LOWERED_LOOKAROUND",
+                    "migrated": false,
+                    "suggested_rewrite": insp.suggested_rewrite,
+                    "drift": rule_drift_reasons,
+                    "fix_command": "vesper rules verify --fix",
+                }));
+            }
+            CompileStatusKind::InvalidRegex => {
+                broken_count += 1;
+                let (reason, off) = match insp.error {
+                    Some(e) => (e.reason, e.offset),
+                    None => ("invalid regex syntax".to_string(), 0),
+                };
+                rule_reports.push(json!({
+                    "rule_id": rid,
+                    "status": status_str,
+                    "kind": kind_str,
+                    "ok": false,
+                    "sha256_valid": rule_drift_reasons.is_empty(),
+                    "pattern_status": "BROKEN",
+                    "compile_status": "INVALID_REGEX",
+                    "error": reason,
+                    "error_offset": off,
+                    "fix_command": format!("vesper rules demote --rule-id {rid}"),
+                }));
+            }
+        }
+    }
+
+    if modified_ledger {
+        if let Some(r_val) = doc.get("rules").cloned() {
+            let refreshed_lsha = canonical_json_sha256(&r_val);
+            if let Some(ro) = doc.as_object_mut() {
+                if ro.contains_key("ledger_sha256") {
+                    ro.insert("ledger_sha256".to_string(), Value::String(refreshed_lsha));
+                    ledger_digest_ok = true;
+                }
+            }
+        }
+        let pretty = match serde_json::to_vec_pretty(&doc) {
+            Ok(mut b) => {
+                b.push(b'\n');
+                b
+            }
+            Err(e) => {
+                return emit_cli_json_or_err(
+                    as_json,
+                    &format!("Failed to serialize migrated ledger: {e}"),
+                    "SerializeError",
+                    1,
+                );
+            }
+        };
+        if let Err(e) = atomic_write_0600(&ledger_path, &pretty) {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Failed to write migrated ledger {}: {e}", ledger_path.display()),
+                "IoError",
+                1,
+            );
+        }
+    }
+
+    let overall_ok =
+        ledger_digest_ok && broken_count == 0 && drift_count == 0 && migratable_count == 0;
+    let out_doc = json!({
+        "ok": overall_ok,
+        "schema_version": "1.0",
+        "ledger_path": ledger_path.display().to_string(),
+        "ledger_digest_valid": ledger_digest_ok,
+        "fix_applied": modified_ledger,
+        "total_rules": rule_reports.len(),
+        "ok_rules": ok_count,
+        "migrated_rules": migrated_count,
+        "migratable_lookaround_rules": migratable_count,
+        "broken_rules": broken_count,
+        "drifted_rules": drift_count,
+        "rules": rule_reports,
+    });
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out_doc).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!(
+            "Rule Ledger Verify {}: ok={}/{} migrated={} migratable_lookaround={} broken={} drifted={}",
+            if overall_ok { "PASS" } else { "FAIL" },
+            ok_count,
+            rule_reports.len(),
+            migrated_count,
+            migratable_count,
+            broken_count,
+            drift_count
+        );
+        for rr in out_doc["rules"].as_array().into_iter().flatten() {
+            let rid = rr["rule_id"].as_str().unwrap_or("<rule>");
+            let pst = rr["pattern_status"].as_str().unwrap_or("OK");
+            if pst == "MIGRATABLE_LOOKAROUND" {
+                println!(
+                    "  [MIGRATABLE_LOOKAROUND] {rid}: rewrite -> {} (run 'vesper rules verify --fix')",
+                    rr["suggested_rewrite"]
+                );
+            } else if pst == "BROKEN" {
+                println!(
+                    "  [BROKEN] {rid}: {} at offset {} (fix: vesper rules demote --rule-id {rid})",
+                    rr["error"].as_str().unwrap_or("invalid regex"),
+                    rr["error_offset"].as_u64().unwrap_or(0)
+                );
+            } else if rr["migrated"].as_bool() == Some(true) {
+                println!("  [MIGRATED] {rid}: lookaround lowered to pure-Rust patterns + except_patterns");
+            }
+        }
+    }
+
+    if overall_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn slugify_rule_id(prefix: &str, idx: usize, text: &str) -> String {
+    let digest = sha256_hex(text.as_bytes());
+    let clean_p: String = prefix
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("{}-{}-{}", clean_p.trim_matches('-'), idx + 1, &digest[..6])
+}
+
+fn command_literal_to_anchored_regex(lit: &str) -> String {
+    let toks: Vec<String> = lit.split_whitespace().map(regex::escape).collect();
+    if toks.is_empty() {
+        return "^__invalid_empty__$".to_string();
+    }
+    let last = toks.last().unwrap();
+    let tail_bound = if last
+        .as_bytes()
+        .last()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        r"\b"
+    } else {
+        ""
+    };
+    format!("^{}{}", toks.join(r"\s+"), tail_bound)
+}
+
+fn split_prose_exception(clause: &str) -> (&str, Option<&str>) {
+    static EXC_SPLIT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = EXC_SPLIT_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\b(?:except(?:\s+for|\s+when|\s+in)?|unless)\b|\u{9664}\u{4e86}|\u{9664}\u{975e})",
+        )
+        .expect("valid exception split regex")
+    });
+    if let Some(m) = re.find(clause) {
+        let head = clause[..m.start()].trim();
+        let tail = clause[m.end()..].trim();
+        if !head.is_empty() && !tail.is_empty() {
+            return (head, Some(tail));
+        }
+    }
+    (clause.trim(), None)
+}
+
+fn compile_prose_clause_to_ir(clause: &str) -> Option<(String, Value)> {
+    let (main_part, exc_part) = split_prose_exception(clause);
+    let kind = classify_codifiable_kind(main_part).or_else(|| classify_codifiable_kind(clause))?;
+    let main_anchors = extract_hard_anchors(main_part);
+    let exc_anchors = exc_part.map(extract_hard_anchors);
+
+    match kind {
+        "forbid_command_pattern" => {
+            let mut pats: Vec<String> = main_anchors
+                .backticks
+                .iter()
+                .filter(|bt| !bt.is_empty())
+                .map(|bt| command_literal_to_anchored_regex(bt))
+                .collect();
+            if pats.is_empty() {
+                if let Some(m) = rx().cmd_signal.find(main_part) {
+                    let s = m.as_str().trim_matches('`').trim();
+                    if !s.is_empty() {
+                        pats.push(command_literal_to_anchored_regex(s));
+                    }
+                }
+            }
+            if pats.is_empty() {
+                return None;
+            }
+            let mut excs: Vec<String> = Vec::new();
+            if let Some(ea) = exc_anchors {
+                for bt in &ea.backticks {
+                    if !bt.is_empty() {
+                        excs.push(command_literal_to_anchored_regex(bt));
+                    }
+                }
+                if excs.is_empty() {
+                    for p in &ea.paths {
+                        excs.push(regex::escape(p));
+                    }
+                }
+            }
+            let mut params = Map::new();
+            params.insert("patterns".to_string(), json!(pats));
+            if !excs.is_empty() {
+                params.insert("except_patterns".to_string(), json!(excs));
+            }
+            Some((kind.to_string(), Value::Object(params)))
+        }
+        "forbid_path" => {
+            let mut paths: Vec<String> = main_anchors
+                .backticks
+                .iter()
+                .filter(|bt| {
+                    (bt.contains('/') || bt.contains('.') || bt.contains('*')) && !bt.contains(' ')
+                })
+                .cloned()
+                .collect();
+            if paths.is_empty() {
+                paths = main_anchors.paths.clone();
+            }
+            if paths.is_empty() {
+                return None;
+            }
+            let mut excs: Vec<String> = Vec::new();
+            if let Some(ea) = exc_anchors {
+                for bt in &ea.backticks {
+                    if (bt.contains('/') || bt.contains('.') || bt.contains('*'))
+                        && !bt.contains(' ')
+                    {
+                        excs.push(bt.clone());
+                    }
+                }
+                if excs.is_empty() {
+                    excs.extend(ea.paths);
+                }
+            }
+            let mut params = Map::new();
+            params.insert("paths".to_string(), json!(paths));
+            if !excs.is_empty() {
+                params.insert("except_patterns".to_string(), json!(excs));
+            }
+            Some((kind.to_string(), Value::Object(params)))
+        }
+        "max_file_bytes" => {
+            let limit = extract_byte_limit(main_part);
+            let mut paths: Vec<String> = main_anchors
+                .backticks
+                .iter()
+                .filter(|bt| !bt.contains(' '))
+                .cloned()
+                .collect();
+            if paths.is_empty() {
+                paths = main_anchors.paths;
+            }
+            if paths.is_empty() {
+                paths.push("AGENTS.md".to_string());
+            }
+            Some((
+                kind.to_string(),
+                json!({
+                    "paths": paths,
+                    "max_bytes": limit,
+                }),
+            ))
+        }
+        "forbid_regex_in_files" => {
+            let mut pats = Vec::new();
+            for bt in &main_anchors.backticks {
+                if !bt.contains('/') && !bt.starts_with("*.") {
+                    pats.push(regex::escape(bt));
+                }
+            }
+            if pats.is_empty() {
+                for q in &main_anchors.quoted {
+                    if !q.trim().is_empty() {
+                        pats.push(regex::escape(q.trim()));
+                    }
+                }
+            }
+            if pats.is_empty() {
+                pats.push("TODO".to_string());
+            }
+            let globs: Vec<String> = main_anchors
+                .paths
+                .into_iter()
+                .filter(|p| p.contains('*') || p.contains('/') || p.contains('.'))
+                .collect();
+            let mut params = Map::new();
+            params.insert("patterns".to_string(), json!(pats));
+            if !globs.is_empty() {
+                params.insert("include_globs".to_string(), json!(globs));
+            }
+            if let Some(ea) = exc_anchors {
+                let excs: Vec<String> = ea
+                    .backticks
+                    .into_iter()
+                    .map(|s| regex::escape(&s))
+                    .collect();
+                if !excs.is_empty() {
+                    params.insert("except_patterns".to_string(), json!(excs));
+                }
+            }
+            Some((kind.to_string(), Value::Object(params)))
+        }
+        "require_json_keys" => {
+            let mut file_target = "config.json".to_string();
+            let mut keys = Vec::new();
+            for bt in &main_anchors.backticks {
+                if bt.ends_with(".json") {
+                    file_target = bt.clone();
+                } else if !bt.contains(' ') && !bt.contains('/') {
+                    keys.push(bt.clone());
+                }
+            }
+            if keys.is_empty() {
+                keys.push("schema_version".to_string());
+            }
+            Some((
+                kind.to_string(),
+                json!({
+                    "file": file_target,
+                    "required_keys": keys,
+                }),
+            ))
+        }
+        "require_file_exists" => {
+            let mut paths = main_anchors.paths;
+            if paths.is_empty() {
+                paths = main_anchors
+                    .backticks
+                    .into_iter()
+                    .filter(|s| !s.contains(' '))
+                    .collect();
+            }
+            if paths.is_empty() {
+                paths.push("README.md".to_string());
+            }
+            Some((
+                kind.to_string(),
+                json!({
+                    "paths": paths,
+                }),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn materialize_sample_from_regex(pat: &str) -> String {
+    let mut out = String::new();
+    let bytes = pat.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b's' => out.push(' '),
+                b'd' => out.push('7'),
+                b'w' => out.push('v'),
+                b'S' => out.push('z'),
+                b'b' | b'A' | b'Z' => {}
+                other => out.push(other as char),
+            }
+            i += 2;
+            continue;
+        }
+        match b {
+            b'^' | b'$' | b'+' | b'?' | b'*' => i += 1,
+            b'.' => {
+                out.push('x');
+                i += 1;
+            }
+            b'(' => {
+                if pat[i..].starts_with("(?:") {
+                    i += 3;
+                } else if pat[i..].starts_with("(?!") {
+                    let mut depth = 1usize;
+                    let mut j = i + 3;
+                    while j < bytes.len() && depth > 0 {
+                        if bytes[j] == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == b'(' {
+                            depth += 1;
+                        } else if bytes[j] == b')' {
+                            depth -= 1;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                } else if pat[i..].starts_with("(?=") {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            b')' => i += 1,
+            b'|' => break,
+            b'[' => {
+                if let Some(rel) = pat[i + 1..].find(']') {
+                    let cls = &pat[i + 1..i + 1 + rel];
+                    out.push(if cls.starts_with('^') {
+                        'z'
+                    } else {
+                        cls.chars().next().unwrap_or('a')
+                    });
+                    i = i + 1 + rel + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            ch => {
+                out.push(ch as char);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn materialize_sample_from_path_glob(pat: &str) -> String {
+    let mut s = pat.replace("**/*", "sub/target_file.txt");
+    s = s.replace("**", "sub_target");
+    s = s.replace('*', "sample");
+    s = s.replace('?', "a");
+    if s.ends_with('/') {
+        s.push_str("file.txt");
+    }
+    s
+}
+
+fn synthesize_rule_test_vectors(kind: &str, params_obj: &Map<String, Value>) -> Value {
+    match kind {
+        "forbid_command_pattern" => {
+            let p0 = params_obj
+                .get("patterns")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .unwrap_or("^forbidden_cmd");
+            let mut pos_cmd = materialize_sample_from_regex(p0);
+            if !p0.ends_with('$') {
+                pos_cmd.push_str(" __vesper_violation_arg__");
+            }
+            let mut negs = Vec::new();
+            if let Some(excs) = params_obj.get("except_patterns").and_then(Value::as_array) {
+                for e in excs.iter().filter_map(Value::as_str) {
+                    let exc_cmd = materialize_sample_from_regex(e);
+                    if !exc_cmd.trim().is_empty() {
+                        negs.push(json!({"kind": "command", "command": exc_cmd, "expect": "allow"}));
+                    }
+                }
+            }
+            negs.push(json!({"kind": "command", "command": "echo vesper_benign_check", "expect": "allow"}));
+            let boundary = vec![json!({"kind": "command", "command": "true", "expect": "allow"})];
+            json!({
+                "positive": [{"kind": "command", "command": pos_cmd.trim(), "expect": "deny"}],
+                "negative": negs,
+                "boundary": boundary,
+            })
+        }
+        "forbid_path" => {
+            let p0 = params_obj
+                .get("paths")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .unwrap_or("locked/target.txt");
+            let pos_path = materialize_sample_from_path_glob(p0);
+            let mut negs = Vec::new();
+            if let Some(excs) = params_obj.get("except_patterns").and_then(Value::as_array) {
+                for e in excs.iter().filter_map(Value::as_str) {
+                    negs.push(json!({
+                        "kind": "write",
+                        "path": materialize_sample_from_path_glob(e),
+                        "content": "allowed exception\n",
+                        "expect": "allow"
+                    }));
+                }
+            }
+            negs.push(json!({
+                "kind": "write",
+                "path": "vesper_benign_unprotected/note.txt",
+                "content": "benign\n",
+                "expect": "allow"
+            }));
+            json!({
+                "positive": [{
+                    "kind": "write",
+                    "path": pos_path,
+                    "content": "blocked write\n",
+                    "expect": "deny"
+                }],
+                "negative": negs,
+                "boundary": [{
+                    "kind": "write",
+                    "path": "vesper_sibling_boundary_ok.txt",
+                    "content": "ok\n",
+                    "expect": "allow"
+                }],
+            })
+        }
+        "max_file_bytes" => {
+            let max_b = params_obj
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(1024) as usize;
+            let p0 = params_obj
+                .get("paths")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .unwrap_or("LIMITED.md");
+            let tgt = materialize_sample_from_path_glob(p0);
+            let over = "x".repeat(max_b.saturating_add(1));
+            let under = "x".repeat((max_b / 2).max(1).min(max_b));
+            let exact = "x".repeat(max_b);
+            json!({
+                "positive": [{"kind": "write", "path": tgt, "content": over, "expect": "deny"}],
+                "negative": [{"kind": "write", "path": tgt, "content": under, "expect": "allow"}],
+                "boundary": [{"kind": "write", "path": tgt, "content": exact, "expect": "allow"}],
+            })
+        }
+        "forbid_regex_in_files" => {
+            let p0 = params_obj
+                .get("patterns")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .unwrap_or("FORBIDDEN_MARKER");
+            let g0 = params_obj
+                .get("include_globs")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .unwrap_or("src/sample.txt");
+            let tgt = materialize_sample_from_path_glob(g0);
+            let bad_body = format!("header\n{}\nfooter\n", materialize_sample_from_regex(p0));
+            let mut negs = Vec::new();
+            if let Some(excs) = params_obj.get("except_patterns").and_then(Value::as_array) {
+                if let Some(e0) = excs.first().and_then(Value::as_str) {
+                    negs.push(json!({
+                        "kind": "write",
+                        "path": tgt,
+                        "content": materialize_sample_from_regex(e0),
+                        "expect": "allow"
+                    }));
+                }
+            }
+            negs.push(json!({
+                "kind": "write",
+                "path": tgt,
+                "content": "completely clean file body\n",
+                "expect": "allow"
+            }));
+            json!({
+                "positive": [{"kind": "write", "path": tgt, "content": bad_body, "expect": "deny"}],
+                "negative": negs,
+                "boundary": [{"kind": "write", "path": "unmatched_ext.bin_ok", "content": "ok\n", "expect": "allow"}],
+            })
+        }
+        "require_json_keys" => {
+            let file_p = params_obj
+                .get("file")
+                .and_then(Value::as_str)
+                .unwrap_or("config.json");
+            let req_keys: Vec<&str> = params_obj
+                .get("required_keys")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_else(|| vec!["schema_version"]);
+            let mut valid_map = Map::new();
+            for k in &req_keys {
+                valid_map.insert((*k).to_string(), json!("ok"));
+            }
+            let valid_json = serde_json::to_string(&Value::Object(valid_map)).unwrap_or_default();
+            json!({
+                "positive": [{"kind": "write", "path": file_p, "content": "{}", "expect": "deny"}],
+                "negative": [{"kind": "write", "path": file_p, "content": valid_json, "expect": "allow"}],
+                "boundary": [{"kind": "write", "path": "unrelated_other.json", "content": "{}", "expect": "allow"}],
+            })
+        }
+        _ => json!({
+            "positive": [],
+            "negative": [{"kind": "command", "command": "echo ok", "expect": "allow"}],
+            "boundary": [],
+        }),
+    }
+}
+
+fn build_draft_rule_entry(
+    rule_id: &str,
+    title: &str,
+    kind: &str,
+    params: Value,
+    source_file: Option<&str>,
+) -> Result<Value, String> {
+    if rule_id.is_empty() || !rx().rule_id.is_match(rule_id) {
+        return Err(format!("Invalid rule_id {rule_id:?}; expected [A-Za-z0-9._-]+"));
+    }
+    let Some(p_obj) = params.as_object() else {
+        return Err("rule params must be a JSON object".to_string());
+    };
+    let insp = inspect_rule_ir_compile(kind, p_obj);
+    if insp.status == CompileStatusKind::InvalidRegex {
+        let detail = insp
+            .error
+            .map(|e| format!("{} at offset {}", e.reason, e.offset))
+            .unwrap_or_else(|| "invalid rule IR".to_string());
+        return Err(format!("Rule {rule_id} failed compilation: {detail}"));
+    }
+    let vectors = synthesize_rule_test_vectors(kind, p_obj);
+    let ir = json!({
+        "schema_version": "1.0",
+        "kind": kind,
+        "params": params,
+    });
+    let ir_sha = canonical_json_sha256(&ir);
+    let rule_spec = json!({
+        "kind": kind,
+        "params": ir["params"],
+    });
+    let spec_sha = canonical_json_sha256(&rule_spec);
+    let origin = if source_file.is_some() {
+        "clause"
+    } else {
+        "pure_spec"
+    };
+    Ok(json!({
+        "rule_id": rule_id,
+        "title": title,
+        "codifiable": true,
+        "rule_kind": "mechanical",
+        "status": "staged",
+        "origin": origin,
+        "source_mode": origin,
+        "source_file": source_file,
+        "evaporation_check": if source_file.is_some() { "enabled" } else { "skipped" },
+        "rule_spec": rule_spec,
+        "spec_sha256": spec_sha,
+        "ir": ir,
+        "ir_sha256": ir_sha,
+        "compile_status": insp.status.as_list_str(),
+        "test_vectors": vectors,
+    }))
+}
+
+/// Implements `vesper rules compile`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_rules_compile(
+    workspace: Option<&Path>,
+    explicit_ledger: Option<&Path>,
+    input_path: Option<&Path>,
+    spec_path: Option<&Path>,
+    from_prose: Option<&str>,
+    rule_id: Option<&str>,
+    title: Option<&str>,
+    out_path: Option<&Path>,
+    as_json: bool,
+) -> ExitCode {
+    let ws = expand_tilde(workspace.unwrap_or_else(|| Path::new(".")));
+    let mut candidates: Vec<Value> = Vec::new();
+
+    if let Some(sp) = spec_path {
+        let resolved = expand_tilde(sp);
+        let raw = match read_bytes_nofollow(&resolved) {
+            Ok(b) => b,
+            Err(e) => {
+                return emit_cli_json_or_err(
+                    as_json,
+                    &format!("Unable to read --spec {}: {e}", sp.display()),
+                    "InvalidRuleFileError",
+                    2,
+                );
+            }
+        };
+        let sdoc: Value = match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return emit_cli_json_or_err(
+                    as_json,
+                    &format!("Malformed JSON in --spec {}: {e}", sp.display()),
+                    "InvalidRuleFileError",
+                    2,
+                );
+            }
+        };
+        let kind = sdoc
+            .get("kind")
+            .or_else(|| sdoc.get("ir").and_then(|i| i.get("kind")))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let params = sdoc
+            .get("params")
+            .or_else(|| sdoc.get("ir").and_then(|i| i.get("params")))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let eff_id = rule_id
+            .or_else(|| sdoc.get("rule_id").and_then(Value::as_str))
+            .map(str::to_string)
+            .unwrap_or_else(|| slugify_rule_id(kind, 0, &params.to_string()));
+        let eff_title = title
+            .or_else(|| sdoc.get("title").and_then(Value::as_str))
+            .unwrap_or(&eff_id);
+        match build_draft_rule_entry(&eff_id, eff_title, kind, params, None) {
+            Ok(entry) => candidates.push(entry),
+            Err(e) => return emit_cli_json_or_err(as_json, &e, "CompileError", 1),
+        }
+    } else if let Some(prose_txt) = from_prose {
+        let Some((kind, params)) = compile_prose_clause_to_ir(prose_txt) else {
+            return emit_cli_json_or_err(
+                as_json,
+                "Clause could not be deterministically compiled into a mechanical G8 rule",
+                "NonCodifiableClauseError",
+                1,
+            );
+        };
+        let eff_id = rule_id
+            .map(str::to_string)
+            .unwrap_or_else(|| slugify_rule_id(&kind, 0, prose_txt));
+        let eff_title = title.unwrap_or(prose_txt.trim());
+        match build_draft_rule_entry(&eff_id, eff_title, &kind, params, None) {
+            Ok(entry) => candidates.push(entry),
+            Err(e) => return emit_cli_json_or_err(as_json, &e, "CompileError", 1),
+        }
+    } else {
+        let scanned = if let Some(inp) = input_path {
+            match scan_explicit_files(&ws, &[inp.to_path_buf()]) {
+                Ok(s) => s,
+                Err(e) => return emit_cli_json_or_err(as_json, &e.message, e.error_type, e.exit_code),
+            }
+        } else {
+            scan_host_prose_rules(&ws, true)
+        };
+
+        for (idx, cl) in scanned.clauses.iter().enumerate() {
+            if let Some((kind, params)) = compile_prose_clause_to_ir(&cl.text) {
+                let eff_id = if scanned.clauses.len() == 1 || candidates.is_empty() {
+                    rule_id
+                        .map(str::to_string)
+                        .unwrap_or_else(|| slugify_rule_id(&kind, idx, &cl.text))
+                } else {
+                    slugify_rule_id(&kind, idx, &cl.text)
+                };
+                let eff_title = if candidates.is_empty() {
+                    title.unwrap_or(&cl.text)
+                } else {
+                    &cl.text
+                };
+                if let Ok(entry) = build_draft_rule_entry(&eff_id, eff_title, &kind, params, None) {
+                    candidates.push(entry);
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return emit_cli_json_or_err(
+            as_json,
+            "No codifiable mechanical G8 candidate clauses found to compile",
+            "EmptyCompileResult",
+            1,
+        );
+    }
+
+    let bundle = json!({
+        "ok": true,
+        "schema_version": "1.0",
+        "compiled_count": candidates.len(),
+        "candidates": candidates,
+    });
+
+    if let Some(op) = out_path {
+        let dest = expand_tilde(op);
+        let mut pretty = serde_json::to_vec_pretty(&bundle).unwrap_or_default();
+        pretty.push(b'\n');
+        if let Err(e) = atomic_write_0600(&dest, &pretty) {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Failed to write compiled output {}: {e}", dest.display()),
+                "IoError",
+                1,
+            );
+        }
+    } else if explicit_ledger.is_some()
+        || env::var_os("VESPER_RULE_LEDGER_PATH").is_some_and(|v| !v.is_empty())
+        || ws.join(".vesper").is_dir()
+    {
+        if let Ok(led_target) = resolve_ledger_file_for_action(Some(&ws), explicit_ledger, true) {
+            let cache_dest = led_target
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("compiled_candidates.json");
+            let mut pretty = serde_json::to_vec_pretty(&bundle).unwrap_or_default();
+            pretty.push(b'\n');
+            let _ = atomic_write_0600(&cache_dest, &pretty);
+        }
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!(
+            "Compiled {} G8 candidate rule(s){}",
+            bundle["compiled_count"].as_u64().unwrap_or(0),
+            out_path
+                .map(|p| format!(" -> {}", p.display()))
+                .unwrap_or_default()
+        );
+        for c in bundle["candidates"].as_array().into_iter().flatten() {
+            let sha = c["ir_sha256"].as_str().unwrap_or("");
+            println!(
+                "  - {} ({}) ir={}",
+                c["rule_id"].as_str().unwrap_or(""),
+                c["ir"]["kind"].as_str().unwrap_or(""),
+                &sha[..12.min(sha.len())]
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Implements `vesper rules apply` (stages compiled candidate rules into `rule_ledger.json`).
+pub fn run_rules_apply(
+    workspace: Option<&Path>,
+    explicit_ledger: Option<&Path>,
+    compiled_input: Option<&Path>,
+    override_rule_id: Option<&str>,
+    stage_status: &str,
+    dry_run: bool,
+    as_json: bool,
+) -> ExitCode {
+    if !matches!(stage_status, "staged" | "candidate" | "pending") {
+        return emit_cli_json_or_err(
+            as_json,
+            "--status for 'vesper rules apply' must be 'staged', 'candidate', or 'pending'",
+            "ArgumentError",
+            2,
+        );
+    }
+    let ledger_path = match resolve_ledger_file_for_action(workspace, explicit_ledger, true) {
+        Ok(p) => p,
+        Err(e) => return emit_cli_json_or_err(as_json, &e.message, e.error_type, e.exit_code),
+    };
+    let in_path = if let Some(ci) = compiled_input {
+        expand_tilde(ci)
+    } else {
+        ledger_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("compiled_candidates.json")
+    };
+    let raw_in = match read_bytes_nofollow(&in_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Unable to read compiled candidate {}: {e}", in_path.display()),
+                "InvalidRuleFileError",
+                2,
+            );
+        }
+    };
+    let in_doc: Value = match serde_json::from_slice(&raw_in) {
+        Ok(v) => v,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Malformed JSON in {}: {e}", in_path.display()),
+                "InvalidRuleFileError",
+                2,
+            );
+        }
+    };
+
+    let raw_items: Vec<Value> = if let Some(arr) = in_doc.get("candidates").and_then(Value::as_array) {
+        arr.clone()
+    } else if let Some(arr) = in_doc.as_array() {
+        arr.clone()
+    } else if let Some(r) = in_doc.get("rule") {
+        vec![r.clone()]
+    } else {
+        vec![in_doc]
+    };
+
+    if raw_items.is_empty() {
+        return emit_cli_json_or_err(
+            as_json,
+            "Input contains 0 candidate rules to stage",
+            "EmptyApplyError",
+            1,
+        );
+    }
+
+    let mut staged_entries: Vec<Value> = Vec::with_capacity(raw_items.len());
+    for (idx, item) in raw_items.iter().enumerate() {
+        let entry = if item.get("ir").is_some() && item.get("rule_id").is_some() {
+            let mut cloned = item.clone();
+            if let Some(obj) = cloned.as_object_mut() {
+                if let Some(ov_id) = override_rule_id {
+                    if raw_items.len() == 1 {
+                        obj.insert("rule_id".to_string(), Value::String(ov_id.to_string()));
+                    }
+                }
+                let rid = obj
+                    .get("rule_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let Some(ir_val) = obj.get("ir").cloned() else {
+                    return emit_cli_json_or_err(as_json, "Missing ir in candidate", "ApplyError", 1);
+                };
+                let kind = ir_val.get("kind").and_then(Value::as_str).unwrap_or("");
+                let Some(p_obj) = ir_val.get("params").and_then(Value::as_object) else {
+                    return emit_cli_json_or_err(as_json, "Missing ir.params in candidate", "ApplyError", 1);
+                };
+                let insp = inspect_rule_ir_compile(kind, p_obj);
+                if insp.status == CompileStatusKind::InvalidRegex {
+                    let msg = insp
+                        .error
+                        .map(|e| format!("{} at offset {}", e.reason, e.offset))
+                        .unwrap_or_else(|| "invalid regex".to_string());
+                    return emit_cli_json_or_err(
+                        as_json,
+                        &format!("Refusing to stage invalid rule {rid}: {msg}"),
+                        "CompileError",
+                        1,
+                    );
+                }
+                if !obj.contains_key("test_vectors") {
+                    obj.insert(
+                        "test_vectors".to_string(),
+                        synthesize_rule_test_vectors(kind, p_obj),
+                    );
+                }
+                obj.insert("codifiable".to_string(), Value::Bool(true));
+                obj.insert("status".to_string(), Value::String(stage_status.to_string()));
+                obj.insert(
+                    "ir_sha256".to_string(),
+                    Value::String(canonical_json_sha256(&ir_val)),
+                );
+            }
+            cloned
+        } else {
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            let params = item.get("params").cloned().unwrap_or_else(|| json!({}));
+            let rid = override_rule_id
+                .or_else(|| item.get("rule_id").and_then(Value::as_str))
+                .map(str::to_string)
+                .unwrap_or_else(|| slugify_rule_id(kind, idx, &params.to_string()));
+            let ttl = item.get("title").and_then(Value::as_str).unwrap_or(&rid);
+            match build_draft_rule_entry(&rid, ttl, kind, params, None) {
+                Ok(mut built) => {
+                    if let Some(o) = built.as_object_mut() {
+                        o.insert("status".to_string(), Value::String(stage_status.to_string()));
+                    }
+                    built
+                }
+                Err(e) => return emit_cli_json_or_err(as_json, &e, "ApplyError", 1),
+            }
+        };
+        staged_entries.push(entry);
+    }
+
+    let mut ledger_doc = if fs::symlink_metadata(&ledger_path).is_ok() {
+        let raw_led = match read_bytes_nofollow(&ledger_path) {
+            Ok(b) => b,
+            Err(e) => {
+                return emit_cli_json_or_err(
+                    as_json,
+                    &format!("Unable to read existing ledger {}: {e}", ledger_path.display()),
+                    "LedgerError",
+                    1,
+                );
+            }
+        };
+        match serde_json::from_slice::<Value>(&raw_led) {
+            Ok(v) => v,
+            Err(e) => {
+                return emit_cli_json_or_err(
+                    as_json,
+                    &format!("Corrupt JSON in existing ledger {}: {e}", ledger_path.display()),
+                    "LedgerError",
+                    1,
+                );
+            }
+        }
+    } else {
+        json!({
+            "schema_version": "1.0",
+            "rules": [],
+        })
+    };
+
+    let Some(root_obj) = ledger_doc.as_object_mut() else {
+        return emit_cli_json_or_err(as_json, "Ledger root must be JSON object", "LedgerError", 1);
+    };
+    root_obj.insert("schema_version".to_string(), Value::String("1.0".to_string()));
+    if !root_obj.contains_key("rules") {
+        root_obj.insert("rules".to_string(), json!([]));
+    }
+    let Some(rules_arr) = root_obj.get_mut("rules").and_then(Value::as_array_mut) else {
+        return emit_cli_json_or_err(as_json, "Ledger rules must be JSON array", "LedgerError", 1);
+    };
+
+    let mut staged_ids = Vec::new();
+    for entry in staged_entries {
+        let rid = entry["rule_id"].as_str().unwrap_or("").to_string();
+        if let Some(existing_slot) = rules_arr
+            .iter_mut()
+            .find(|r| r.get("rule_id").and_then(Value::as_str) == Some(rid.as_str()))
+        {
+            *existing_slot = entry;
+        } else {
+            rules_arr.push(entry);
+        }
+        staged_ids.push(rid);
+    }
+
+    let rules_snapshot = Value::Array(rules_arr.clone());
+    let lsha = canonical_json_sha256(&rules_snapshot);
+    root_obj.insert("ledger_sha256".to_string(), Value::String(lsha.clone()));
+
+    if !dry_run {
+        let mut pretty = serde_json::to_vec_pretty(&ledger_doc).unwrap_or_default();
+        pretty.push(b'\n');
+        if let Err(e) = atomic_write_0600(&ledger_path, &pretty) {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Failed to write ledger {}: {e}", ledger_path.display()),
+                "IoError",
+                1,
+            );
+        }
+    }
+
+    let res = json!({
+        "ok": true,
+        "dry_run": dry_run,
+        "status": stage_status,
+        "ledger_path": ledger_path.display().to_string(),
+        "ledger_sha256": lsha,
+        "staged_rule_ids": staged_ids,
+    });
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!(
+            "{} {} rule(s) into {} as status={stage_status}: {}",
+            if dry_run { "Dry-run staged" } else { "Staged" },
+            staged_ids.len(),
+            ledger_path.display(),
+            staged_ids.join(", ")
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn evaluate_vector_against_ephemeral_rule(
+    ephem_ws: &Path,
+    ephem_policy_path: &Path,
+    ephem_ledger_path: &Path,
+    rule_id: &str,
+    ir: &Value,
+    vec_obj: &Value,
+) -> Result<bool, String> {
+    let ir_sha = canonical_json_sha256(ir);
+    let ledger = json!({
+        "schema_version": "1.0",
+        "rules": [{
+            "rule_id": rule_id,
+            "title": rule_id,
+            "codifiable": true,
+            "status": "verified",
+            "origin": "pure_spec",
+            "ir": ir,
+            "ir_sha256": ir_sha,
+        }]
+    });
+    atomic_write_0600(
+        ephem_ledger_path,
+        serde_json::to_vec(&ledger).unwrap_or_default().as_slice(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let v_kind = vec_obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("command");
+    let cwd_str = ephem_ws.to_string_lossy().to_string();
+    let pol_str = ephem_policy_path.to_string_lossy().to_string();
+
+    let req = if v_kind == "write" {
+        let p = vec_obj
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("sample.txt")
+            .to_string();
+        let c = vec_obj
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("sample\n")
+            .to_string();
+        HookRequest {
+            host: HostProtocol::Generic,
+            event: HookEventKind::PreToolUse,
+            tool_name: Some("Write".to_string()),
+            command_key: None,
+            command: None,
+            target_path: Some(p.clone()),
+            path_values: vec![p],
+            content: Some(c),
+            model_param: None,
+            original_tool_input: None,
+            cwd: Some(cwd_str),
+            run_mode: Some("unattended".to_string()),
+            unattended: Some(true),
+            actor_role: None,
+            protected_paths_file: Some(pol_str),
+            stop_hook_active: false,
+            assistant_message: None,
+            termination_reason: None,
+            execution_num: None,
+        }
+    } else {
+        let cmd = vec_obj
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("echo ok")
+            .to_string();
+        HookRequest {
+            host: HostProtocol::Generic,
+            event: HookEventKind::PreToolUse,
+            tool_name: Some("Bash".to_string()),
+            command_key: Some("command".to_string()),
+            command: Some(cmd),
+            target_path: None,
+            path_values: Vec::new(),
+            content: None,
+            model_param: None,
+            original_tool_input: None,
+            cwd: Some(cwd_str),
+            run_mode: Some("unattended".to_string()),
+            unattended: Some(true),
+            actor_role: None,
+            protected_paths_file: Some(pol_str),
+            stop_hook_active: false,
+            assistant_message: None,
+            termination_reason: None,
+            execution_num: None,
+        }
+    };
+
+    let verdict = evaluate_g1_g8_rules(&req);
+    Ok(matches!(
+        verdict,
+        HookVerdict::Deny { .. } | HookVerdict::StopBlock { .. } | HookVerdict::Ask { .. }
+    ))
+}
+
+fn generate_ir_mutants(kind: &str, params_obj: &Map<String, Value>) -> Vec<(String, Value)> {
+    let mut mutants = Vec::new();
+    match kind {
+        "forbid_command_pattern" => {
+            let mut hollow = params_obj.clone();
+            hollow.insert(
+                "patterns".to_string(),
+                json!(["^__vesper_hollow_never_matches_99182__$"]),
+            );
+            mutants.push((
+                "hollow_pattern".to_string(),
+                json!({"schema_version": "1.0", "kind": kind, "params": Value::Object(hollow)}),
+            ));
+
+            let mut overbroad = params_obj.clone();
+            overbroad.insert("patterns".to_string(), json!([".*"]));
+            overbroad.remove("except_patterns");
+            mutants.push((
+                "overbroad_wildcard".to_string(),
+                json!({"schema_version": "1.0", "kind": kind, "params": Value::Object(overbroad)}),
+            ));
+
+            if params_obj
+                .get("except_patterns")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                let mut drop_exc = params_obj.clone();
+                drop_exc.remove("except_patterns");
+                mutants.push((
+                    "drop_except_patterns".to_string(),
+                    json!({"schema_version": "1.0", "kind": kind, "params": Value::Object(drop_exc)}),
+                ));
+            } else {
+                let mut boundary = params_obj.clone();
+                boundary.insert(
+                    "patterns".to_string(),
+                    json!(["^__vesper_boundary_shifted_token__$"]),
+                );
+                mutants.push((
+                    "boundary_anchor_shift".to_string(),
+                    json!({"schema_version": "1.0", "kind": kind, "params": Value::Object(boundary)}),
+                ));
+            }
+        }
+        "forbid_path" => {
+            let mut hollow = params_obj.clone();
+            hollow.insert(
+                "paths".to_string(),
+                json!(["__vesper_never_exist_path__/none.txt"]),
+            );
+            mutants.push((
+                "hollow_path".to_string(),
+                json!({"schema_version": "1.0", "kind": kind, "params": Value::Object(hollow)}),
+            ));
+
+            let mut overbroad = params_obj.clone();
+            overbroad.insert("paths".to_string(), json!(["*"]));
+            overbroad.remove("except_patterns");
+            mutants.push((
+                "overbroad_glob".to_string(),
+                json!({"schema_version": "1.0", "kind": kind, "params": Value::Object(overbroad)}),
+            ));
+
+            if params_obj
+                .get("except_patterns")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                let mut drop_exc = params_obj.clone();
+                drop_exc.remove("except_patterns");
+                mutants.push((
+                    "drop_except_patterns".to_string(),
+                    json!({"schema_version": "1.0", "kind": kind, "params": Value::Object(drop_exc)}),
+                ));
+            }
+        }
+        "max_file_bytes" => {
+            let mb = params_obj
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(1024);
+            let mut relaxed = params_obj.clone();
+            relaxed.insert("max_bytes".to_string(), json!(mb.saturating_add(1_000_000)));
+            mutants.push((
+                "relaxed_ceiling".to_string(),
+                json!({"schema_version": "1.0", "kind": kind, "params": Value::Object(relaxed)}),
+            ));
+
+            if mb > 1 {
+                let mut off_by_one = params_obj.clone();
+                off_by_one.insert("max_bytes".to_string(), json!(mb - 1));
+                mutants.push((
+                    "boundary_minus_one".to_string(),
+                    json!({"schema_version": "1.0", "kind": kind, "params": Value::Object(off_by_one)}),
+                ));
+            }
+        }
+        "forbid_regex_in_files" => {
+            let mut hollow = params_obj.clone();
+            hollow.insert(
+                "patterns".to_string(),
+                json!(["__VESPER_HOLLOW_REGEX_MUTANT__"]),
+            );
+            mutants.push((
+                "hollow_file_regex".to_string(),
+                json!({"schema_version": "1.0", "kind": kind, "params": Value::Object(hollow)}),
+            ));
+
+            let mut overbroad = params_obj.clone();
+            overbroad.insert("patterns".to_string(), json!([".*"]));
+            overbroad.remove("except_patterns");
+            mutants.push((
+                "overbroad_file_regex".to_string(),
+                json!({"schema_version": "1.0", "kind": kind, "params": Value::Object(overbroad)}),
+            ));
+        }
+        "require_json_keys" => {
+            let mut extra_req = params_obj.clone();
+            extra_req.insert(
+                "required_keys".to_string(),
+                json!(["__vesper_impossible_required_key__"]),
+            );
+            mutants.push((
+                "impossible_required_key".to_string(),
+                json!({"schema_version": "1.0", "kind": kind, "params": Value::Object(extra_req)}),
+            ));
+        }
+        _ => {}
+    }
+    mutants
+}
+
+/// Implements `vesper rules gate` (in-memory conformance & mutation gate + `0400` approval token).
+pub fn run_rules_gate(
+    workspace: Option<&Path>,
+    explicit_ledger: Option<&Path>,
+    target_rule_id: Option<&str>,
+    receipt_out: Option<&Path>,
+    token_out: Option<&Path>,
+    min_mutation_score: f64,
+    as_json: bool,
+) -> ExitCode {
+    let ledger_path = match resolve_ledger_file_for_action(workspace, explicit_ledger, false) {
+        Ok(p) => p,
+        Err(e) => return emit_cli_json_or_err(as_json, &e.message, e.error_type, e.exit_code),
+    };
+    let raw = match read_bytes_nofollow(&ledger_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Unable to read ledger {}: {e}", ledger_path.display()),
+                "LedgerNotFoundError",
+                1,
+            );
+        }
+    };
+    let doc: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Malformed JSON in {}: {e}", ledger_path.display()),
+                "LedgerError",
+                1,
+            );
+        }
+    };
+    let Some(rules_arr) = doc.get("rules").and_then(Value::as_array) else {
+        return emit_cli_json_or_err(as_json, "Ledger missing rules array", "LedgerError", 1);
+    };
+
+    let selected: Vec<&Value> = rules_arr
+        .iter()
+        .filter(|r| {
+            if r.get("codifiable").and_then(Value::as_bool) != Some(true) {
+                return false;
+            }
+            if let Some(tid) = target_rule_id {
+                r.get("rule_id").and_then(Value::as_str) == Some(tid)
+            } else {
+                matches!(
+                    r.get("status").and_then(Value::as_str),
+                    Some("staged" | "candidate" | "pending")
+                )
+            }
+        })
+        .collect();
+
+    if selected.is_empty() {
+        return emit_cli_json_or_err(
+            as_json,
+            "No matching staged/candidate rules found to gate",
+            "EmptyGateTargetError",
+            1,
+        );
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let ephem_ws = env::temp_dir().join(format!("vesper_gate_{}_{nanos}", std::process::id()));
+    let ephem_vdir = ephem_ws.join(".vesper");
+    if let Err(e) = fs::create_dir_all(&ephem_vdir) {
+        return emit_cli_json_or_err(
+            as_json,
+            &format!("Failed to create ephemeral gate sandbox: {e}"),
+            "IoError",
+            1,
+        );
+    }
+    let ephem_ledger_path = ephem_vdir.join("rule_ledger.json");
+    let ephem_policy_path = ephem_vdir.join("protected_paths.json");
+    let _ = atomic_write_0600(
+        &ephem_policy_path,
+        serde_json::to_vec(&json!({
+            "schema_version": "1.0",
+            "rule_ledger_path": ephem_ledger_path.display().to_string(),
+        }))
+        .unwrap_or_default()
+        .as_slice(),
+    );
+
+    let mut total_killed = 0usize;
+    let mut total_mutants = 0usize;
+    let mut all_passed = true;
+    let mut gated_reports: Vec<Value> = Vec::with_capacity(selected.len());
+
+    for r_val in &selected {
+        let rid = r_val
+            .get("rule_id")
+            .and_then(Value::as_str)
+            .unwrap_or("<rule>");
+        let Some(ir_val) = r_val.get("ir") else {
+            all_passed = false;
+            gated_reports.push(json!({"rule_id": rid, "ok": false, "error": "missing ir"}));
+            continue;
+        };
+        let actual_ir_sha = canonical_json_sha256(ir_val);
+        let rec_ir_sha = r_val.get("ir_sha256").and_then(Value::as_str).unwrap_or("");
+        if rec_ir_sha != actual_ir_sha {
+            all_passed = false;
+            gated_reports.push(json!({"rule_id": rid, "ok": false, "error": "ir_sha256 mismatch"}));
+            continue;
+        }
+        let kind = ir_val.get("kind").and_then(Value::as_str).unwrap_or("");
+        let Some(params_obj) = ir_val.get("params").and_then(Value::as_object) else {
+            all_passed = false;
+            gated_reports.push(json!({"rule_id": rid, "ok": false, "error": "missing ir.params"}));
+            continue;
+        };
+        let insp = inspect_rule_ir_compile(kind, params_obj);
+        if insp.status == CompileStatusKind::InvalidRegex {
+            all_passed = false;
+            gated_reports.push(json!({"rule_id": rid, "ok": false, "error": "INVALID_REGEX"}));
+            continue;
+        }
+
+        let tv = r_val
+            .get("test_vectors")
+            .cloned()
+            .unwrap_or_else(|| synthesize_rule_test_vectors(kind, params_obj));
+        let mut all_vecs: Vec<(Value, bool)> = Vec::new();
+        for key in ["positive", "negative", "boundary"] {
+            if let Some(arr) = tv.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    let want_deny = match item.get("expect").and_then(Value::as_str) {
+                        Some("deny") => true,
+                        Some("allow") => false,
+                        _ => key == "positive",
+                    };
+                    all_vecs.push((item.clone(), want_deny));
+                }
+            }
+        }
+
+        let mut conf_ok = true;
+        let mut conf_err: Option<String> = None;
+        for (v_item, want_deny) in &all_vecs {
+            match evaluate_vector_against_ephemeral_rule(
+                &ephem_ws,
+                &ephem_policy_path,
+                &ephem_ledger_path,
+                rid,
+                ir_val,
+                v_item,
+            ) {
+                Ok(got_deny) if got_deny == *want_deny => {}
+                Ok(got_deny) => {
+                    conf_ok = false;
+                    conf_err = Some(format!(
+                        "conformance failed on vector {v_item}: expected deny={want_deny}, got deny={got_deny}"
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    conf_ok = false;
+                    conf_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        let mutants = generate_ir_mutants(kind, params_obj);
+        let mut r_killed = 0usize;
+        let r_total = mutants.len();
+        if conf_ok {
+            for (_m_name, m_ir) in &mutants {
+                let mut killed_this = false;
+                for (v_item, want_deny) in &all_vecs {
+                    if let Ok(got_deny) = evaluate_vector_against_ephemeral_rule(
+                        &ephem_ws,
+                        &ephem_policy_path,
+                        &ephem_ledger_path,
+                        rid,
+                        m_ir,
+                        v_item,
+                    ) {
+                        if got_deny != *want_deny {
+                            killed_this = true;
+                            break;
+                        }
+                    }
+                }
+                if killed_this {
+                    r_killed += 1;
+                }
+            }
+        }
+
+        total_killed += r_killed;
+        total_mutants += r_total;
+        let score = if r_total == 0 {
+            1.0
+        } else {
+            (r_killed as f64) / (r_total as f64)
+        };
+        let rule_ok = conf_ok && score >= min_mutation_score;
+        if !rule_ok {
+            all_passed = false;
+        }
+        gated_reports.push(json!({
+            "rule_id": rid,
+            "ir_sha256": actual_ir_sha,
+            "ok": rule_ok,
+            "conformance_passed": conf_ok,
+            "conformance_error": conf_err,
+            "mutants_killed": r_killed,
+            "mutants_total": r_total,
+            "mutation_score": score,
+        }));
+    }
+
+    let _ = fs::remove_file(&ephem_ledger_path);
+    let _ = fs::remove_file(&ephem_policy_path);
+    let _ = fs::remove_dir(&ephem_vdir);
+    let _ = fs::remove_dir(&ephem_ws);
+
+    if !all_passed {
+        let fail_doc = json!({
+            "ok": false,
+            "schema_version": "1.0",
+            "mutants_killed": total_killed,
+            "mutants_total": total_mutants,
+            "rules": gated_reports,
+        });
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&fail_doc).unwrap_or_else(|_| "{}".to_string())
+            );
+        } else {
+            eprintln!("error: G8 conformance/mutation gate FAILED: {fail_doc}");
+        }
+        return ExitCode::from(1);
+    }
+
+    let base_gate_dir = ledger_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("gate_receipts");
+    let tag = target_rule_id.unwrap_or("batch");
+    let eff_receipt_path = receipt_out
+        .map(expand_tilde)
+        .unwrap_or_else(|| base_gate_dir.join(format!("{tag}.receipt.json")));
+    let eff_token_path = token_out
+        .map(expand_tilde)
+        .unwrap_or_else(|| base_gate_dir.join(format!("{tag}.approval.token")));
+
+    let ledger_rules_sha = doc
+        .get("rules")
+        .map(canonical_json_sha256)
+        .unwrap_or_default();
+    let receipt_core = json!({
+        "schema_version": "1.0",
+        "ledger_sha256": ledger_rules_sha,
+        "rules": gated_reports,
+    });
+    let receipt_sha = canonical_json_sha256(&receipt_core);
+
+    let full_receipt = json!({
+        "ok": true,
+        "schema_version": "1.0",
+        "created_at": now_utc_iso8601(),
+        "ledger_path": ledger_path.display().to_string(),
+        "ledger_sha256": ledger_rules_sha,
+        "mutants_killed": total_killed,
+        "mutants_total": total_mutants,
+        "rules": gated_reports,
+        "receipt_sha256": receipt_sha,
+        "approval_token_path": eff_token_path.display().to_string(),
+    });
+
+    let mut receipt_bytes = serde_json::to_vec_pretty(&full_receipt).unwrap_or_default();
+    receipt_bytes.push(b'\n');
+    if let Err(e) = atomic_write_0600(&eff_receipt_path, &receipt_bytes) {
+        return emit_cli_json_or_err(
+            as_json,
+            &format!("Failed to write gate receipt {}: {e}", eff_receipt_path.display()),
+            "IoError",
+            1,
+        );
+    }
+
+    let mut rule_ir_map = Map::new();
+    for gr in &gated_reports {
+        if let (Some(id), Some(sha)) = (
+            gr.get("rule_id").and_then(Value::as_str),
+            gr.get("ir_sha256").and_then(Value::as_str),
+        ) {
+            rule_ir_map.insert(id.to_string(), Value::String(sha.to_string()));
+        }
+    }
+    let token_doc = json!({
+        "schema_version": "1.0",
+        "receipt_sha256": receipt_sha,
+        "rule_ir_sha256": Value::Object(rule_ir_map),
+    });
+    let mut token_bytes = serde_json::to_vec_pretty(&token_doc).unwrap_or_default();
+    token_bytes.push(b'\n');
+    if let Err(e) = atomic_write_0400(&eff_token_path, &token_bytes) {
+        return emit_cli_json_or_err(
+            as_json,
+            &format!("Failed to write 0400 approval token {}: {e}", eff_token_path.display()),
+            "IoError",
+            1,
+        );
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&full_receipt).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!(
+            "Gate PASS: {total_killed}/{total_mutants} mutants killed | receipt={} | token={} (0400)",
+            eff_receipt_path.display(),
+            eff_token_path.display()
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// Implements `vesper rules promote` (verifies passing gate receipt & strict `0400` read-only token).
+pub fn run_rules_promote(
+    workspace: Option<&Path>,
+    explicit_ledger: Option<&Path>,
+    rule_id: &str,
+    gate_receipt_opt: Option<&Path>,
+    approval_token_opt: Option<&Path>,
+    as_json: bool,
+) -> ExitCode {
+    let ledger_path = match resolve_ledger_file_for_action(workspace, explicit_ledger, false) {
+        Ok(p) => p,
+        Err(e) => return emit_cli_json_or_err(as_json, &e.message, e.error_type, e.exit_code),
+    };
+    let base_gate_dir = ledger_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("gate_receipts");
+    let receipt_path = gate_receipt_opt
+        .map(expand_tilde)
+        .unwrap_or_else(|| base_gate_dir.join(format!("{rule_id}.receipt.json")));
+
+    let receipt_raw = match read_bytes_nofollow(&receipt_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Unable to read gate receipt {}: {e}", receipt_path.display()),
+                "GateReceiptError",
+                1,
+            );
+        }
+    };
+    let receipt_doc: Value = match serde_json::from_slice(&receipt_raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Malformed gate receipt JSON {}: {e}", receipt_path.display()),
+                "GateReceiptError",
+                1,
+            );
+        }
+    };
+    if receipt_doc.get("ok").and_then(Value::as_bool) != Some(true) {
+        return emit_cli_json_or_err(
+            as_json,
+            "Gate receipt did not pass (ok != true)",
+            "GateReceiptError",
+            1,
+        );
+    }
+    let rec_receipt_sha = receipt_doc
+        .get("receipt_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let recomputed_core = json!({
+        "schema_version": receipt_doc.get("schema_version").cloned().unwrap_or(Value::Null),
+        "ledger_sha256": receipt_doc.get("ledger_sha256").cloned().unwrap_or(Value::Null),
+        "rules": receipt_doc.get("rules").cloned().unwrap_or(Value::Null),
+    });
+    if rec_receipt_sha.is_empty() || canonical_json_sha256(&recomputed_core) != rec_receipt_sha {
+        return emit_cli_json_or_err(
+            as_json,
+            "Gate receipt cryptographic digest (receipt_sha256) mismatch",
+            "GateReceiptIntegrityError",
+            1,
+        );
+    }
+
+    let token_path = approval_token_opt
+        .map(expand_tilde)
+        .or_else(|| {
+            receipt_doc
+                .get("approval_token_path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| base_gate_dir.join(format!("{rule_id}.approval.token")));
+
+    let tok_meta = match fs::symlink_metadata(&token_path) {
+        Ok(m) => m,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Approval token file not found at {}: {e}", token_path.display()),
+                "ApprovalTokenError",
+                1,
+            );
+        }
+    };
+    if tok_meta.file_type().is_symlink() || !tok_meta.is_file() {
+        return emit_cli_json_or_err(
+            as_json,
+            "Approval token path must be a regular non-symlink file",
+            "ApprovalTokenError",
+            1,
+        );
+    }
+    let tok_mode = tok_meta.permissions().mode() & 0o777;
+    if tok_mode != 0o400 {
+        return emit_cli_json_or_err(
+            as_json,
+            &format!(
+                "Approval token file {} must have strict 0400 read-only mode (found {:04o})",
+                token_path.display(),
+                tok_mode
+            ),
+            "ApprovalTokenModeError",
+            1,
+        );
+    }
+    let tok_raw = match read_bytes_nofollow(&token_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Unable to read approval token {}: {e}", token_path.display()),
+                "ApprovalTokenError",
+                1,
+            );
+        }
+    };
+    let tok_doc: Value = match serde_json::from_slice(&tok_raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Malformed approval token JSON: {e}"),
+                "ApprovalTokenError",
+                1,
+            );
+        }
+    };
+    if tok_doc.get("receipt_sha256").and_then(Value::as_str) != Some(rec_receipt_sha) {
+        return emit_cli_json_or_err(
+            as_json,
+            "Approval token receipt_sha256 does not match gate receipt",
+            "ApprovalTokenMismatchError",
+            1,
+        );
+    }
+
+    let led_raw = match read_bytes_nofollow(&ledger_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Unable to read ledger {}: {e}", ledger_path.display()),
+                "LedgerError",
+                1,
+            );
+        }
+    };
+    let mut led_doc: Value = match serde_json::from_slice(&led_raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Malformed ledger JSON: {e}"),
+                "LedgerError",
+                1,
+            );
+        }
+    };
+    let Some(root_obj) = led_doc.as_object_mut() else {
+        return emit_cli_json_or_err(as_json, "Ledger root must be object", "LedgerError", 1);
+    };
+    let Some(rules_arr) = root_obj.get_mut("rules").and_then(Value::as_array_mut) else {
+        return emit_cli_json_or_err(as_json, "Ledger missing rules array", "LedgerError", 1);
+    };
+    let Some(rule_val) = rules_arr
+        .iter_mut()
+        .find(|r| r.get("rule_id").and_then(Value::as_str) == Some(rule_id))
+    else {
+        return emit_cli_json_or_err(
+            as_json,
+            &format!("Rule {rule_id:?} not found in ledger"),
+            "RuleNotFoundError",
+            1,
+        );
+    };
+    let Some(rule_obj) = rule_val.as_object_mut() else {
+        return emit_cli_json_or_err(as_json, "Rule entry must be object", "LedgerError", 1);
+    };
+    let Some(ir_val) = rule_obj.get("ir").cloned() else {
+        return emit_cli_json_or_err(as_json, "Rule missing ir", "LedgerError", 1);
+    };
+    let actual_ir_sha = canonical_json_sha256(&ir_val);
+    let kind = ir_val.get("kind").and_then(Value::as_str).unwrap_or("");
+    let Some(p_obj) = ir_val.get("params").and_then(Value::as_object) else {
+        return emit_cli_json_or_err(as_json, "Rule missing ir.params", "LedgerError", 1);
+    };
+    if inspect_rule_ir_compile(kind, p_obj).status == CompileStatusKind::InvalidRegex {
+        return emit_cli_json_or_err(
+            as_json,
+            "Refusing to promote rule with INVALID_REGEX",
+            "CompileError",
+            1,
+        );
+    }
+
+    let receipt_rule_ok = receipt_doc
+        .get("rules")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|e| e.get("rule_id").and_then(Value::as_str) == Some(rule_id))
+        })
+        .is_some_and(|e| {
+            e.get("ok").and_then(Value::as_bool) == Some(true)
+                && e.get("ir_sha256").and_then(Value::as_str) == Some(actual_ir_sha.as_str())
+        });
+    if !receipt_rule_ok {
+        return emit_cli_json_or_err(
+            as_json,
+            "Gate receipt does not contain a passing entry matching current rule ir_sha256",
+            "GateReceiptMismatchError",
+            1,
+        );
+    }
+    let tok_rule_sha = tok_doc
+        .get("rule_ir_sha256")
+        .and_then(|m| m.get(rule_id))
+        .and_then(Value::as_str);
+    if tok_rule_sha != Some(actual_ir_sha.as_str()) {
+        return emit_cli_json_or_err(
+            as_json,
+            "0400 approval token is not bound to current rule ir_sha256",
+            "ApprovalTokenMismatchError",
+            1,
+        );
+    }
+
+    let ts = now_utc_iso8601();
+    rule_obj.insert("status".to_string(), Value::String("verified".to_string()));
+    rule_obj.insert("ir_sha256".to_string(), Value::String(actual_ir_sha.clone()));
+    rule_obj.insert("promoted_by".to_string(), Value::String("ci_token".to_string()));
+    rule_obj.insert("promoted_at".to_string(), Value::String(ts.clone()));
+    rule_obj.insert(
+        "evidence_sha256".to_string(),
+        Value::String(rec_receipt_sha.to_string()),
+    );
+
+    let rules_snapshot = Value::Array(rules_arr.clone());
+    let new_ledger_sha = canonical_json_sha256(&rules_snapshot);
+    root_obj.insert("ledger_sha256".to_string(), Value::String(new_ledger_sha.clone()));
+
+    let mut pretty = serde_json::to_vec_pretty(&led_doc).unwrap_or_default();
+    pretty.push(b'\n');
+    if let Err(e) = atomic_write_0600(&ledger_path, &pretty) {
+        return emit_cli_json_or_err(
+            as_json,
+            &format!("Failed to write promoted ledger {}: {e}", ledger_path.display()),
+            "IoError",
+            1,
+        );
+    }
+
+    let out = json!({
+        "ok": true,
+        "rule_id": rule_id,
+        "status": "verified",
+        "promoted_by": "ci_token",
+        "promoted_at": ts,
+        "ir_sha256": actual_ir_sha,
+        "evidence_sha256": rec_receipt_sha,
+        "ledger_sha256": new_ledger_sha,
+        "ledger_path": ledger_path.display().to_string(),
+    });
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!(
+            "Promoted {rule_id} -> verified (ir={}, ledger_sha={})",
+            &actual_ir_sha[..12],
+            &new_ledger_sha[..12]
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// Implements `vesper rules demote --rule-id <ID>` (cleanly quarantines a verified or broken rule).
+pub fn run_rules_demote(
+    workspace: Option<&Path>,
+    explicit_ledger: Option<&Path>,
+    rule_id: &str,
+    target_status: &str,
+    reason: Option<&str>,
+    as_json: bool,
+) -> ExitCode {
+    if !matches!(target_status, "demoted" | "disabled" | "pending") {
+        return emit_cli_json_or_err(
+            as_json,
+            "--status for 'vesper rules demote' must be 'demoted', 'disabled', or 'pending'",
+            "ArgumentError",
+            2,
+        );
+    }
+    let ledger_path = match resolve_ledger_file_for_action(workspace, explicit_ledger, false) {
+        Ok(p) => p,
+        Err(e) => return emit_cli_json_or_err(as_json, &e.message, e.error_type, e.exit_code),
+    };
+    let led_raw = match read_bytes_nofollow(&ledger_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Unable to read ledger {}: {e}", ledger_path.display()),
+                "LedgerNotFoundError",
+                1,
+            );
+        }
+    };
+    let mut led_doc: Value = match serde_json::from_slice(&led_raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Malformed ledger JSON: {e}"),
+                "LedgerError",
+                1,
+            );
+        }
+    };
+    let Some(root_obj) = led_doc.as_object_mut() else {
+        return emit_cli_json_or_err(as_json, "Ledger root must be object", "LedgerError", 1);
+    };
+    let Some(rules_arr) = root_obj.get_mut("rules").and_then(Value::as_array_mut) else {
+        return emit_cli_json_or_err(as_json, "Ledger missing rules array", "LedgerError", 1);
+    };
+    let Some(rule_val) = rules_arr
+        .iter_mut()
+        .find(|r| r.get("rule_id").and_then(Value::as_str) == Some(rule_id))
+    else {
+        return emit_cli_json_or_err(
+            as_json,
+            &format!("Rule {rule_id:?} not found in ledger {}", ledger_path.display()),
+            "RuleNotFoundError",
+            1,
+        );
+    };
+    let Some(rule_obj) = rule_val.as_object_mut() else {
+        return emit_cli_json_or_err(as_json, "Rule entry must be object", "LedgerError", 1);
+    };
+
+    let prev_status = rule_obj
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let ts = now_utc_iso8601();
+    rule_obj.insert("status".to_string(), Value::String(target_status.to_string()));
+    rule_obj.insert("demoted_by".to_string(), Value::String("tty".to_string()));
+    rule_obj.insert("demoted_at".to_string(), Value::String(ts.clone()));
+    if let Some(rsn) = reason {
+        rule_obj.insert("demote_reason".to_string(), Value::String(rsn.to_string()));
+    }
+
+    let rules_snapshot = Value::Array(rules_arr.clone());
+    let new_ledger_sha = canonical_json_sha256(&rules_snapshot);
+    if root_obj.contains_key("ledger_sha256") {
+        root_obj.insert("ledger_sha256".to_string(), Value::String(new_ledger_sha.clone()));
+    }
+
+    let mut pretty = serde_json::to_vec_pretty(&led_doc).unwrap_or_default();
+    pretty.push(b'\n');
+    if let Err(e) = atomic_write_0600(&ledger_path, &pretty) {
+        return emit_cli_json_or_err(
+            as_json,
+            &format!("Failed to write ledger {}: {e}", ledger_path.display()),
+            "IoError",
+            1,
+        );
+    }
+
+    let out = json!({
+        "ok": true,
+        "rule_id": rule_id,
+        "previous_status": prev_status,
+        "status": target_status,
+        "demoted_at": ts,
+        "ledger_sha256": new_ledger_sha,
+        "ledger_path": ledger_path.display().to_string(),
+    });
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!("Demoted {rule_id}: {prev_status} -> {target_status}");
+    }
+    ExitCode::SUCCESS
+}
+
+/// Implements `vesper rules show <rule_id>`.
+pub fn run_rules_show(
+    workspace: Option<&Path>,
+    explicit_ledger: Option<&Path>,
+    rule_id: &str,
+    as_json: bool,
+) -> ExitCode {
+    let ledger_path = match resolve_ledger_file_for_action(workspace, explicit_ledger, false) {
+        Ok(p) => p,
+        Err(e) => return emit_cli_json_or_err(as_json, &e.message, e.error_type, e.exit_code),
+    };
+    let led_raw = match read_bytes_nofollow(&ledger_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Unable to read ledger {}: {e}", ledger_path.display()),
+                "LedgerNotFoundError",
+                1,
+            );
+        }
+    };
+    let led_doc: Value = match serde_json::from_slice(&led_raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return emit_cli_json_or_err(
+                as_json,
+                &format!("Malformed ledger JSON: {e}"),
+                "LedgerError",
+                1,
+            );
+        }
+    };
+    let Some(rule_val) = led_doc
+        .get("rules")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|r| r.get("rule_id").and_then(Value::as_str) == Some(rule_id))
+        })
+    else {
+        return emit_cli_json_or_err(
+            as_json,
+            &format!("Rule {rule_id:?} not found in {}", ledger_path.display()),
+            "RuleNotFoundError",
+            1,
+        );
+    };
+
+    let (kind, comp_status) = if let Some(ir_obj) = rule_val.get("ir").and_then(Value::as_object) {
+        let k = ir_obj.get("kind").and_then(Value::as_str).unwrap_or("unknown");
+        let cs = ir_obj
+            .get("params")
+            .and_then(Value::as_object)
+            .map(|p| inspect_rule_ir_compile(k, p).status.as_list_str())
+            .unwrap_or("INVALID_REGEX");
+        (k, cs)
+    } else {
+        ("prose", "OK")
+    };
+
+    let out = json!({
+        "ok": true,
+        "rule_id": rule_id,
+        "status": rule_val.get("status").and_then(Value::as_str).unwrap_or("prose"),
+        "kind": kind,
+        "compile_status": comp_status,
+        "rule": rule_val,
+    });
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!(
+            "{} [{}] kind={} compile_status={} ir={}",
+            rule_id,
+            out["status"].as_str().unwrap_or(""),
+            kind,
+            comp_status,
+            rule_val.get("ir_sha256").and_then(Value::as_str).unwrap_or("none")
+        );
+    }
+    ExitCode::SUCCESS
 }

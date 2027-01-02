@@ -26,6 +26,7 @@ pub const AGENT_ENV_MARKERS: &[&str] = &[
     "ANTIGRAVITY_AGENT",
     "CURSOR_TRACE_ID",
     "VESPER_AGENT_FOLD",
+    "VESPER_AGENT_MODE",
 ];
 
 const SHIM_HEAVY_ALLOWLIST: &[&str] = &[

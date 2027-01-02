@@ -2,21 +2,21 @@
 
 [![CI](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml/badge.svg)](https://github.com/vanceship/vesper-os/actions/workflows/ci.yml)
 
-`v0.0.18` | `Layer 2.5 Bidirectional Chokepoint Customs` | `Pure-Rust Single-Engine Binary` | `6 Porcelain Commands` | `Host-Agnostic` | `Local-First` | [Install & Lifecycle](docs/INSTALL_AND_LIFECYCLE.md) | [Hook Protocol](docs/HOOK_PROTOCOL.md) | [Changelog](CHANGELOG.md) | English | [简体中文](README.zh-CN.md)
+`v0.0.19` | `Layer 2.5 Bidirectional Chokepoint Customs` | `Pure-Rust Single-Engine Binary` | `6 Porcelain Commands` | `Host-Agnostic` | `Local-First` | [Install & Lifecycle](docs/INSTALL_AND_LIFECYCLE.md) | [Hook Protocol](docs/HOOK_PROTOCOL.md) | [Changelog](CHANGELOG.md) | English | [简体中文](README.zh-CN.md)
 
 > **Undo the agent's changes. Keep yours.**
 >
-> VesperOS (`v0.0.18`) is a **Layer 2.5 local safety and speculative transaction runtime for AI coding agents** (**Layer 2.5 Bidirectional Chokepoint Customs**), sitting between **Layer 2 (Claude Code, Cursor, Codex, Antigravity, or generic JSON hook clients)** and **Layer 3 (local OS processes, filesystems, and the model context window)**. It ships as one standalone, zero-network Rust executable (`vesper`) with zero runtime dependencies: `<= 2.5 ms` `G1`--`G8` outbound guard hooks with zero command mangling, `VTX` speculative capability transactions (`vesper tx`), lossless SHA-256 CAS + Dual-FTS5 output folding with a 3-strike retry breaker (`exit 125`), and a `38`-lock Mechanical Displacement Receipt (`vesper rules`). When an agent modifies `20` files and you edit `1` of them afterwards, `vesper tx undo` reverts the `19` uncontended agent files byte-for-byte and preserves your conflicted file whole (`UNDONE_PARTIAL_MVCC`) for human review rather than overwriting your work.
+> VesperOS (`v0.0.19`) is a **Layer 2.5 local safety and speculative transaction runtime for AI coding agents** (**Layer 2.5 Bidirectional Chokepoint Customs**), sitting between **Layer 2 (Claude Code, Cursor, Codex, Antigravity, or generic JSON hook clients)** and **Layer 3 (local OS processes, filesystems, and the model context window)**. It ships as one standalone, zero-network Rust executable (`vesper`) with zero runtime dependencies: `<= 2.5 ms` `G1`--`G8` outbound guard hooks with zero command mangling, `VTX` speculative capability transactions (`vesper tx`), lossless SHA-256 CAS + Dual-FTS5 output folding with a 3-strike retry breaker (`exit 125`), and a `38`-lock Mechanical Displacement Receipt (`vesper rules`). When an agent modifies `20` files and you edit `1` of them afterwards, `vesper tx undo` reverts the `19` uncontended agent files byte-for-byte and preserves your conflicted file whole (`UNDONE_PARTIAL_MVCC`) for human review rather than overwriting your work.
 
 ---
 
 ## Step 1 -- Install One Verified Binary (60s, macOS Apple Silicon & Linux x86_64)
 
-Download `install.sh` and `SHA256SUMS.txt` from the `v0.0.18` release, verify the installer digest, and install one standalone `vesper` executable into `~/.local/bin/vesper` ([`scripts/install.sh`](scripts/install.sh) verifies the tarball SHA-256 before extracting a single byte):
+Download `install.sh` and `SHA256SUMS.txt` from the `v0.0.19` release, verify the installer digest, and install one standalone `vesper` executable into `~/.local/bin/vesper` ([`scripts/install.sh`](scripts/install.sh) verifies the tarball SHA-256 before extracting a single byte):
 
 ```sh
-curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.18/install.sh &&
-curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.18/SHA256SUMS.txt &&
+curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.19/install.sh &&
+curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.19/SHA256SUMS.txt &&
 (
   if command -v shasum >/dev/null 2>&1; then
     grep -E '^[0-9a-fA-F]{64} [ *]install[.]sh$' SHA256SUMS.txt | shasum -a 256 -c -
@@ -24,7 +24,7 @@ curl -fsSLO https://github.com/vanceship/vesper-os/releases/download/v0.0.18/SHA
     grep -E '^[0-9a-fA-F]{64} [ *]install[.]sh$' SHA256SUMS.txt | sha256sum -c -
   fi
 ) &&
-sh install.sh --version v0.0.18 &&
+sh install.sh --version v0.0.19 &&
 export PATH="$HOME/.local/bin:$PATH" &&
 vesper --version && vesper doctor
 ```
@@ -142,6 +142,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/fast_verify.py --tier 2 --json
 ```
 
 - Single-binary install, upgrade, and host lifecycle reference: [docs/INSTALL_AND_LIFECYCLE.md](docs/INSTALL_AND_LIFECYCLE.md).
+- Headless cloud sandbox, 13-command shim topology, `v0.0.12` rule migration, and `audit`/`harden` guide: [docs/CLOUD_SANDBOX_SHIM_MIGRATION.md](docs/CLOUD_SANDBOX_SHIM_MIGRATION.md).
 - Client-neutral hook wire spec and adapter guide: [docs/HOOK_PROTOCOL.md](docs/HOOK_PROTOCOL.md).
 - Contributor setup and merge gates: [CONTRIBUTING.md](CONTRIBUTING.md).
 - Release history: [CHANGELOG.md](CHANGELOG.md).

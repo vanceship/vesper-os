@@ -869,6 +869,15 @@ def _build_pure_rust_reference_parser() -> argparse.ArgumentParser:
     p_act.add_argument("--host", default="all")
     p_act.add_argument("--home")
     p_act.add_argument("--bin-path")
+    p_act.add_argument("--shims", action="store_true")
+    p_act.add_argument("--bin-dir")
+    p_act.add_argument("--policy")
+    p_act.add_argument("--preset")
+    p_act.add_argument("--rule-ledger")
+    p_act.add_argument("--pin-file")
+    p_act.add_argument("--no-profile", action="store_true")
+    p_act.add_argument("--update-profile", action="store_true")
+    p_act.add_argument("--force", action="store_true")
     p_act.add_argument("--state-dir")
     p_act.add_argument("--dry-run", action="store_true")
     p_act.add_argument("--json", action="store_true")
@@ -878,6 +887,9 @@ def _build_pure_rust_reference_parser() -> argparse.ArgumentParser:
         p_dea = sub.add_parser(dname, add_help=False)
         p_dea.add_argument("--host", default="all")
         p_dea.add_argument("--home")
+        p_dea.add_argument("--shims", action="store_true")
+        p_dea.add_argument("--bin-dir")
+        p_dea.add_argument("--pin-file")
         p_dea.add_argument("--state-dir")
         p_dea.add_argument("--dry-run", action="store_true")
         p_dea.add_argument("--json", action="store_true")
@@ -1008,7 +1020,137 @@ def _build_pure_rust_reference_parser() -> argparse.ArgumentParser:
     p_rw.add_argument("--state-dir")
     p_rw.add_argument("--json", action="store_true")
 
+    p_sh = sub.add_parser("shims", add_help=False)
+    p_sh.add_argument("--state-dir")
+    p_sh.add_argument("--json", action="store_true")
+    p_sh.add_argument("-h", "--help", action="store_true")
+    sh_sub = p_sh.add_subparsers(dest="shims_cmd", required=True, parser_class=_StrictCliParser)
+
+    p_sh_inst = sh_sub.add_parser("install", add_help=False)
+    p_sh_inst.add_argument("--bin-dir")
+    p_sh_inst.add_argument("--policy")
+    p_sh_inst.add_argument("--preset", default="recommended")
+    p_sh_inst.add_argument("--rule-ledger")
+    p_sh_inst.add_argument("--bin-path")
+    p_sh_inst.add_argument("--pin-file")
+    p_sh_inst.add_argument("--home")
+    p_sh_inst.add_argument("--no-profile", action="store_true")
+    p_sh_inst.add_argument("--update-profile", action="store_true")
+    p_sh_inst.add_argument("--force", action="store_true")
+    p_sh_inst.add_argument("--dry-run", action="store_true")
+    p_sh_inst.add_argument("--state-dir")
+    p_sh_inst.add_argument("--json", action="store_true")
+
+    p_sh_st = sh_sub.add_parser("status", add_help=False)
+    p_sh_st.add_argument("--bin-dir")
+    p_sh_st.add_argument("--pin-file")
+    p_sh_st.add_argument("--state-dir")
+    p_sh_st.add_argument("--json", action="store_true")
+
+    p_sh_un = sh_sub.add_parser("uninstall", add_help=False)
+    p_sh_un.add_argument("--bin-dir")
+    p_sh_un.add_argument("--pin-file")
+    p_sh_un.add_argument("--home")
+    p_sh_un.add_argument("--dry-run", action="store_true")
+    p_sh_un.add_argument("--state-dir")
+    p_sh_un.add_argument("--json", action="store_true")
+
+    p_aud = sub.add_parser("audit", add_help=False)
+    p_aud.add_argument("--bin-dir")
+    p_aud.add_argument("--policy")
+    p_aud.add_argument("--rule-ledger")
+    p_aud.add_argument("--pin-file")
+    p_aud.add_argument("--state-dir")
+    p_aud.add_argument("--json", action="store_true")
+    p_aud.add_argument("-h", "--help", action="store_true")
+
+    p_har = sub.add_parser("harden", add_help=False)
+    p_har.add_argument("--level", default="l1")
+    p_har.add_argument("--unlock", action="store_true")
+    p_har.add_argument("--bin-dir")
+    p_har.add_argument("--pin-file")
+    p_har.add_argument("--state-dir")
+    p_har.add_argument("--json", action="store_true")
+    p_har.add_argument("-h", "--help", action="store_true")
+
     return root
+
+
+def _build_rules_subcommand_parser() -> argparse.ArgumentParser:
+    """Validate optional `vesper rules <subcommand>` flags against pure-Rust Clap grammar."""
+    p = _StrictCliParser(prog="vesper rules", add_help=False)
+    sub = p.add_subparsers(dest="rules_sub", required=True, parser_class=_StrictCliParser)
+
+    def _add_rules_globals(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--workspace", "--repo")
+        sp.add_argument("--file", action="append", default=[])
+        sp.add_argument("--ledger")
+        sp.add_argument("--workspace-only", action="store_true")
+        sp.add_argument("--all", action="store_true")
+        sp.add_argument("--diff", action="store_true")
+        sp.add_argument("--svg")
+        sp.add_argument("--state-dir")
+        sp.add_argument("--json", action="store_true")
+        sp.add_argument("-h", "--help", action="store_true")
+
+    for simple_sub in ("list", "report"):
+        sp = sub.add_parser(simple_sub, add_help=False)
+        _add_rules_globals(sp)
+
+    p_scan = sub.add_parser("scan", add_help=False)
+    _add_rules_globals(p_scan)
+    p_scan.add_argument("files", nargs="*")
+
+    p_ver = sub.add_parser("verify", add_help=False)
+    _add_rules_globals(p_ver)
+    p_ver.add_argument("--rule-ledger")
+    p_ver.add_argument("--fix", action="store_true")
+
+    p_cmp = sub.add_parser("compile", add_help=False)
+    _add_rules_globals(p_cmp)
+    p_cmp.add_argument("--input")
+    p_cmp.add_argument("--spec")
+    p_cmp.add_argument("--from-prose", "--clause")
+    p_cmp.add_argument("--rule-id")
+    p_cmp.add_argument("--title")
+    p_cmp.add_argument("--out", "--output")
+
+    p_app = sub.add_parser("apply", add_help=False)
+    _add_rules_globals(p_app)
+    p_app.add_argument("--compiled", "--spec", "--input")
+    p_app.add_argument("--rule-ledger")
+    p_app.add_argument("--rule-id")
+    p_app.add_argument("--status", default="staged")
+    p_app.add_argument("--dry-run", action="store_true")
+
+    p_gat = sub.add_parser("gate", add_help=False)
+    _add_rules_globals(p_gat)
+    p_gat.add_argument("--rule-ledger")
+    p_gat.add_argument("--rule-id")
+    p_gat.add_argument("--receipt-out")
+    p_gat.add_argument("--token-out", "--approval-token-out")
+    p_gat.add_argument("--min-mutation-score", type=float, default=0.80)
+
+    p_pro = sub.add_parser("promote", add_help=False)
+    _add_rules_globals(p_pro)
+    p_pro.add_argument("--rule-id", required=True)
+    p_pro.add_argument("--rule-ledger")
+    p_pro.add_argument("--gate-receipt")
+    p_pro.add_argument("--approval-token-file", "--token")
+
+    p_dem = sub.add_parser("demote", add_help=False)
+    _add_rules_globals(p_dem)
+    p_dem.add_argument("--rule-id", required=True)
+    p_dem.add_argument("--rule-ledger")
+    p_dem.add_argument("--status", default="demoted")
+    p_dem.add_argument("--reason")
+
+    p_shw = sub.add_parser("show", add_help=False)
+    _add_rules_globals(p_shw)
+    p_shw.add_argument("rule_id")
+    p_shw.add_argument("--rule-ledger")
+
+    return p
 
 
 def _split_shell_segments_quote_aware(cmd: str) -> List[str]:
@@ -1079,6 +1221,7 @@ def _check_cli_and_stale_m0(
                 )
 
     parser = _build_pure_rust_reference_parser()
+    rules_sub_parser = _build_rules_subcommand_parser()
     for rel_md, txt in sorted(md_texts.items()):
         if rel_md == "CHANGELOG.md":
             continue
@@ -1140,13 +1283,36 @@ def _check_cli_and_stale_m0(
                         sys.stderr = err_buf
                         parse_error = None
                         try:
-                            ns = parser.parse_args(sanitized)
-                            if getattr(ns, "cmd", None) is None and not (
-                                getattr(ns, "help", False)
-                                or getattr(ns, "help_all", False)
-                                or getattr(ns, "version", False)
+                            rules_subs = {
+                                "list",
+                                "report",
+                                "scan",
+                                "verify",
+                                "compile",
+                                "apply",
+                                "gate",
+                                "promote",
+                                "demote",
+                                "show",
+                            }
+                            if (
+                                sanitized
+                                and sanitized[0] == "rules"
+                                and any(tok in rules_subs for tok in sanitized[1:])
                             ):
-                                parse_error = "missing subcommand"
+                                rules_sub_parser.parse_args(sanitized[1:])
+                            else:
+                                ns = parser.parse_args(sanitized)
+                                if getattr(ns, "cmd", None) is None and not (
+                                    getattr(ns, "help", False)
+                                    or getattr(ns, "help_all", False)
+                                    or getattr(ns, "version", False)
+                                ):
+                                    parse_error = "missing subcommand"
+                                elif getattr(ns, "cmd", None) == "rules" and getattr(
+                                    ns, "rules_args", None
+                                ):
+                                    rules_sub_parser.parse_args(ns.rules_args)
                         except ValueError as exc:
                             parse_error = str(exc)
                         except SystemExit as exc:

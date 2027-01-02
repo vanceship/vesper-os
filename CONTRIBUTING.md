@@ -1,6 +1,6 @@
 # Contributing to VesperOS
 
-Thank you for contributing to **VesperOS** (`v0.0.18`). This repository adheres to **Local-First, 100% Pure-Rust Single-Engine Runtime, Day-0 Zero Privacy, and Deterministic Gates First**. Please review the requirements below (and [`docs/INSTALL_AND_LIFECYCLE.md`](docs/INSTALL_AND_LIFECYCLE.md) for single-binary packaging and host lifecycle rules) before opening an Issue or Pull Request.
+Thank you for contributing to **VesperOS** (`v0.0.19`). This repository adheres to **Local-First, 100% Pure-Rust Single-Engine Runtime, Day-0 Zero Privacy, and Deterministic Gates First**. Please review the requirements below (and [`docs/INSTALL_AND_LIFECYCLE.md`](docs/INSTALL_AND_LIFECYCLE.md) for single-binary packaging and host lifecycle rules) before opening an Issue or Pull Request.
 
 ## 1. Environment Requirements
 
